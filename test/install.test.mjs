@@ -1,0 +1,346 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { installSkills } from 'skills'
+import { digest } from '../src/project.mjs'
+
+const kit = fileURLToPath(new URL('..', import.meta.url))
+const cli = join(kit, 'bin/jsk.mjs')
+const add = ['init', '--offline', '--yes', '--source', './vendor/a', '--source', './vendor/b']
+const one = ['init', '--offline', '--yes', '--source', './vendor/a']
+const frozen = ['init', '--offline', '--frozen-lockfile', '--yes']
+
+function snapshot(root) {
+  return readdirSync(root, {recursive: true, withFileTypes: true}).map(item => {
+    const path = join(item.parentPath, item.name)
+    return [path, statSync(path).mtimeMs, item.isFile() && digest(readFileSync(path))]
+  })
+}
+
+function fixture(t) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-install-')))
+  t.after(() => rmSync(base, {recursive: true, force: true}))
+  const cwd = join(base, '项目 路径')
+  const env = {...process.env, TMPDIR: base, HOME: base, CODEX_HOME: join(base, '.codex')}
+  const lock = join(cwd, 'skills-lock.json')
+  const target = name => join(cwd, '.agents/skills', name)
+  const source = name => join(cwd, 'vendor', name)
+  for (const name of ['a', 'b']) {
+    mkdirSync(source(name), {recursive: true})
+    writeFileSync(join(source(name), 'SKILL.md'),
+      '---\nname: ' + name + '\ndescription: demo\ndisable-model-invocation: true\n---\nBody\n')
+    writeFileSync(join(source(name), 'LICENSE'), 'license ' + name)
+  }
+  function invoke(entry, ...args) {
+    const result = spawnSync(process.execPath, [entry, ...args, '--json'], {cwd, env, encoding: 'utf8'})
+    assert.ok(result.stdout, result.stderr)
+    const data = JSON.parse(result.stdout)
+    assert.equal(result.status, data.error || data.blocked ? 1 : 0, result.stderr)
+    return data
+  }
+  return {base, cwd, env, lock, target, source, invoke, run: (...args) => invoke(cli, ...args)}
+}
+
+test('upstream local copy preserves the whole skill and repeated init writes nothing', t => {
+  const f = fixture(t)
+  writeFileSync(join(f.cwd, '.gitignore'), '/personal\n')
+  const installed = f.run(...add)
+  assert.deepEqual(installed.installed, ['a', 'b'])
+  for (const row of installed.skills) {
+    assert.equal(row.action, 'reuse')
+    assert.equal(row.locked.source, './vendor/' + row.name)
+    assert.equal(row.locked.computedHash, row.installedHash)
+    for (const file of ['LICENSE', 'SKILL.md']) {
+      assert.deepEqual(readFileSync(join(row.path, file)), readFileSync(join(f.source(row.name), file)))
+    }
+  }
+  assert.equal(readFileSync(join(f.cwd, '.gitignore'), 'utf8'), '/personal\n')
+  const before = snapshot(f.cwd)
+  assert.equal(f.run('doctor').blocked, false)
+  assert.deepEqual(f.run(...add).installed, [])
+  assert.deepEqual(snapshot(f.cwd), before)
+})
+
+test('frozen install in a new directory needs only the lock and relative sources, even without git or npm', t => {
+  const from = fixture(t)
+  const to = fixture(t)
+  rmSync(join(to.cwd, 'vendor'), {recursive: true})
+  writeFileSync(join(from.source('a'), 'script.mjs'), 'export const value = 1')
+  writeFileSync(join(from.source('b'), '模板.md'), '# 模板')
+  writeFileSync(from.source('LICENSE'), 'collection license')
+  const bundle = join(from.base, '离线 介质')
+  const pin = spawnSync(process.execPath, [join(kit, 'scripts/pin.mjs'), bundle, from.source('')])
+  assert.equal(pin.status, 0, pin.stderr.toString())
+  const media = join(bundle, 'vendor/skills')
+  assert.equal(readFileSync(join(media, 'LICENSE'), 'utf8'), 'collection license')
+  const entry = join(bundle, 'bin/jsk.mjs')
+  const args = [entry, 'init', '--offline', '--source', join(media, 'a/SKILL.md'), '--source', join(media, 'b')]
+  from.env.PATH = ''
+  const plan = from.invoke(...args, '--dry-run')
+  assert.deepEqual(plan.skills.map(row => row.importTo), ['a', 'b'].map(name => from.source('skills/' + name)))
+  assert.equal(existsSync(from.lock), false)
+  const installed = from.invoke(...args, '--yes', '--version', plan.version)
+  assert.deepEqual(installed.installed, ['a', 'b'])
+  const bytes = readFileSync(from.lock)
+  assert.ok(!bytes.includes(from.base))
+  cpSync(from.lock, to.lock)
+  cpSync(from.source('skills'), to.source('skills'), {recursive: true})
+  to.env.PATH = ''
+  rmSync(media, {recursive: true})
+  const preview = to.invoke(entry, ...frozen, '--dry-run')
+  assert.equal(preview.blocked, false)
+  assert.equal(existsSync(to.target('a')), false)
+  const result = to.invoke(entry, ...frozen, '--version', preview.version)
+  assert.deepEqual(result.installed, ['a', 'b'])
+  for (const name of result.installed) {
+    for (const file of readdirSync(from.source(name))) {
+      assert.deepEqual(readFileSync(join(to.target(name), file)), readFileSync(join(from.source(name), file)))
+    }
+  }
+  assert.equal(to.invoke(entry, 'doctor', '--offline').blocked, false)
+  assert.deepEqual(readFileSync(to.lock), bytes)
+  const before = snapshot(to.cwd)
+  assert.deepEqual(to.invoke(entry, ...frozen).installed, [])
+  assert.deepEqual(snapshot(to.cwd), before)
+})
+
+test('a mixed lock never downloads missing entries or overwrites modified copies', t => {
+  const f = fixture(t)
+  assert.deepEqual(f.run(...add).installed, ['a', 'b'])
+  const lock = JSON.parse(readFileSync(f.lock))
+  lock.skills.a = {...lock.skills.a, source: 'example/remote', sourceType: 'github', commit: 'a'.repeat(40)}
+  writeFileSync(f.lock, JSON.stringify(lock))
+  rmSync(f.target('b'), {recursive: true})
+  assert.deepEqual(f.run(...frozen).installed, ['b'])
+  rmSync(f.target('b'), {recursive: true})
+  writeFileSync(join(f.target('a'), 'LICENSE'), 'user')
+  const before = snapshot(f.cwd)
+  assert.ok(f.run(...frozen).skills[0].issues.some(issue => issue.code === 'MODIFIED'))
+  assert.deepEqual(snapshot(f.cwd), before)
+  rmSync(f.target('a'), {recursive: true})
+  lock.skills.c = lock.skills.a
+  writeFileSync(f.lock, JSON.stringify(lock))
+  const missing = f.run(...frozen)
+  assert.equal(missing.blocked, true)
+  assert.deepEqual(missing.skills.filter(s => s.action === 'missing').map(s => s.name), ['a', 'c'])
+  assert.equal(existsSync(f.target('b')), false)
+  assert.equal(readFileSync(f.lock, 'utf8'), JSON.stringify(lock))
+})
+
+test('frozen selection rejects missing locks, new selections, unavailable sources and missing dependencies', t => {
+  const f = fixture(t)
+  assert.equal(f.run(...frozen).problems[0].code, 'EMPTY_LOCK')
+  assert.equal(f.run(...frozen, '--skill', 'a').error, 'USAGE')
+  const file = join(f.source('a'), 'SKILL.md')
+  writeFileSync(file, readFileSync(file, 'utf8').replace('---\nBody', 'metadata:\n  jsk-requires: "b"\n---\nBody'))
+  assert.deepEqual(f.run(...add).installed, ['a', 'b'])
+  rmSync(join(f.cwd, '.agents'), {recursive: true})
+  const lock = JSON.parse(readFileSync(f.lock))
+  const {a, b} = lock.skills
+  const expectIssue = (code, name) => {
+    writeFileSync(f.lock, JSON.stringify(lock))
+    const result = f.run(...frozen)
+    assert.equal(result.blocked, true)
+    assert.ok(result.skills.find(s => s.name === name).issues.some(issue => issue.code === code))
+    assert.equal(existsSync(f.target('a')), false)
+    assert.equal(readFileSync(f.lock, 'utf8'), JSON.stringify(lock))
+  }
+  a.sourceUrl = 'https://example.invalid/other'
+  expectIssue('SOURCE_CONFLICT', 'a')
+  delete a.sourceUrl
+  delete lock.skills.b
+  expectIssue('MISSING_DEPENDENCY', 'a')
+  lock.skills.b = b
+  writeFileSync(join(f.source('b'), 'LICENSE'), 'changed')
+  expectIssue('SOURCE_CHANGED', 'b')
+  rmSync(f.source('b'), {recursive: true})
+  expectIssue('LOCAL_SOURCE', 'b')
+})
+
+test('edited installed files, unmanaged targets and source edits block the entire batch', t => {
+  const f = fixture(t)
+  assert.deepEqual(f.run(...one).installed, ['a'])
+  const installed = join(f.target('a'), 'SKILL.md')
+  const original = readFileSync(installed, 'utf8')
+  writeFileSync(installed, original.replace('disable-model-invocation: true\n', ''))
+  for (const [file, expected] of [[installed, 'MODIFIED'], [join(f.source('a'), 'LICENSE'), 'SOURCE_CHANGED']]) {
+    if (expected === 'SOURCE_CHANGED') {
+      writeFileSync(installed, original)
+      writeFileSync(file, 'new license')
+    }
+    const before = snapshot(f.cwd)
+    const plan = f.run(...add)
+    assert.ok(plan.skills[0].issues.some(i => i.code === expected))
+    assert.deepEqual(snapshot(f.cwd), before)
+    assert.ok(!existsSync(f.target('b')))
+  }
+  writeFileSync(join(f.source('a'), 'LICENSE'), 'license a')
+  cpSync(f.source('b'), f.target('b'), {recursive: true})
+  const before = snapshot(f.cwd)
+  assert.equal(f.run(...add).skills[1].issues[0].code, 'UNMANAGED')
+  assert.deepEqual(snapshot(f.cwd), before)
+})
+
+test('a saved preview rejects changed sources and raw lock edits before any project write', t => {
+  const f = fixture(t)
+  f.run(...one)
+  for (const file of [join(f.source('b'), 'LICENSE'), f.lock]) {
+    const {version} = f.run(...add, '--dry-run')
+    writeFileSync(file, readFileSync(file, 'utf8') + '\n')
+    const before = snapshot(f.cwd)
+    assert.equal(f.run(...add, '--version', version).error, 'PREVIEW_CHANGED')
+    assert.deepEqual(snapshot(f.cwd), before)
+  }
+})
+
+test('a symlinked target parent cannot redirect publication outside the project', t => {
+  const f = fixture(t)
+  const elsewhere = join(f.base, 'elsewhere')
+  mkdirSync(elsewhere)
+  symlinkSync(elsewhere, join(f.cwd, '.agents'))
+  assert.equal(f.run(...one).error, 'UNSAFE_TARGET')
+  assert.deepEqual(readdirSync(elsewhere), [])
+  assert.ok(!existsSync(f.lock))
+})
+
+test('failure preparing the second source leaves the lock and both targets unpublished', t => {
+  const f = fixture(t)
+  const file = join(f.source('b'), 'SKILL.md')
+  const original = readFileSync(file, 'utf8')
+  writeFileSync(file, original.replace('description: demo\n', ''))
+  const failed = f.run(...add)
+  assert.ok(failed.error)
+  assert.ok(!existsSync(f.lock))
+  assert.ok(!existsSync(f.target('a')))
+  assert.ok(!existsSync(f.target('b')))
+  writeFileSync(file, original)
+  assert.deepEqual(f.run(...add).installed, ['a', 'b'])
+})
+
+test('a late edit during isolated preparation invalidates the confirmed plan before publication', t => {
+  const f = fixture(t)
+  f.run(...one)
+  const original = readFileSync(f.lock)
+  const file = join(f.target('a'), 'LICENSE')
+  const preload = join(f.base, 'edit.mjs')
+  writeFileSync(preload, [
+    "import fs from 'node:fs'",
+    "import {syncBuiltinESMExports} from 'node:module'",
+    'const copy = fs.copyFileSync',
+    'fs.copyFileSync = function(from, to, ...args) {',
+    '  copy(from, to, ...args)',
+    '  if (from === ' + JSON.stringify(f.lock) + ') fs.writeFileSync(' + JSON.stringify(file) + ', "human")',
+    '}',
+    'syncBuiltinESMExports()'
+  ].join('\n'))
+  const proc = spawnSync(process.execPath, ['--import', preload, cli, ...add, '--json'],
+    {cwd: f.cwd, env: f.env, encoding: 'utf8'})
+  assert.equal(JSON.parse(proc.stdout).error, 'PREVIEW_CHANGED', proc.stderr)
+  assert.equal(readFileSync(file, 'utf8'), 'human')
+  assert.deepEqual(readFileSync(f.lock), original)
+  assert.ok(!existsSync(f.target('b')))
+})
+
+// Pause a real process at an observed filesystem boundary, without product test flags.
+async function paused(f, destination) {
+  const preload = join(f.base, 'pause.mjs')
+  writeFileSync(preload, [
+    "import fs from 'node:fs'",
+    "import {syncBuiltinESMExports} from 'node:module'",
+    'const rename = fs.renameSync',
+    'fs.renameSync = function(from, to) {',
+    '  rename(from, to)',
+    '  if (to !== ' + JSON.stringify(destination) + ') return',
+    "  fs.writeSync(1, 'ready')",
+    '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12000)',
+    '}',
+    'syncBuiltinESMExports()'
+  ].join('\n'))
+  const child = spawn(process.execPath, ['--import', preload, cli, ...add, '--json'], {cwd: f.cwd, env: f.env})
+  const exit = once(child, 'exit')
+  const ready = await Promise.race([once(child.stdout, 'data'), exit])
+  assert.equal(String(ready[0]), 'ready')
+  return async () => {
+    child.kill('SIGKILL')
+    assert.equal((await exit)[1], 'SIGKILL')
+  }
+}
+
+for (const point of ['lock', 'first source']) {
+  test('concurrent init and SIGKILL immediately after ' + point + ' leave a recoverable plan', async t => {
+    const f = fixture(t)
+    const kill = await paused(f, point === 'lock' ? f.lock : f.target('a'))
+    try {
+      assert.equal(f.run(...add).error, 'INIT_BUSY')
+    } finally {
+      await kill()
+    }
+    const report = f.run('doctor', '--offline')
+    const expected = point === 'lock' ? ['a', 'b'] : ['b']
+    assert.deepEqual(report.skills.filter(s => s.action === 'missing').map(s => s.name), expected)
+    const first = point === 'lock' ? null : snapshot(f.target('a'))
+    assert.deepEqual(f.run(...add).installed, expected)
+    if (first) assert.deepEqual(snapshot(f.target('a')), first)
+    assert.equal(f.run('doctor').blocked, false)
+    assert.deepEqual(readdirSync(join(f.cwd, '.jsk')), ['init.lock'])
+    const before = snapshot(f.cwd)
+    assert.deepEqual(f.run(...add).installed, [])
+    assert.deepEqual(snapshot(f.cwd), before)
+  })
+}
+
+test('an edit to a completed source during interruption prevents the retry writing the next one', async t => {
+  const f = fixture(t)
+  const kill = await paused(f, f.target('a'))
+  await kill()
+  writeFileSync(join(f.target('a'), 'LICENSE'), 'preserve')
+  const before = snapshot(f.cwd)
+  assert.equal(f.run(...add).blocked, true)
+  assert.ok(!existsSync(f.target('b')))
+  assert.deepEqual(snapshot(f.cwd), before)
+})
+
+test('a v1 lock stays intact while the official installer rehearses migration on a copy', async t => {
+  const f = fixture(t)
+  cpSync(f.source('a'), f.target('a'), {recursive: true})
+  const computedHash = digest('LICENSElicense aSKILL.md' + readFileSync(join(f.target('a'), 'SKILL.md'), 'utf8'))
+  writeFileSync(f.lock, JSON.stringify({version: 1, skills: {a: {sourceType: 'local', source: './vendor/a', computedHash}}}))
+  const before = snapshot(f.cwd)
+  const result = f.run(...add)
+  assert.equal(result.problems[0].code, 'LEGACY_LOCK')
+  assert.equal(result.skills[0].installedHash, computedHash)
+  const copy = join(f.base, 'rehearsal')
+  cpSync(f.cwd, copy, {recursive: true})
+  await installSkills('./vendor/b', {cwd: copy, agents: ['universal'], mode: 'copy', telemetry: false})
+  const migrated = JSON.parse(readFileSync(join(copy, 'skills-lock.json')))
+  assert.equal(migrated.version, 2)
+  assert.ok(migrated.skills.a.computedHash)
+  assert.notEqual(migrated.skills.a.computedHash, computedHash)
+  assert.equal(f.run('doctor', '--root', copy).blocked, false)
+  assert.deepEqual(snapshot(f.cwd), before)
+})
+
+test('standalone jsk-swarm finds its reference and matching project CLI from the installed entry', t => {
+  const f = fixture(t)
+  mkdirSync(join(f.cwd, 'node_modules'))
+  symlinkSync(kit, join(f.cwd, 'node_modules/jsk'))
+  const args = ['init', '--skill', 'jsk-swarm', '--offline', '--yes']
+  const result = f.run(...args)
+  assert.deepEqual(result.installed, ['jsk-swarm'])
+  const folder = f.target('jsk-swarm')
+  assert.ok(existsSync(join(folder, 'references/commands.md')))
+  assert.ok(result.skills[0].userOnly)
+  assert.equal(result.skills[0].locked.source, './vendor/skills/jsk-swarm')
+  const proc = spawnSync(process.execPath, [join(folder, 'jsk.mjs'), 'status', '--json'],
+    {cwd: f.cwd, env: f.env, encoding: 'utf8'})
+  assert.equal(proc.status, 0, proc.stderr)
+  assert.equal(JSON.parse(proc.stdout).database, join(f.cwd, '.jsk/runtime/runtime.db'))
+  assert.deepEqual(f.run(...args).installed, [])
+  assert.equal(f.run('doctor').blocked, false)
+})

@@ -1,0 +1,10 @@
+{
+  "name": "jsk",
+  "version": "0.2.0-wave.0.1",
+  "private": true,
+  "type": "module",
+  "bin": { "jsk": "bin/jsk.mjs" },
+  "engines": { "node": ">=22.20.0" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "skills": "1.11.0" }
+}
