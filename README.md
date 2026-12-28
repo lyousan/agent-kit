@@ -14,6 +14,8 @@ npx skills@latest add lyousan/agent-kit
 
 本地源码也可以直接安装，例如 `npx skills@latest add ../agent-kit`。本地来源写入的相对路径需要在恢复时可访问。
 
+已有项目工作流时，使用 `/jsk-setup 将项目工作流迁移到 jsk，先预览入口替换和切回方式`。核对项目导航、角色文档、派工模板和可发现的技能。新工作树先按项目锁恢复依赖。用新会话确认从接手、独审到交付都走同一套入口。只切换恢复 Hook 仍会沿用原来的新任务指令。
+
 ### Codex 压缩恢复（从 RC3 开始）
 
 在 macOS 或 Linux 的 Git 主工作区里说 `/jsk-setup 启用 Codex 恢复 Hook`。确认变更后，在可信项目中用 `/hooks` 核实并信任新定义。压缩或续接原会话时，匹配的 Agent 会收到 Run、状态与重读提示。新会话或关闭 Hook 时，直接用 `/jsk-swarm 继续当前任务`。

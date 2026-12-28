@@ -10,6 +10,8 @@ CLI 0.3.0 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执�
 
 先单独查 `jsk status --json`，核对项目导航、用户授权及停止点。只看面板用 `jsk board`，向用户报告负责人、阻塞和待裁决事项。已有 Run 或发生压缩，先恢复。
 
+用户指定 jsk 时，本次工作包与各派工树统一用 jsk 接手、记录和交还。项目角色、原生验证与交付条件继续适用。遇到旧工作流指令，指出冲突，沿原 Run 核实在途写者；切换入口交给 /jsk-setup。
+
 ## 单票
 
 1. `jsk context --task FILE --json` 同时返回任务和项目约定。读原票及相关 rules.documents，核对来源、验收和依赖。任务图从 frontier 选一张获授权的票，限定编号时预览与接手同用 --only。见[本地任务图](references/commands.md#读取本地任务图)。
