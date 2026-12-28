@@ -34,7 +34,7 @@
 
 ## 2. 用户如何使用
 
-首次接入可以直接告诉 Agent “帮我给这个项目接入 jsk，沿用现有约定”。[接入引导](#setup)由 Agent 主持。v0.2 已交付接入引导和 `/jsk-swarm`。v0.3 计划补齐下表的规格、独审和交付入口，各入口可独立使用。单票省略 Wave，已有候选可直接审查，已有 PR 可直接核对交付。优先沿用项目验收编号，缺少编号时引用原票据和验收原文。
+首次接入可以直接告诉 Agent “帮我给这个项目接入 jsk，沿用现有约定”。[接入引导](#setup)由 Agent 主持。v0.2 已交付接入引导和 `/jsk-swarm`。v0.3 Wave 3 加入 `/jsk-review`，Wave 4 加入 `/jsk-spec` 和 `/jsk-pr`，各入口可独立使用。单票省略 Wave，已有候选可直接审查，已有 PR 可直接核对交付。优先沿用项目验收编号，缺少编号时引用原票据和验收原文。
 
 | 入口 | 需要作出的判断 | 留下的结果 |
 |---|---|---|
@@ -155,6 +155,8 @@ jsk context --json
 | 自选 | 任意可用入口及所需依赖，允许单独启用审查 |
 | Team | Daily 加 `jsk-spec`、`jsk-swarm`、`jsk-review`、`jsk-pr`，v0.3 起试用 |
 
+Team 由用户选择。用 `jsk init --preset team --dry-run --json` 查看项目差量。选用配套离线集合时加 `--source "$kit/vendor/skills" --offline`，需要接入导航时再加 `--workflow`。当前 Team 展开后共 14 个技能，其中 10 个来自 Daily。四个入口都使用同版 jsk-swarm 旁的执行脚本。
+
 预设是发行时审核过的选择清单。项目安装后的实际版本、文件摘要和来源只由 `skills-lock.json` 记录。重新恢复现有项目按锁执行，新增入口才重新计算依赖。升级预设先展示拟增删项及上游调用限制、脚本、参考资料的变化。
 
 依赖规则随 jsk 发布，记录适用的上游版本、引用出处、关系和触发条件。第一组兼容夹具采用 bodapi 使用的 Matt 提交 `49dd158d1076134a641b33efb035946536778336`。
@@ -209,13 +211,13 @@ node "$kit/bin/jsk.mjs" doctor --offline
 
 **已有 GitHub 锁的项目**可以直接使用内容匹配的已安装副本。新工作树缺少远程条目时，离线预检逐项列出缺口并停止远程恢复。需要长期离线复现时，在准备环境将对应版本导入仓内目录，通过上游重新生成本地来源条目，逐项比对内容与来源差异后再提交。混合锁执行整份离线恢复前，必须确认所有待恢复条目都能从本地取得。
 
-联网的新克隆可使用两仓已有的冻结恢复方式。
+联网时先用 `jsk init --refresh --frozen-lockfile --dry-run --json` 核对来源、目标与差异，确认后改用 `--yes --version HASH`。v2 缺项在临时目录使用两仓已有的冻结恢复方式。
 
 ```sh
 npx --yes skills@1.11.0 install --agent universal --frozen-lockfile --no-config --no-telemetry
 ```
 
-冻结模式约束的是锁文件。上游恢复可能重写与锁不符的安装副本。已有修改的工作树先用 `jsk doctor` 检查冲突，保留定制后再恢复。缺失的锁、旧格式迁移、更新来源与常规恢复分开处理。
+上游在读取 v1 锁时会清空缺项的迁移摘要。jsk 在临时目录按原来源用同版上游准备缺项，再用 v1 算法核对原摘要与技能路径。未固定提交的来源可能已变化。摘要不同则保留现场，在独立副本找回对应版本后比对。迁移、更新来源另行确认。
 
 <a id="tracker"></a>
 
@@ -247,6 +249,8 @@ npx --yes skills@1.11.0 install --agent universal --frozen-lockfile --no-config 
 
 技能可以从 GitHub 分发，票据仍能全部保存在本地。对于已有的 GitHub 任务，断网后使用最近一次读取的票据快照，展示核对时间，继续已授权且修改权明确的本地工作。依赖新远端事实的派工、接管和合并等待重新核对。重连后先比较原版本、最新指令和停止点，再按原操作 ID 查询是否已写入。
 
+v0.3 Wave 1 为 bodapi 和 prismitm 的旧计划提供[只读恢复](../skills/jsk-swarm/references/commands.md#legacy-wave)。按标记或旧标题定位唯一六列表，保留原文和行号。按记录定位首个未核销波次，同时标出需回查的更早证据。显式刷新时查同仓 PR 和主线包含关系。Agent 核对项目验收、未列出的 PR、当事人和最新指令。
+
 需要迁移本地任务到 GitHub 时，先预览父票、子票与依赖映射，按依赖顺序补齐编号。重试前回读已有记录。切换后标明哪个来源负责后续更新。保留 Run 与历史证据，避免两个来源各自派工。
 
 <a id="runtime"></a>
@@ -263,8 +267,13 @@ Runtime 是脚本按需调用的本地库。一个项目共用一份 SQLite，�
 | 用户控制 | `control pause / resume / cancel` | 有来源的暂停、明确继续或取消 |
 | 同票分工 | `board`、`dispatch`、`withdraw`、`close` | 看现场、预留、撤回、核对交回的候选 |
 | 多人协作 | `ask`、`answer`、`wait`、`revise` | 找到待答者、等候采纳、发起返修 |
-| 宿主与恢复 | `hosts`、`inspect`、`reconcile`、`reassign`、`handoff` | 定位宿主、核实原启动、换绑和交接 |
-| v0.3 审查材料 | `review package` | 根据角色汇集固定候选与获准材料 |
+| 宿主与恢复 | `hosts`、`inspect`、`reconcile`、`reassign`、`handoff` | 定位宿主、核实原启动、换绑和交接。可选 `hook` 提示重读当前会话的工作包 |
+| v0.3 审查材料 | `review prepare`、`review show`、`review record`、`review decide` | 固定只读候选，记录独审与逐项裁决，沿用 revise 返修 |
+| v0.3 规格和交付 | `spec`、`pr`、`publication reconcile` | 本地草案、显式刷新预览、逐项授权、回读和中断核实 |
+
+[规格入口](../skills/jsk-spec/SKILL.md)从 Markdown 草案读取验收场景、纵向票和真实前置依赖。旧票按同仓全部状态和明确映射复用。已有正文和人工进度由项目保留，自动增量限于新票、缺少的关系、计划行和票号索引。Agent 负责核实主题、范围与验收语义。
+
+[交付入口](../skills/jsk-pr/SKILL.md)从已有 PR 或本地报告开始。用户说明本波目标和停止点，Agent 核实每次推送、发布和合并权限，用项目原生工具验证。维护者可以先看草稿、首败、重试、未验项与证据。已合并时按原提交、实际树、主线和子票核销，父票保留到整体核验通过。
 
 `checkpoint summary / inspect` 用于只读调查，`checkpoint reconcile` 凭核实依据补原回执。会话绑定、底层步骤、版本比较、等待登记和收件项随上表操作完成。工作报告按需附候选和材料引用。常规路径由 Skill 直接引导，Agent 按需查看差异。
 

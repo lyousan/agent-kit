@@ -1,36 +1,48 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
+import { readFileSync } from 'node:fs'
 import { check, projectAt } from '../src/project.mjs'
 import { context } from '../src/frontier.mjs'
 import { showRules } from '../src/rules.mjs'
+import { showWave } from '../src/wave.mjs'
 
 const report = ['binding', 'message', 'candidate', 'evidence', 'todo', 'source']
 const commands = {
   init: ['preset', 'skill', 'source', 'offline', 'frozen-lockfile', 'refresh', 'dry-run', 'yes', 'version', 'workflow', 'tracker', 'repo', 'ignore'],
   doctor: ['offline'],
-  context: ['task', 'only', 'repo', 'refresh', 'write', 'coordinate'],
-  accept: ['run', 'dispatch', 'invite', 'task', 'only', 'repo', 'refresh', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
+  context: ['task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate'],
+  pr: ['report', 'repo', 'pull', 'refresh', 'binding', 'source', 'version', 'authorize', 'yes'],
+  spec: ['task', 'repo', 'parent', 'map', 'refresh', 'binding', 'source', 'version', 'yes'],
+  'publication reconcile': ['binding', 'run', 'claim', 'operation', 'refresh', 'stopped', 'evidence'],
+  accept: ['delivery', 'publish', 'run', 'dispatch', 'invite', 'task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
   status: ['run', 'since'],
+  hook: [],
+  'review prepare': ['mode', 'reason', 'binding', 'dispatch', 'candidate', 'reviewer', 'writer', 'base', 'file', 'scope', 'evidence', 'unverified', 'refresh'],
+  'review decide': ['binding', 'review', 'finding', 'decision', 'evidence', 'source', 'cause', 'notify'],
+  'review show': ['run', 'review'],
+  'review record': ['binding', 'review', 'source', 'report', 'refresh'],
   board: ['run', 'insighter'],
   hosts: [],
   inspect: ['run', 'dispatch'],
   reconcile: ['binding', 'run', 'claim', 'dispatch', 'stopped', 'evidence'],
-  dispatch: ['binding', 'step', 'tree', 'worker', 'write', 'goal', 'through', 'orca', 'task', 'version'],
-  'handoff prepare': ['run', 'binding', 'through', 'to', 'source', 'evidence', 'stopped', 'isolated', 'handoff'],
-  'handoff claim': ['run', 'handoff', 'through', 'owner', 'source'],
-  'handoff confirm': ['run', 'handoff', 'through', 'claim', 'source'],
+  dispatch: ['binding', 'step', 'tree', 'worker', 'write', 'goal', 'through', 'orca', 'task', 'version', 'refresh'],
+  'handoff inspect': ['run', 'orca-run'],
+  'handoff prepare': ['orca-run', 'run', 'binding', 'through', 'to', 'source', 'evidence', 'stopped', 'isolated', 'handoff'],
+  'handoff claim': ['sequence', 'run', 'handoff', 'through', 'owner', 'source'],
+  'handoff confirm': ['sequence', 'run', 'handoff', 'through', 'claim', 'source', 'refresh'],
   'handoff cancel': ['binding', 'handoff', 'through', 'source'],
   ask: ['binding', 'to', 'message'],
   answer: ['binding', 'reply', 'message'],
   wait: ['binding', 'step', 'after', 'through'],
-  revise: ['binding', 'dispatch', 'candidate', 'evidence', 'through'],
-  reassign: ['binding', 'dispatch', 'worker', 'through', 'source', 'evidence', 'stopped', 'isolated'],
+  revise: ['worker', 'refresh', 'binding', 'dispatch', 'candidate', 'evidence', 'through'],
+  reassign: ['refresh', 'binding', 'dispatch', 'worker', 'through', 'source', 'evidence', 'stopped', 'isolated'],
   close: ['binding', 'dispatch', 'candidate', 'evidence'],
   withdraw: ['binding', 'dispatch', 'source', 'through', 'stopped', 'isolated', 'evidence'],
   'checkpoint comment': ['binding', 'source', 'message'],
+  'checkpoint github': ['binding', 'source', 'kind', 'revision', 'set', 'refresh', 'yes'],
   'checkpoint summary': ['run'],
-  'checkpoint inspect': ['run', 'operation'],
-  'checkpoint reconcile': ['binding', 'operation', 'retry', 'attempt', 'stopped', 'evidence'],
+  'checkpoint inspect': ['run', 'operation', 'refresh'],
+  'checkpoint reconcile': ['run', 'claim', 'binding', 'operation', 'retry', 'attempt', 'stopped', 'evidence', 'refresh'],
   resume: ['run', 'binding', 'through', 'owner', 'takeover', 'source', 'stopped', 'isolated', 'confirm', 'refresh'],
   'control pause': ['run', 'source'],
   'control resume': ['run', 'source', 'pause'],
@@ -51,24 +63,26 @@ if (process.argv.includes('--help') || process.argv.length === 2) {
 
 function parse() {
   const [verb, ...args] = process.argv.slice(2)
-  const command = ['control', 'checkpoint', 'handoff'].includes(verb) ? verb + ' ' + args.shift() : verb
+  const command = ['control', 'checkpoint', 'handoff', 'review', 'publication'].includes(verb) ? verb + ' ' + args.shift() : verb
   check(Object.hasOwn(commands, command), 'USAGE', 'jsk ' + Object.keys(commands).join(' | '))
   const options = { json: { type: 'boolean' } }
-  const request = !['init', 'doctor', 'checkpoint'].includes(verb) || command === 'checkpoint comment'
+  const request = !['init', 'doctor', 'checkpoint'].includes(verb) || ['checkpoint comment', 'checkpoint github'].includes(command)
   for (const key of ['root', ...commands[command]]) options[key] = {type: 'string'}
   if (request) options.request = {type: 'string'}
-  if (options.write) options.write.multiple = true
+  for (const key of ['write', 'writer', 'file']) if (options[key]) options[key].multiple = true
+  if (options.set) options.set.multiple = true
   if (command === 'init') {
     options.source.multiple = true
     options.skill.multiple = true
   }
-  for (const key of ['stopped', 'fact', 'isolated', 'refresh', 'retry', 'offline', 'frozen-lockfile', 'dry-run', 'yes', 'workflow', 'ignore']) {
+  for (const key of ['stopped', 'fact', 'isolated', 'refresh', 'retry', 'offline', 'frozen-lockfile', 'dry-run', 'yes', 'publish', 'workflow', 'ignore']) {
     if (options[key]) options[key].type = 'boolean'
   }
   const {values} = parseArgs({ args, options })
   for (const [key, value] of Object.entries(values)) {
     check(value === true || [value].flat().every(item => item.trim()), 'EMPTY_VALUE', '--' + key)
   }
+  if (values.report === '-') values.report = readFileSync(0, 'utf8')
   return {command, values}
 }
 
@@ -93,18 +107,22 @@ function showWrite(write) {
 
 function showTask({root, task, spec, tickets, frontier, snapshot, busy, write}) {
   if (tickets) {
-    const lines = [task.title || task.file, showWrite(write), '可选 ' + (frontier.join(', ') || '无')]
+    const selection = snapshot?.wave ? '依赖与占用初筛 ' : '可选 '
+    const lines = [task.title || task.file, showWrite(write), selection + (frontier.join(', ') || '无')]
     if (snapshot) {
       lines.push(task.file + ' · 快照 ' + snapshot.at + (snapshot.refreshed ? ' · 已刷新' : ' · 本地缓存，认领前须刷新'))
       for (const change of snapshot.changes) lines.push('变更 ' + JSON.stringify(change))
       if (task.pending.length) lines.push('待确认 ' + task.pending.join(', '))
+      if (snapshot.wave) lines.push(showWave(snapshot.wave))
+      if (task.wave) lines.push('协调 Wave ' + task.wave + ' · 授权票 ' + task.only + ' · ' + task.version)
     }
     if (task.file !== spec) lines.push(task.goal, ...task.criteria)
     for (const ticket of tickets) {
       const reasons = ticket.reasons.map(explain)
       if (ticket.accepted) reasons.unshift(snapshot ? '已关闭' : '已验收')
       if (ticket.verify?.length) reasons.push('核实关闭依据 ' + ticket.verify.join(', '))
-      const ready = snapshot && !snapshot.refreshed ? '刷新后再认领' : '可认领'
+      let ready = snapshot && !snapshot.refreshed ? '刷新后再认领' : '可认领'
+      if (snapshot?.wave) ready = '先核实 Wave、授权和停止点'
       const version = frontier.includes(ticket.file) ? ' ' + ticket.version : ''
       lines.push(ticket.file + ' · ' + (reasons.join('，') || ready) + version)
     }
@@ -125,7 +143,8 @@ function showRun({run, database, binding, confirm, receipt, invite, claim, execu
     [run.id, run.state, run.recovering && '待确认', run.blocked && '受阻',
       run.stopped && '已停写', run.held && '持权', run.owner, run.role, run.phase].filter(Boolean).join(' · '),
     'through ' + run.through + ' · controlRev ' + run.controlRev + ' · contextRev ' + run.contextRev,
-    '停止点 ' + run.stop, run.constraint, showWrite(run.write), ...others, run.blocked && '阻塞 ' + run.blocked.message,
+    '停止点 ' + run.stop, run.delivery && '交付上限 ' + run.delivery, run.constraint, showWrite(run.write), ...others, run.blocked && '阻塞 ' + run.blocked.message,
+    run.task.wave && 'Wave ' + run.task.wave + ' · 授权票 ' + run.task.only,
     run.task.github && '认领快照 ' + run.task.at,
     (run.state === 'paused' || run.recovering) && '只核对恢复材料，待恢复确认且 active 后再读取业务输入',
     run.pending && '在途 ' + run.pending, run.summary, run.todo && '待办 ' + run.todo
@@ -139,7 +158,7 @@ function showRun({run, database, binding, confirm, receipt, invite, claim, execu
     for (const op of operations || [operation]) lines.push(JSON.stringify(op))
     if (observation) lines.push('现场 ' + JSON.stringify(observation))
     if (next) lines.push(next)
-    if (execute === false) lines.push('本次未执行文件写入')
+    if (execute === false) lines.push('本次未执行写入')
     return lines.filter(Boolean).join('\n')
   }
   if (run.operations?.length) {
@@ -155,6 +174,7 @@ function showRun({run, database, binding, confirm, receipt, invite, claim, execu
     if (run.blocked) lines.push('解除条件 ' + run.blocked.until + ' · ' + run.blocked.responsible)
   }
   if (execute === false) lines.push('重复请求，原回执位置 ' + receipt.through)
+  if (receipt?.review) lines.push('审查 ' + receipt.review)
   if (receipt?.dispatch) lines.push('派工 ' + receipt.dispatch)
   if (receipt?.dispatch) {
     const host = run.dispatches.find(item => item.id === receipt.dispatch)?.host
@@ -163,10 +183,21 @@ function showRun({run, database, binding, confirm, receipt, invite, claim, execu
   }
   if (invite) lines.push('invite ' + invite)
   if (run.handoff) lines.push('交接 ' + run.handoff.id + ' · ' + run.handoff.state)
+  if (run.handoff?.host) lines.push('用 handoff inspect --run ' + run.id + ' 核对 Orca 归属和消息，禁止重复切换')
   if (claim) lines.push('claim ' + claim)
   if (binding) lines.push('binding ' + binding)
   if (confirm) lines.push('confirm ' + confirm)
   return lines.filter(Boolean).join('\n')
+}
+
+if (process.argv[2] === 'hook') {
+  try {
+    const {sessionHint} = await import('../src/session.mjs')
+    console.log(JSON.stringify(sessionHint(JSON.parse(readFileSync(0, 'utf8')))))
+  } catch {
+    console.log('{}')
+  }
+  process.exit(0)
 }
 
 try {
@@ -179,12 +210,22 @@ try {
     result = await preview(project.root, command, values)
     render = showPreview
     if (result.blocked) process.exitCode = 1
+  } else if (command === 'spec' || command === 'pr' || command === 'publication reconcile') {
+    const {publication, showPublication} = await import('../src/publication.mjs')
+    result = publication(project, command, values)
+    render = showPublication
   } else if (command === 'context') {
     result = context(project, values.task, values.only, values)
     render = data => [data.task && showTask(data), showRules(data.rules)].filter(Boolean).join('\n')
   } else {
     result = (await import('../src/runtime.mjs')).runtime(command, project, values)
-    if (command === 'hosts') render = host => host.available ? 'Orca 本机 · ' + host.agents.join('、') : '可用手工工作包'
+    if (command === 'review show') render = (await import('../src/review.mjs')).showPackage
+    else if (command === 'hosts') render = host => host.available ? 'Orca 本机 · ' + host.agents.join('、') : '可用手工工作包'
+    else if (command === 'handoff inspect') render = host => [
+      'Orca ' + host.runId + ' · 代次 ' + host.generation + (host.bound ? ' · 当前会话持有' : host.idle ? ' · 当前会话空闲' : ' · 归属待核实'),
+      '消息位置 ' + host.sequence + ' · 未读 ' + host.unread.length + (host.gap ? ' · 消息有缺口' : ''),
+      ...host.workers.map(w => w.task + ' · ' + w.dispatch + ' · ' + w.state)
+    ].join('\n')
     else if (command === 'inspect') render = view => 'Orca · ' + view.state + (view.exact ? ' · 精确关联' : ' · 待核实')
     else render = command === 'board' ? (await import('../src/dispatch.mjs')).showBoard : showRun
   }

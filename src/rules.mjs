@@ -11,6 +11,7 @@ const names = {
   triage: /^(?:Triage labels?|分流规则|分诊标签)$/i
 }
 const defaults = {tracker: 'issue-tracker.md', domain: 'domain.md', triage: 'triage-labels.md'}
+const projectRoles = ['coordinator', 'implementer', 'reviewer', 'fixer']
 
 export function readDocument(root, path) {
   check(!path.startsWith('/') && !path.includes('\\') && !path.split('/').includes('..') &&
@@ -51,7 +52,8 @@ function references(nav, paths) {
     for (const match of line.matchAll(/\[([^\]]+)\]\(([^)#]+\.md)(?:#[^)]*)?\)|\x60([^\x60]+\.md)\x60/gi)) {
       const path = normalize(match[2] || match[3])
       if (/^\w+:/.test(path) || /^GLOSSARY(-MAP)?\.md$/i.test(basename(path))) continue
-      const type = Object.keys(defaults).find(key => basename(path) === defaults[key] || names[key].test(match[1])) ||
+      const type = projectRoles.find(role => match[1]?.toLowerCase() === role || basename(path) === role + '.md') ||
+        Object.keys(defaults).find(key => basename(path) === defaults[key] || names[key].test(match[1])) ||
         Object.keys(names).find(key => names[key].test(section))
       if (type) paths[type].set(path, nav.path)
     }
@@ -82,13 +84,12 @@ export function roleFor(status, mapping) {
 export function rulesAt(root) {
   const navigation = ['CLAUDE.md', 'AGENTS.md'].map(path => document(root, 'navigation', path, 'project'))
     .filter(doc => doc.hash)
-  const paths = {tracker: new Map(), domain: new Map(), triage: new Map()}
+  const paths = Object.fromEntries([...Object.keys(defaults), ...projectRoles].map(type => [type, new Map()]))
   const pending = []
   const documents = [...navigation]
   for (const nav of navigation) references(nav, paths)
-  for (const [type, filename] of Object.entries(defaults)) {
-    const sources = paths[type]
-    if (!sources.size) sources.set('docs/agents/' + filename, 'default')
+  for (const [type, sources] of Object.entries(paths)) {
+    if (!sources.size && defaults[type]) sources.set('docs/agents/' + defaults[type], 'default')
     if (sources.size > 1) pending.push({code: 'RULE_CONFLICT', type, paths: [...sources.keys()]})
     for (const [path, source] of sources) {
       const doc = document(root, type, path, source)
@@ -132,8 +133,18 @@ export function describeRules(root, rules) {
     : []
   const review = [...pending]
   if (remotes.length > 1) review.push({code: 'MULTIPLE_REMOTES', remotes})
-  return {...details, remotes, documents: documents.map(({text, ...doc}) => doc), pending: review,
-    capabilities: {local: 'Markdown', github: 'read-only --refresh'}}
+  const baselines = []
+  for (const doc of documents) {
+    for (const [line] of prose(doc.text || '').lines) {
+      for (const match of line.matchAll(/(?:--base[= ]+|merge-base\s+\S+\s+)([\w.-]+\/[\w./-]+)/g)) {
+        baselines.push({ref: match[1], path: doc.path, excerpt: line.trim()})
+      }
+    }
+  }
+  if (new Set(baselines.map(item => item.ref)).size > 1) review.push({code: 'VERIFY_BASE', baselines})
+  return {...details, remotes, baselines, documents: documents.map(({text, ...doc}) => doc), pending: review,
+    capabilities: {local: 'Markdown', github: 'read-only --refresh',
+      publication: ['spec', 'pr'], delivery: ['push', 'pr', 'merge']}}
 }
 
 export function showRules(rules) {
@@ -141,6 +152,7 @@ export function showRules(rules) {
     '可用来源 · 本地 ' + rules.capabilities.local + ' · GitHub ' + rules.capabilities.github]
   for (const doc of rules.documents) lines.push([doc.type, doc.path, doc.source, doc.hash, doc.summary].join(' · '))
   if (rules.labels) lines.push('分流 ' + JSON.stringify(rules.labels))
+  for (const base of rules.baselines) lines.push('基线线索 ' + base.ref + ' · ' + base.path)
   for (const item of rules.pending) lines.push('待确认 ' + JSON.stringify(item))
   return lines.join('\n')
 }

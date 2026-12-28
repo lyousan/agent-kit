@@ -186,7 +186,7 @@ test('automation requires a selection and rejects contradictory or unsupported c
   const f = project(t)
   assert.deepEqual(f.run('init', '--yes').fields, ['preset', 'skill'])
   assert.equal(f.run('init', '--yes', '--dry-run', '--skill', 'tdd').mode, 'preview')
-  assert.equal(f.run('init', '--preset', 'team').error, 'UNKNOWN_PRESET')
+  assert.equal(f.run('init', '--preset', 'other').error, 'UNKNOWN_PRESET')
   assert.equal(f.run('init', '--offline', '--refresh').error, 'CONFLICT')
 })
 
@@ -233,4 +233,18 @@ test('explicit GitHub preview resolves a pinned tree with GET only and retains i
   const row = f.run(...args, '--refresh').skills[0]
   assert.equal(row.commit, commit)
   assert.deepEqual(row.files, ['SKILL.md', 'LICENSE'])
+})
+
+test('Team extends Daily explicitly, deduplicates workflow and detects conflicting sources', t => {
+  const f = project(t)
+  const team = f.run('init', '--preset', 'team', '--workflow', '--dry-run')
+  const daily = f.run('init', '--preset', 'daily', '--dry-run')
+  assert.deepEqual(team.skills.slice(0, 10).map(row => row.name), daily.skills.map(row => row.name))
+  const entries = team.skills.slice(10)
+  assert.deepEqual(entries.map(row => row.name), ['jsk-spec', 'jsk-swarm', 'jsk-review', 'jsk-pr'])
+  assert.ok(entries.every(row => row.userOnly))
+  assert.deepEqual(f.run('init', '--workflow', '--dry-run').skills.map(row => row.name), ['jsk-swarm'])
+  f.put('vendor/jsk-pr', 'jsk-pr')
+  const conflict = f.run('init', '--preset', 'team', '--offline', '--source', './vendor', '--yes')
+  assert.ok(conflict.problems.some(p => p.code === 'PRESET_MISMATCH' && p.chain[0] === 'jsk-pr'))
 })

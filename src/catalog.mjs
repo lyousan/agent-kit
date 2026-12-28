@@ -8,6 +8,9 @@ import { discover, folderSnapshot, inside, skillHeader } from './skill-files.mjs
 
 export const daily = ['tdd', 'diagnosing-bugs', 'grill-me', 'grill-with-docs', 'prototype', 'research', 'writing-for-agents']
 
+const workflowSkills = ['jsk-spec', 'jsk-swarm', 'jsk-review', 'jsk-pr']
+export const presets = {daily, team: [...daily, ...workflowSkills]}
+
 // Audited calls in SKILL.md at matt.commit. References and credits stay in the folder.
 const calls = new Map([
   ['grill-me', ['grilling']],
@@ -107,10 +110,10 @@ export function catalog(root, args, problems, locked = {}) {
   const available = new Map()
   const selected = new Set()
   const inputs = args.source ? [...args.source] : [matt.source]
-  const bundled = join(kit, 'skills/jsk-swarm')
-  if (!args.source || args.workflow) inputs.push(bundled)
+  const bundled = workflowSkills.map(name => join(kit, 'skills', name))
+  if (!args.source || args.workflow || args.preset === 'team') inputs.push(...bundled)
   for (const input of new Set(inputs)) {
-    if (input === bundled && !args.source?.includes(input) && available.has('jsk-swarm')) continue
+    if (bundled.includes(input) && !args.source?.includes(input) && available.has(basename(input))) continue
     try {
       const repo = input.match(/^(?:https:\/\/github\.com\/)?([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?(?:@([a-f0-9]{40}))?\/?$/i)
       const remote = repo && (input === matt.source || !existsSync(resolve(root, input)))
@@ -151,6 +154,13 @@ export function expand(names, available, problems, preset) {
       return
     }
     const [skill] = paths
+    if (preset === 'team' && workflowSkills.includes(name)) {
+      const path = join(kit, 'skills', name)
+      if (skill.computedHash !== folderSnapshot(path).computedHash) {
+        problems.push({code: 'PRESET_MISMATCH', chain: next, paths: [origin(skill), path],
+          options: ['核对 Team 入口与 CLI 版本', '用 --skill 自选其他版本']})
+      }
+    }
     const reviewed = preset && daily.includes(next[0]) && releaseSkill(name)
     if (reviewed && skill.computedHash !== reviewed.computedHash) {
       problems.push({code: 'PRESET_MISMATCH', chain: next, paths: [origin(skill), origin(reviewed)],

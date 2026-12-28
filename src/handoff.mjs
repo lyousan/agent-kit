@@ -1,6 +1,13 @@
+import { verifyHost } from './orca-handoff.mjs'
+import { unresolved } from './checkpoint.mjs'
 import { randomUUID } from 'node:crypto'
 import { check, digest } from './project.mjs'
 import { checkPosition, invitation, requireFields } from './recovery.mjs'
+
+function available(run, owner) {
+  return !run.dispatches.some(d => d.owner === owner &&
+    (d.state === 'active' || (d.repair && d.state === 'reserved')))
+}
 
 function verifiedExit(args) {
   requireFields(args, 'evidence', 'source')
@@ -22,13 +29,13 @@ function rotate(run, owner, args) {
   delete run.handoff
 }
 
-export function handoff(run, command, args) {
+export function handoff(run, command, args, host) {
   check(run.held && run.dispatches && run.state !== 'stopping', 'NOT_READY', '请核对协调 Run 与控制状态')
   requireFields(args, 'through', 'source')
   checkPosition(run, args.through)
   const current = run.handoff
   if (command === 'handoff prepare') {
-    check(!run.pending, 'OPERATION_PENDING', '请先核实协调者未决操作')
+    check(!run.pending || (!args.binding && (unresolved(run)?.github || run.publishingNow)), 'OPERATION_PENDING', '请先核实协调者未决操作')
     if (args.binding) {
       check(!current && run.binding === args.binding && !run.recovering, 'STALE_BINDING', '请核对当前协调者和交接')
     } else {
@@ -41,7 +48,7 @@ export function handoff(run, command, args) {
         run.handoffs.push({...current, state: 'superseded', evidence: args.evidence})
       }
     }
-    run.handoff = {id: randomUUID(), state: 'prepared', from: run.owner, target: args.to,
+    run.handoff = {id: randomUUID(), state: 'prepared', host: verifyHost(run, command, args, host), from: run.owner, target: args.to,
       generation: run.generation, through: run.through + 1, source: args.source, evidence: args.evidence}
     return
   }
@@ -50,8 +57,9 @@ export function handoff(run, command, args) {
   if (command === 'handoff claim') {
     requireFields(args, 'owner', 'request')
     check(current.state === 'prepared' && (!current.target || current.target === args.owner) &&
-      args.owner !== run.owner && !run.dispatches.some(d => d.state === 'active' && d.owner === args.owner),
+      args.owner !== run.owner && available(run, args.owner),
       'HANDOFF_BUSY', '请核对接收者和现有绑定')
+    current.receiver = verifyHost(run, command, args, host)
     current.state = 'claimed'
     current.owner = args.owner
     current.claimedAt = run.through + 1
@@ -62,6 +70,7 @@ export function handoff(run, command, args) {
   if (command === 'handoff cancel') {
     check(run.binding === args.binding && current.state === 'prepared' && !current.evidence,
       'HANDOFF_BUSY', '仅原协调者可撤回无人认领的正常交接')
+    verifyHost(run, command, args, host)
     current.state = 'cancelled'
     rotate(run, run.owner, args)
     return
@@ -71,6 +80,8 @@ export function handoff(run, command, args) {
   check(run.state === 'active', 'PAUSED', '确认前须获得用户授权并解除暂停')
   check(!run.pending && !run.dispatches.some(d => d.state === 'reserved' && d.host?.state === 'uncertain'),
     'OPERATION_PENDING', '先核实在途外部操作')
+  check(available(run, current.owner), 'HANDOFF_BUSY', '接收者已承担实施或返修')
+  run.orca = verifyHost(run, command, args, host)
   current.state = 'confirmed'
   run.recovering = false
   run.stopped = false

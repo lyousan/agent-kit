@@ -4,14 +4,20 @@ import { checkPosition, requireFields } from './recovery.mjs'
 import { claimVersion, loadTasks } from './frontier.mjs'
 import { describeRules } from './rules.mjs'
 
-export function relatedTicket(project, run, args, rules) {
+export function relatedTicket(project, run, args, rules, current) {
   const step = run.dispatches?.find(item => item.id === args.dispatch)
   const file = args.task || step?.ticket?.file
-  if (!file) return
-  check(run.task.only && !run.task.github, 'INVALID_SCOPE', '请先在原票明确 --only 授权范围')
-  const current = loadTasks(project, run.task.file, run.task.only, {rules})
-  check(!file.includes('#'), 'LOCAL_ONLY', '跨票派工仅支持本地 Markdown')
+  if (!file) {
+    if (run.task.github && args.step) {
+      check(run.waits?.some(wait => wait.step === args.step && wait.readyAt),
+        'INVALID_SCOPE', '请指定授权子票，整合步骤须先等待已采纳候选')
+    }
+    return
+  }
+  check(run.task.only && Boolean(run.task.github) === file.includes('#'), 'INVALID_SCOPE', '请核对任务来源及 --only 范围')
   const ticket = current.tickets && loadTasks(project, file, run.task.only, {rules})
+  if (run.task.github) check(ticket?.snapshot?.revision === current.snapshot.revision,
+    'STALE_REFRESH', '请重读父票和派工票')
   check(ticket?.spec && ticket.spec === current.spec && ticket.task.file !== ticket.spec &&
     ticket.task.file !== run.task.file, 'INVALID_SCOPE', '请选择同一任务图的其他授权票')
   const [entry] = ticket.tickets
@@ -22,7 +28,7 @@ export function relatedTicket(project, run, args, rules) {
   } else {
     check(step.ticket.version === ticket.task.version, 'TASK_CHANGED', '目标票已变化')
   }
-  return ticket.task
+  return {...ticket.task, wave: run.task.wave}
 }
 
 export function question(run, actor, args, command) {
@@ -82,7 +88,7 @@ export function refreshWaits(run) {
   }
 }
 
-export function revise(run, args) {
+export function revise(run, args, repair) {
   requireFields(args, 'dispatch', 'candidate', 'evidence', 'through')
   checkPosition(run, args.through)
   const old = run.dispatches.find(d => d.id === args.dispatch)
@@ -93,6 +99,14 @@ export function revise(run, args) {
   const {root, write, step, owner, goal, ticket} = old
   const next = {id: randomUUID(), root, write, step, owner, goal, ticket, previous: old.id,
     feedback: args.evidence, state: 'reserved', through: old.through}
+  if (repair) {
+    next.repair = repair
+    next.owner = args.worker || owner
+    next.goal = '只修复已裁决阻塞 ' + repair.fixes.map(f => f.id).join(', ')
+    delete next.feedback
+  }
+  const wait = run.waits?.find(w => w.consumedBy === old.id)
+  if (wait) wait.consumedBy = next.id
   run.dispatches.push(next)
   return next.id
 }

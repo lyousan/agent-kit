@@ -15,8 +15,9 @@ const schema = `
   PRAGMA user_version = 1;
 `
 
-function configure(db, writable) {
-  db.exec('PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA')
+function configure(db, writable, hook) {
+  db.exec(hook ? 'PRAGMA busy_timeout=100' : 'PRAGMA busy_timeout=2000')
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA')
   if (writable) db.exec('PRAGMA journal_mode=DELETE')
   else db.exec('PRAGMA query_only=ON')
   for (const [name, expected] of Object.entries({ journal_mode: 'delete', synchronous: 3, foreign_keys: 1 })) {
@@ -40,7 +41,8 @@ function markInstance(marker, instance) {
 
 // The adjacent identity survives removal or replacement of the database.
 export function withStore(project, command, action) {
-  const writable = command !== 'status'
+  const writable = command !== 'status' && command !== 'hook'
+  check(!project.reviewOnly || !writable, 'READ_ONLY', '审查入口仅供读取')
   const database = join(project.storage, 'runtime.db')
   const marker = join(project.storage, 'instance')
   const create = command === 'accept' || command === 'refresh'
@@ -53,9 +55,10 @@ export function withStore(project, command, action) {
   // SQLite may need to roll back pages spilled before SIGKILL. The application
   // still runs only SELECTs on this connection, including during recovery.
   const journal = existsSync(database + '-journal')
+  check(!project.reviewOnly || !journal, 'RECOVERY_REQUIRED', '请由持权人核实原库回滚日志')
   const db = new DatabaseSync(database, {readOnly: !writable && !journal})
   try {
-    configure(db, writable)
+    configure(db, writable, command === 'hook')
     db.exec(writable ? 'BEGIN IMMEDIATE' : 'BEGIN')
     const {user_version: version} = db.prepare('PRAGMA user_version').get()
     if (version === 0 && !existsSync(marker)) {

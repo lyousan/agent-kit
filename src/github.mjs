@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { prose, repository, roleFor, roles } from './rules.mjs'
 import { check, digest } from './project.mjs'
 import { withStore } from './store.mjs'
+import { readWave, waveContext } from './wave.mjs'
 
 const reference = /^(?:([a-z0-9-]+\/[a-z0-9_.-]+))?#([1-9]\d*)$/i
 const states = new Set(roles)
@@ -30,10 +31,14 @@ function endpoint(file) {
   return '/repos/' + repo + '/issues/' + number
 }
 
-export function get(path, list = false, optional = false) {
-  const args = ['api', '--hostname', 'github.com', '--method', 'GET', path + (list ? '?per_page=100' : '')]
+export function get(path, list = false, optional = false, field) {
+  const args = ['api', '--hostname', 'github.com', '--method', 'GET', path + (list ? (path.includes('?') ? '&' : '?') + 'per_page=100' : '')]
   if (list) args.push('--paginate', '--slurp')
-  const result = spawnSync('gh', args, {encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024})
+  const read = () => spawnSync('gh', args, {encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024})
+  let result = read()
+  if (result.status === 1 && /(?:\bEOF|connection reset by peer|\(HTTP 50[234]\))\s*$/i.test(result.stderr)) {
+    result = read()
+  }
   if (result.status !== 0) {
     if (optional && /\(HTTP (404|410|501)\)/.test(result.stderr || '')) return null
     check(false, 'REFRESH_FAILED', '读取失败，保留原快照 ' + path + ' ' + (result.error?.code || result.status))
@@ -45,6 +50,7 @@ export function get(path, list = false, optional = false) {
     check(false, 'INCOMPLETE_RESPONSE', path)
   }
   if (!list) return value
+  if (field && Array.isArray(value)) value = value.map(page => page?.[field])
   check(Array.isArray(value) && value.length && value.every(Array.isArray), 'INCOMPLETE_RESPONSE', path)
   return value.flat()
 }
@@ -89,15 +95,36 @@ function readComments(path, issue, repo, pending) {
   const kinds = new Set()
   return rows.map(({id, html_url, body, user}) => {
     check(Number.isSafeInteger(id) && typeof body === 'string', 'INCOMPLETE_RESPONSE', path + '/comments')
-    let kind
-    if (['bodapi', 'prismitm'].includes(project)) {
-      kind = ['implement', 'wave-plan'].find(name => body.startsWith('<!-- ' + project + '-' + name + ' -->'))
-      if (kind && kinds.has(kind)) pending.push('重复评论 ' + kind)
-      if (kind) kinds.add(kind)
-    }
+    const kind = ['implement', 'wave-plan'].find(name => body.startsWith('<!-- ' + project + '-' + name + ' -->'))
+    if (kind && kinds.has(kind)) pending.push('重复评论 ' + kind)
+    if (kind) kinds.add(kind)
     const revision = id + '-' + digest(body.replaceAll('\r\n', '\n')).slice(0, 16)
     return {id, url: html_url, author: user?.login, kind, revision, body}
   })
+}
+
+function readPull(repo, number) {
+  const path = '/repos/' + repo
+  const pull = get(path + '/pulls/' + number, false, true)
+  if (!pull) return {number}
+  const sha = /^[a-f0-9]{40}$/
+  check(String(pull.number) === number && pull.base?.repo?.full_name?.toLowerCase() === repo &&
+    pull.base.ref && sha.test(pull.head?.sha) && ['open', 'closed'].includes(pull.state) &&
+    typeof pull.merged === 'boolean', 'INCOMPLETE_RESPONSE', path + '/pulls/' + number)
+  const result = {number, state: pull.merged ? 'merged' : pull.state, base: pull.base.ref, head: pull.head.sha}
+  if (pull.merged) {
+    check(pull.state === 'closed' && sha.test(pull.merge_commit_sha), 'INCOMPLETE_RESPONSE', path + '/pulls/' + number)
+    result.merge = pull.merge_commit_sha
+    if (result.base === 'main') {
+      const comparison = get(path + '/compare/' + result.merge + '...main?per_page=1', false, true)
+      if (comparison) {
+        check(comparison.base_commit?.sha === result.merge &&
+          ['identical', 'ahead', 'behind', 'diverged'].includes(comparison.status), 'INCOMPLETE_RESPONSE', path + '/compare')
+        result.inMain = ['identical', 'ahead'].includes(comparison.status)
+      }
+    }
+  }
+  return result
 }
 
 function readIssue(file) {
@@ -155,6 +182,8 @@ function readIssue(file) {
   const data = {file, title: raw.title, url: raw.html_url, updated: raw.updated_at, state: raw.state,
     reason: raw.state_reason, labels, body, criteria, comments,
     isSpec, parent, children: local(children), blockedBy: local(blockedBy), relations, pending}
+  const wave = readWave(data)
+  if (wave?.pullIds.length) data.pulls = Object.fromEntries(wave.pullIds.map(id => [id, readPull(repo, id)]))
   return {...data, version: digest(JSON.stringify(data))}
 }
 
@@ -203,7 +232,7 @@ function refresh(project, file) {
         const old = JSON.parse(row.data)
         if (old.version !== entry.version) {
           changes.push({file: id, before: old.version, after: entry.version,
-            previous: directives(old), current: directives(entry)})
+            previous: {...directives(old), pulls: old.pulls}, current: {...directives(entry), pulls: entry.pulls}})
         }
       }
       save.run(id, before + 1, at, JSON.stringify(entry))
@@ -283,7 +312,7 @@ export function githubTasks(project, source, only, renew, inspect) {
       return ticket
     })
     const snapshot = {at, revision: current, refreshed: Boolean(update), changes: update?.changes || [],
-      tracker: source.tracker, issues: [...records.values()]}
+      tracker: source.tracker, issues: [...records.values()], wave: waveContext(spec || root, only, tickets, records)}
     const task = {
       file: root.file, ref: JSON.stringify([project.project, 'github', root.file]),
       github: true, only, at, sourceVersion: root.version, version: root.isSpec ? root.version : tickets[0].version,

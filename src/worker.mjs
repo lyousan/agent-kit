@@ -12,15 +12,21 @@ function member(run, id, project) {
   return item
 }
 
-export function workerInputs(project, run, id, rules) {
+export function workerInputs(project, run, id, rules, joining, refresh) {
   const item = member(run, id, project)
   verifyScope(project, item)
   const origin = projectAt(run.root)
   check(origin.project === project.project && origin.root === run.root, 'WRONG_PROJECT', '请核对原协调工作树')
   const shared = materials(origin)
   const ticket = item.ticket || run.task
-  const task = loadTasks(origin, ticket.file, ticket.only).task
-  return {shared, task, versions: materials(project, rules),
+  if (ticket.github && joining) check(refresh, 'REFRESH_REQUIRED', '接手 GitHub 派工须显式刷新')
+  const parent = run.task.github && loadTasks(origin, run.task.file, run.task.only, {wave: run.task.wave, continuing: true, refresh})
+  const graph = item.ticket || !parent ? loadTasks(origin, ticket.file, ticket.only) : parent
+  if (parent) {
+    check(parent.snapshot.revision === graph.snapshot.revision, 'STALE_REFRESH', '请重新核对派工')
+    check(parent.task.version === run.task.version, 'TASK_CHANGED', '请核对原 Wave')
+  }
+  return {shared, task: graph.task, snapshot: graph.snapshot, versions: materials(project, rules),
     documents: rules.documents.map(doc => join(project.root, doc.path))}
 }
 
@@ -41,10 +47,11 @@ function verifyInputs(run, item, inputs, command) {
 export function workerView(run, item) {
   const {bindingHash, ...step} = item
   const held = item.state === 'active'
-  return {...step, id: run.id, dispatch: item.id, role: 'Worker', phase: item.state,
+  return {...step, id: run.id, dispatch: item.id, role: item.repair ? 'Fixer' : 'Worker', phase: item.state,
     state: held ? run.state : item.state, held, task: item.ticket || run.task, taskRoot: run.root,
     through: run.through, scope: item.write.targets.map(t => t.path).join(', '),
     skill: run.skill, cli: run.cli, source: run.source, stop: run.stop, constraint: run.constraint,
+    wave: run.task.wave, verified: run.verified, sharedScope: run.scope,
     questions: run.questions?.filter(q => q.to === item.id || q.from === item.id),
     sharedContextRev: run.contextRev, sharedDecisions: run.decisions,
     controlRev: run.controlRev, controls: run.controls,
@@ -73,6 +80,10 @@ export function updateWorker(run, project, command, args, request, id, inputs, r
     check(run.state === 'active' && !run.recovering && !run.stopped && !run.blocked && !run.pending,
       'NOT_READY', '请核对协调者和控制状态')
     check(item.state === 'reserved' && item.host?.state !== 'cleared', 'NOT_RESERVED', '请核对是否已接手或撤回')
+    if (item.repair) {
+      check(item.owner !== run.owner && item.owner !== run.handoff?.owner &&
+        !run.reviews.some(r => r.reviewer === item.owner), 'WRONG_RECIPIENT', '请核对协调和修复角色')
+    }
     const expected = item.inviteHash ?? digest(invitation(run, item.id, item.generation))
     check(args.owner === item.owner && digest(args.invite) === expected,
       'WRONG_RECIPIENT', '请核对定向工作包与接收者')

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installSkills } from 'skills'
+import { folderSnapshot } from '../src/skill-files.mjs'
 import { digest } from '../src/project.mjs'
 
 const kit = fileURLToPath(new URL('..', import.meta.url))
@@ -248,7 +249,7 @@ test('a late edit during isolated preparation invalidates the confirmed plan bef
 })
 
 // Pause a real process at an observed filesystem boundary, without product test flags.
-async function paused(f, destination) {
+async function paused(f, destination, args = add) {
   const preload = join(f.base, 'pause.mjs')
   writeFileSync(preload, [
     "import fs from 'node:fs'",
@@ -262,7 +263,7 @@ async function paused(f, destination) {
     '}',
     'syncBuiltinESMExports()'
   ].join('\n'))
-  const child = spawn(process.execPath, ['--import', preload, cli, ...add, '--json'], {cwd: f.cwd, env: f.env})
+  const child = spawn(process.execPath, ['--import', preload, cli, ...args, '--json'], {cwd: f.cwd, env: f.env})
   const exit = once(child, 'exit')
   const ready = await Promise.race([once(child.stdout, 'data'), exit])
   assert.equal(String(ready[0]), 'ready')
@@ -343,4 +344,138 @@ test('standalone jsk-swarm finds its reference and matching project CLI from the
   assert.equal(JSON.parse(proc.stdout).database, join(f.cwd, '.jsk/runtime/runtime.db'))
   assert.deepEqual(f.run(...args).installed, [])
   assert.equal(f.run('doctor').blocked, false)
+})
+
+function mirror(t, version) {
+  const f = fixture(t)
+  const git = (...args) => execFileSync('git', args, {cwd: f.base, env: f.env, encoding: 'utf8'}).trim()
+  const repo = join(f.base, 'mirror')
+  mkdirSync(repo)
+  cpSync(f.source('a'), join(repo, 'skills/a'), {recursive: true})
+  git('init', '-q', repo)
+  git('-C', repo, 'add', '.')
+  git('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'fixture')
+  const commit = git('-C', repo, 'rev-parse', 'HEAD')
+  // Only Git transport is substituted. Run the real skills installer against a local commit.
+  const wrapper = join(f.base, 'git.mjs')
+  const executable = git('--exec-path') + '/git'
+  writeFileSync(wrapper, '#!' + process.execPath + '\n' + `
+    import {spawnSync} from 'node:child_process'
+    import {appendFileSync} from 'node:fs'
+    const args = process.argv.slice(2).map(arg => {
+      if (/^https:\\/\\/github.com\\/example\\/mirror(?:\\.git)?$/.test(arg)) {
+        appendFileSync(process.env.LOG, arg + '\\n')
+        return process.env.MIRROR
+      }
+      return arg
+    })
+    const env = {...process.env, GIT_ALLOW_PROTOCOL: 'file'}
+    process.exit(spawnSync(process.env.REAL_GIT, args, {env, stdio: 'inherit'}).status ?? 1)
+  `, {mode: 0o755})
+  symlinkSync(wrapper, join(f.base, 'git'))
+  const guard = join(f.base, 'offline.mjs')
+  writeFileSync(guard, "globalThis.fetch = async () => { throw Error('offline') }")
+  const log = join(f.base, 'requests')
+  Object.assign(f.env, {PATH: f.base + ':' + f.env.PATH, MIRROR: repo, LOG: log, REAL_GIT: executable,
+    NODE_OPTIONS: '--import=' + guard})
+  const entry = {sourceType: 'github', source: 'example/mirror', skillPath: 'skills/a/SKILL.md',
+    computedHash: folderSnapshot(f.source('a'), version).computedHash}
+  if (version === 2) entry.commit = commit
+  writeFileSync(f.lock, JSON.stringify({version, skills: {a: entry}}, null, 2))
+  return {...f, log}
+}
+
+for (const version of [1, 2]) {
+  test('frozen GitHub v' + version + ' uses upstream only after confirmation and preserves the original lock', t => {
+    const f = mirror(t, version)
+    const global = join(f.base, '.agents/skills/a')
+    cpSync(f.source('a'), global, {recursive: true})
+    writeFileSync(join(global, 'LICENSE'), 'user')
+    const before = readFileSync(f.lock)
+    const args = ['init', '--refresh', '--frozen-lockfile']
+    const preview = f.run(...args, '--dry-run')
+    assert.equal(preview.blocked, false)
+    assert.equal(preview.skills[0].ambiguous, true)
+    assert.equal(f.run(...frozen).blocked, true)
+    assert.equal(existsSync(f.log), false)
+    const result = f.run(...args, '--yes', '--version', preview.version)
+    assert.deepEqual(result.installed, ['a'], JSON.stringify(result))
+    const requests = readFileSync(f.log, 'utf8')
+    assert.match(requests, /example\/mirror/)
+    assert.deepEqual(f.run(...args, '--yes').installed, [])
+    writeFileSync(join(f.target('a'), 'LICENSE'), 'project')
+    assert.equal(f.run(...args, '--yes').blocked, true)
+    assert.equal(readFileSync(join(f.target('a'), 'LICENSE'), 'utf8'), 'project')
+    assert.equal(readFileSync(join(global, 'LICENSE'), 'utf8'), 'user')
+    assert.equal(readFileSync(f.log, 'utf8'), requests)
+    assert.deepEqual(readFileSync(f.lock), before)
+  })
+}
+
+test('failed frozen restore reports the upstream cause without terminal redraws', t => {
+  const f = mirror(t, 2)
+  f.env.MIRROR = join(f.base, 'missing-source')
+  const result = f.run('init', '--refresh', '--frozen-lockfile', '--yes')
+  assert.equal(result.error, 'RESTORE_FAILED')
+  assert.match(result.message, /example\/mirror/)
+  assert.ok(!result.message.includes('\x1b'))
+  assert.equal(existsSync(f.target('a')), false)
+})
+
+test('a legacy source that has drifted never publishes a partial restore', t => {
+  const f = mirror(t, 1)
+  const lock = JSON.parse(readFileSync(f.lock))
+  lock.skills.a.computedHash = 'a'.repeat(64)
+  lock.skills.b = {source: './vendor/b', sourceType: 'local', computedHash: folderSnapshot(f.source('b'), 1).computedHash}
+  writeFileSync(f.lock, JSON.stringify(lock))
+  const result = f.run('init', '--frozen-lockfile', '--refresh', '--yes')
+  assert.equal(result.error, 'INSTALL_MISMATCH', JSON.stringify(result))
+  assert.equal(existsSync(f.target('a')), false)
+  assert.equal(existsSync(f.target('b')), false)
+  assert.equal(readFileSync(f.lock, 'utf8'), JSON.stringify(lock))
+})
+
+test('interrupted online restore reuses the published remote and only fills the local gap', async t => {
+  const f = mirror(t, 2)
+  const lock = JSON.parse(readFileSync(f.lock))
+  lock.skills.b = {source: './vendor/b', sourceType: 'local', skillPath: 'SKILL.md',
+    computedHash: folderSnapshot(f.source('b')).computedHash}
+  writeFileSync(f.lock, JSON.stringify(lock))
+  const args = ['init', '--refresh', '--frozen-lockfile', '--yes']
+  const kill = await paused(f, f.target('a'), args)
+  await kill()
+  assert.equal(existsSync(f.target('b')), false)
+  const requests = readFileSync(f.log, 'utf8')
+  assert.deepEqual(f.run(...args).installed, ['b'])
+  assert.equal(readFileSync(f.log, 'utf8'), requests)
+  assert.equal(readFileSync(f.lock, 'utf8'), JSON.stringify(lock))
+})
+
+test('jsk-review installs its matching swarm entry offline', t => {
+  const f = fixture(t)
+  mkdirSync(join(f.cwd, 'node_modules'))
+  symlinkSync(kit, join(f.cwd, 'node_modules/jsk'))
+  const args = ['init', '--skill', 'jsk-review', '--offline', '--yes']
+  assert.deepEqual(f.run(...args).installed.sort(), ['jsk-review', 'jsk-swarm'])
+  assert.ok(existsSync(join(f.target('jsk-review'), 'SKILL.md')))
+  assert.deepEqual(f.run(...args).installed, [])
+  assert.equal(f.run('doctor').blocked, false)
+})
+
+test('spec and PR share swarm, preserve local edits and restore from the upstream lock', t => {
+  const f = fixture(t)
+  mkdirSync(join(f.cwd, 'node_modules'))
+  symlinkSync(kit, join(f.cwd, 'node_modules/jsk'))
+  const args = ['init', '--skill', 'jsk-spec,jsk-pr', '--offline', '--yes']
+  assert.deepEqual(f.run(...args).installed.sort(), ['jsk-pr', 'jsk-spec', 'jsk-swarm'])
+  const lock = readFileSync(f.lock)
+  rmSync(f.target('jsk-spec'), {recursive: true})
+  assert.deepEqual(f.run(...frozen).installed, ['jsk-spec'])
+  assert.deepEqual(readFileSync(f.lock), lock)
+  assert.deepEqual(f.run(...args).installed, [])
+  const path = join(f.target('jsk-pr'), 'SKILL.md')
+  writeFileSync(path, readFileSync(path, 'utf8') + '\nlocal edits\n')
+  const before = snapshot(f.cwd)
+  assert.ok(f.run(...args).skills.find(row => row.name === 'jsk-pr').issues.some(i => i.code === 'MODIFIED'))
+  assert.deepEqual(snapshot(f.cwd), before)
 })

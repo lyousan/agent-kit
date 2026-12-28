@@ -18,6 +18,8 @@ jsk init --source ./vendor/skills --skill tdd --offline --dry-run
 jsk init --source ./vendor/tdd/SKILL.md --source ./vendor/codebase-design --dry-run
 jsk init --offline --frozen-lockfile --dry-run --json
 jsk init --offline --frozen-lockfile --yes --version HASH --json
+jsk init --refresh --frozen-lockfile --dry-run --json
+jsk init --refresh --frozen-lockfile --yes --version HASH --json
 jsk init --source owner/repo --refresh --skill example --dry-run
 jsk doctor --offline --json
 ```
@@ -32,7 +34,9 @@ Daily 使用 Matt 固定提交 `49dd158d1076134a641b33efb035946536778336` 的审
 
 核对 `skills[].action`、`issues` 和 `problems`。有阻塞时退出码为 1，优先核实路径、版本和本地改动。旧锁在副本中预演迁移。`doctor` 检查项目锁、安装副本、本地来源和可见的全局目录。客户端实际加载项以宿主为准。
 
-### 离线冻结恢复
+### 冻结恢复
+
+每棵工作树从自己的根目录预览。在线选 --refresh，离线选 --offline。在线确认后在独立目录用 skills 1.11.0 按 v2 锁恢复固定提交。v1 缺失条目在临时目录从原来源准备，逐项核对原路径、名称和旧摘要。源已变化时保留项目现场，找回对应版本后重试。锁文件始终沿用原文。doctor 的 LEGACY_LOCK 提醒另行迁移。
 
 把完整工具包放到 `~/.local/share/jsk/<版本>`，从项目根用其中的 `bin/jsk.mjs` 操作。首次安装用本地来源。恢复时带齐项目的 v2 `skills-lock.json` 和原相对路径下的技能源。先用上面的冻结预览查看整份锁。已匹配副本复用，缺失的本地技能标为新增。缺少远端副本、材料变化或条件依赖缺失会阻止整批应用。按原确认版本恢复后，核对锁原文和 `doctor --offline`。中断后重新预览剩余项。
 
@@ -45,6 +49,8 @@ Daily 使用 Matt 固定提交 `49dd158d1076134a641b33efb035946536778336` 的审
 用 `context` 或 `context --task FILE` 查看 `rules`。文档路径相对项目根，`summary` 是开头摘录。按 Matt 五行表的前两列映射角色和实际标签。核实 `pending` 后在 `accept --verified` 写明文件路径、核对结论及用户授权出处。自定义表或多远端也要核对。项目约定在认领后变化时，用原 Run 恢复并重读。缺失的必读材料先找回。
 
 ## 读取本地任务图
+
+项目导航中的 Coordinator、Implementer、Reviewer、Fixer 文件按角色列入 rules.documents。按 rules.baselines 的出处核对实际交付基线，使用 git rev-parse --verify 'REMOTE/main^{commit}' 定位提交。分别核对 GitHub 主仓、远端和基线，将实际选择与依据记入 --verified。
 
 ```text
 jsk context --task .scratch/import/spec.md --only 01,02 --json
@@ -72,6 +78,46 @@ jsk resume --run ID --through N --owner SESSION --source AUTHORIZATION --takeove
 - `snapshot.at` 是本次所用材料中最早的快照时间。`snapshot.issues` 保留正文、关系来源和评论原文。原生关系列表为空时以空列表为准，能力缺失时核对明确的 Parent、Sub-issues 和 Blocked by 字段或章节。引用支持 #编号、仓库加编号、Issue 链接。打开的实现票须有 ready-for-agent 和验收框。
 - 核对 `tickets[].verify` 所列已关闭的依赖，用 `--verified` 记录项目验收依据。bodapi 和 prismitm 还要核对关联 PR、目标分支和合并状态。人工项和未解除的阻塞仍须等待。
 - 重新联网时先刷新当前票，对照 `snapshot.changes`、原始材料、`status --json` 中的来源、决定与停止点。指令和停止点摘录仅识别显式字段，其他评论也参与版本核对。出现 TASK_CHANGED 时先停写，用 `progress --stopped` 登记现场。用户决定取消重开时先按取消流程交还原 Run。
+
+<a id="legacy-wave"></a>
+
+### 从旧计划恢复现场
+
+1. 从父票运行 `jsk context --task '#128' --json`。允许联网时加 --refresh。限制到指定子票时加 --only 129,130。历史材料覆盖父票，only 限制可选票。单看子票可能缺其他波次的事实。
+2. 看 snapshot.at、wave.sources 的评论 ID 与 revision、rows 的原行号和六列内容。旧表的“已合入”需要父子票已完成、各波 PR 唯一且合并证据与 main 一致，才能按历史交付处理。firstUnsettled 按表内顺序定位首个缺少明确核销记录的 Wave。reviewFrom 还会考虑明确引用的子票重开、PR 与主线证据缺失。两者为空时先核对 rows 和 pending。对照原文、施工表、验收表和人工备注，遇到未知状态或歧义保留原候选。
+3. 按 wave.values 找范围和停止点、Owner 约束、派工与修改权、候选、验收、审查、阻塞、裁决和下一步。notes 给出其他显式指令的出处。回查 snapshot.issues 原文及更新后的用户指令，核实角色指定、并发、工作树、未决操作和停写事实。按 rules.documents 读对应角色约定。结论仍适用时记录原裁决与证据版本。
+4. pulls 核对证据列和候选中显式的同仓 PR 链接或 PR #编号。比较实际 HEAD、目标分支、合并 SHA 和 main 包含关系。补查未列出的关联 PR 时，按项目约定对父票和相关子票分别用 `gh pr list --repo OWNER/REPO --state all --search '"#128" in:title,body'`，再按分支核对。已关闭未合并时查原因和遗留 CI。用 git worktree list、git status、git rev-parse HEAD 和项目原生入口核对本地及实际交付候选。候选发生变化时，旧审查与 CI 证据留在原提交。
+5. 按当前授权给出下一步。frontier 只反映票据依赖、范围和本地占用。暂停、角色、项目验收和遗留写权另行核实。保留已确认的限制与出处，接手新票时写入 --source、--verified、--scope、--constraint 与 --stop。
+
+<a id="github-team"></a>
+
+### 父票派工
+
+从协调树执行。按施工表和用户授权核对票号与波次的对应关系。使用上面的最早复核点，疑点未解决先停下。首个版本取父票 task.version，派工用对应 tickets[].version。
+
+```text
+jsk context --task '#128' --wave 5 --only 129,130 --coordinate 2 --refresh --json
+jsk accept --task '#128' --wave 5 --only 129,130 --coordinate 2 --refresh --version HASH --verified BASIS --owner A --source SOURCE --constraint ROLES --stop STOP --json
+jsk dispatch --binding B --through N --step api --worker W1 --tree ../worker --write src/api --task '#129' --version CHILD_HASH --goal GOAL --refresh --json
+```
+
+后续按多人规约执行。Worker 用定向包接手时加 --refresh。派工、返修、换人和协调交接确认各加 --refresh。已接手的原绑定可用本地快照续接。遇到 STALE_REFRESH 重读现场。来源变化先停写核实。整合用 wait 等齐已采纳步骤，再以等待名派工，省略子票。GitHub 子票关闭和本地采纳分别核实。
+
+<a id="github-comment"></a>
+
+### GitHub 父票评论
+
+仅当前 Wave 协调者操作。REV 取 snapshot.wave.sources 的对应 revision，包含评论 ID 和摘要。原执行评论确实缺失时可用 new。预览核对 before、body、目标和授权。下例分别预览执行评论及进度，最后一条仅在用户已明确授权对应写回时使用。
+
+```text
+jsk checkpoint github --binding B --refresh --kind implement --revision REV --set '候选=HEAD abc1234' --set '下一步=等审查' --json
+jsk checkpoint github --binding B --refresh --kind wave-plan --revision REV --set '状态=进行中' --json
+jsk checkpoint github --binding B --refresh --kind wave-plan --revision REV --set '状态=进行中' --source SOURCE --request KEY --yes --json
+```
+
+执行字段沿用原快照，进度字段用表头原文，仅更新本波。每次修改后回读。GitHub 评论接口缺少原子比较写入，发现其他写者先协调停写。新用户约束先登记到本地 Run。写回权限与 PR、推送、合并分别核实。
+
+未决时按下方 checkpoint summary、inspect 和 reconcile 核对，后两条加 --refresh。丢回执先重读原请求。只有确认原尝试退出、远端未生效和重试授权才用 --retry。人工并发编辑时保留现场，核对操作结果与新指令。已授权取消且人工核清冲突时，reconcile 加 --attempt N --stopped --evidence BASIS，记录 reviewed_conflict 后按原流程交还。
 
 <a id="write-scope"></a>
 
@@ -238,9 +284,15 @@ jsk revise --binding B --through N --dispatch D --candidate VERSION --evidence R
 
 跨票时协调者认领首票就用 --only 列全授权编号。对其他同图票按相同 --only、--coordinate 预览，从协调树 dispatch 时加 --task FILE --version HASH。接收者从 taskRoot 核对分派票。等待名称用独立步骤名，等齐经 close 采纳的候选后按该名称派工一次。检查 waits[].missing、readyAt 和 consumedBy。需要返修时对 reported 的原候选用 revise，交付新派工号和 invite。旧候选作为历史保留。
 
+### 可选会话提示
+
+默认关闭。项目可在宿主的 Hook 配置中用 Node 调用固定副本的 jsk.mjs hook，事件从 stdin 输入。Codex 的 SessionStart 选 compact 和 resume，agy 选 SessionStart 和 PreInvocation。Pi 扩展传 client=pi、source=compact 或 resume、session_id 和 cwd。使用同一个 PI_SESSION_ID 接手，回传的 issue 是用于提示去重的 Run ID。接手或确认恢复时，从当前进程的 CODEX_SESSION_ID、CODEX_THREAD_ID、ANTIGRAVITY_CONVERSATION_ID 或 PI_SESSION_ID 保存会话摘要。事件须匹配持权工作树与会话。agy 调用前只对晚于绑定或上次恢复确认的 CHECKPOINT 提示重读。空结果、漏报或关闭 Hook 时沿用手工恢复。
+
+<a id="handoff"></a>
+
 ### 协调权交接
 
-从协调工作树按 status 读取最新 N 和交接 H。交接期间冻结新协调操作，Worker 沿用自己的授权。B 先读工作包、限制、控制与未决操作，认领后用自己的 claim 确认。暂停优先，授权解除后重读。确认只切换本地协调权，外部宿主的控制和收件归属另行核对。
+从协调工作树按 status 读取最新 N 和交接 H。交接期间冻结新协调操作，Worker 沿用自己的授权。B 先读工作包、限制、控制与未决操作，认领后用自己的 claim 确认。暂停优先，授权解除后重读。手工派工按下列本地流程交接。已有 Orca 归属时同时执行下方宿主核对。
 
 ```text
 jsk handoff prepare --binding B --through N --source SOURCE --json
@@ -253,8 +305,57 @@ jsk handoff cancel --binding B --handoff H --through N --source SOURCE --json
 
 交接时若预留的启动结果不明，接收者用 reconcile --run ID --claim TOKEN --dispatch D 核对原操作。仍需停写证据时按启动回执异常规约办理。重读最新位置再确认。
 
+原协调者失联且 GitHub 评论待核实时，先用停写或隔离证据恢复交接。接收者用 checkpoint inspect 核对，再用 checkpoint reconcile --run ID --claim TOKEN --operation OP --refresh 补已生效的回执。若回读仍是基线，核实原尝试已退出和远端未生效后加 --attempt N --stopped --evidence BASIS 登记取消。接收凭据只用于核实，禁止重试写入。确认交接前核对最新父票。
+
+#### Orca 接收会话
+
+1. 已记录 Orca 派工时自动定位原 Run。也可给 prepare 和 inspect 加 --orca-run R 指定已有编排。确认已授权切换宿主。普通 prepare 从当前宿主协调会话执行。
+2. 在同一协调工作树的新 Orca 会话运行 jsk handoff inspect --run ID --json。核对 tasks、workers、changes、unread 和原始指令。接收会话须空闲，run-use 会解绑该会话的其他编排。
+3. 在 claim 命令追加 --sequence S，取最新 sequence。认领会持久化调用意图并尝试一次 run-use。中断后在原接收会话重投完全相同的 claim 取回凭据。再次 inspect，核对 bound、原实例和代次恰好增加一次。切换不明时保留冻结，核实原会话和调用结果。
+4. 用 Orca 原生入口处理未读，并核实会话中的用户指令。收到暂停立即登记。重读 status 和 inspect 后，在 confirm 追加 --sequence S，GitHub 父票还需 --refresh。保持接收会话一致。代次不符、消息缺口或新控制均需核实。后续派工、返修或换人前复查宿主和未读。
+
 ### Insighter 只读对照
 
 从 board --json 的 steps[].host 取得 Orca runId。用 Insighter 的 run RUN_ID --full --json 导出，传给 jsk board --insighter FILE 或管道输入 --insighter -。默认只读本地库。离开 Orca 后仍可从同库读取。需要核实外部效果时回到原环境使用 inspect。
 
 boardVersion 1 以 instance、runs[].id、through 定位快照。steps[].id 是本地派工。insighter.at 为外部采样时间（毫秒）。dispatch 按 Orca 的 Run、Task、Dispatch 三项关联，重复或工作树、宿主会话矛盾时标记 conflict。session 由插件的执行端关联依据和宿主会话号共同确认。inferred 仅供定位。用量只展示已核对会话。投递、授权、控制和恢复以原库为准。
+
+<a id="review"></a>
+
+### 独立审查
+
+主持人从协调工作树登记候选。单票省略 --dispatch，普通目录用可重复的 --file 替代 --base。按项目约定选主线，另用 --writer 逐个补登宿主外作者、修复者和冲突改写者的身份。使用全新会话或定向标识作为 REVIEWER，用宿主核对归属和只读权限。只传递 show 输出和获准材料。scope 写明验收、已确认决策和范围，evidence 仅列客观证据。记录 report 时从 stdin 输入原审查 JSON。
+
+```text
+jsk review prepare --binding B --dispatch D --candidate C --reviewer REVIEWER --base main --scope SCOPE --evidence REF --unverified GAPS --json
+jsk review show --run ID --review RID --json
+jsk review record --binding B --review RID --report - --source BASIS --json
+```
+
+RID 取 receipt.review。授权与独立身份的实际核实依据写入 BASIS。当前轮登记后核对 Run 中 reviews。每次新准备取代同一目标的上一轮，旧报告留在原候选。采纳或交还前再核对，来源、范围或材料变化时先找回原现场。仅自查的候选保留待审。
+
+### 裁决和返修
+
+核对当前报告与现场。逐项裁决 Must fix，同一故障跨轴复用原编号。accept 表示证据成立，reject 记录驳回依据。Should fix 和 Optional 默认后置，也可显式 defer。缺证据时先补证。实际用户要求和停止点优先。
+
+```text
+jsk review decide --binding B --review RID --finding R1 --decision accept --source SOURCE --evidence BASIS --json
+jsk revise --binding B --dispatch D --through N --candidate C --evidence BASIS --json
+```
+
+- 同一问题再次成立时，先查共同根因、遗漏入口与失败时序。合并反例与对照，必要时重排并按已有授权通知受影响者。用 --cause ANALYSIS --notify RECORD 记录处置和通知依据。通知由主持人执行，无受影响者时写明核实依据。
+- 已独审的派工只给裁决成立的 Must fix 返修。默认原作者，明确指定修复者时加 --worker FIXER。交付新派工号和 invite。接手者以 Fixer 身份核对 repair.fixes 中的范围与关闭条件。遵守原票、控制和原修改路径。单票由原持权者按成立项修改。候选、证据或角色变化后须重新核对。
+- 新派工交回后用新 D、候选和全新审查会话执行 review prepare。增量复审加 --mode incremental，全审加 --mode full --reason BASIS。原裁决要求逐项复核。新阻塞按新编号裁决，重开旧项提供新证据。
+- 核对 board 和 status。APPROVE_WITH_NOTES 可采纳。REQUEST_CHANGES 的原始结论保留，全部阻塞经授权驳回且无证据缺口时可按裁决采纳。发现候选或来源变化先重新核实。中断后按原请求重投，已处理的操作以原回执为准。
+
+<a id="publication"></a>
+
+### 发布恢复
+
+status 返回 publishingNow 时先检查目标、版本、原进程和授权。回查只读远端并在本库补回执。
+
+```text
+jsk publication reconcile --binding B --operation ID --refresh --json
+```
+
+交接接收者持已核实的 claim，可用 --run RUN --claim TOKEN 代替 --binding B。暂停中仅核实。状态不明时保留占用，禁止另键重发。只有确认尝试已停止且人工核清结果后，才加 --stopped --evidence BASIS 登记处置。随后按最新控制、授权和实际差异重新预览，只有确认未生效且获重试授权时才用新 --request。远端缺少原子比较写入的路径须保持单写者。

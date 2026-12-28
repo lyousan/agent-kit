@@ -466,7 +466,7 @@ function orcaFixture(t) {
   })
   process.env.ORCA_CLI_COMMAND = script
   writeFileSync(script, `#!/usr/bin/env node
-import {appendFileSync,readFileSync,existsSync} from 'node:fs'
+import {appendFileSync,readFileSync,existsSync,writeFileSync} from 'node:fs'
 const args = process.argv.slice(2)
 const cmd = args[1]
 if (!args.includes('local')) process.exit(2)
@@ -477,7 +477,9 @@ let result
 if(cmd==='installed') result={agents:[{id:'codex'}]}
 if(cmd==='show') result={worktree:{id:'tree',path:root,identity:{key:'wt'},hostId:'local'}}
 if(cmd==='worker-start'){
-  if(!readFileSync(0,'utf8').includes('--invite')) process.exit(2)
+  const spec = readFileSync(0, 'utf8')
+  if (!spec.includes('--invite')) process.exit(2)
+  writeFileSync(log + '.spec', spec)
   if(existsSync(log+'.crash')) process.kill(process.ppid, 'SIGKILL')
   if(existsSync(log+'.lost')) process.exit(1)
   if(existsSync(log+'.timeout')){console.log(JSON.stringify({ok:false,error:{requestId:'Q'}}));process.exit(0)}
@@ -492,7 +494,25 @@ if(cmd==='request-show'){
     {kind:'dispatch_input',state:'accepted'}]}
   result={state,requestId:'Q',method:'orchestration.workerStart',receipt}
 }
-if(cmd==='worker-show') result={dispatch:{id:'D',taskId:'T',runId:'R'},worker:{worktreeId:'tree',state:'ready'}}
+const stateFile = log + '.orca'
+const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile)) : {}
+const run = {id: 'R', consumer_generation: state.generation}
+if (cmd === 'worker-show') result = {dispatch: {id: 'D', taskId: 'T', runId: 'R'},
+  worker: {worktreeId: state.wrongTree ? 'other' : 'tree', state: 'ready'}}
+if (cmd === 'run-current') result = {run: state.busy ? {id: 'other'} : state.bound ? run : null}
+if (cmd === 'run-show') result = {run}
+if (cmd === 'task-list') result = {tasks: [{id: 'T', run_id: 'R', status: 'dispatched'}]}
+if (cmd === 'inbox') result = {messages: Array.from({length: state.gap ? 100 : 1}, (_, index) => ({
+  id: 'M' + index, to_handle: 'run:R', run_id: 'R', sequence: state.sequence + index, read: state.unread ? 0 : 1
+}))}
+if (cmd === 'check' && args.includes('--peek')) result = {messages: state.extra ? [{id: 'late'}] : []}
+if (cmd === 'run-use' && args.includes('R')) {
+  state.bound = true
+  state.generation++
+  writeFileSync(stateFile, JSON.stringify(state))
+  if (state.crash) process.kill(process.ppid, 'SIGKILL')
+  result = {run}
+}
 console.log(JSON.stringify({ok:true,_meta:{runtimeId:'host'},result}))
 `,{mode:0o755})
   return {...group, log, start: [...group.reserve(), '--orca', 'codex']}
@@ -675,8 +695,21 @@ test('cross-ticket dispatch checks scope, current frontier, ticket ownership and
   assert.equal(ok(main, 'context', ...target('02'), ...common).tickets[0].reasons[0].resource, 'ticket')
   const joined = ok(peer, ...joinArgs(selected, 'worker'))
   assert.equal(joined.run.task.file, 'issues/02.md')
-  writeFileSync(join(main, 'issues/02.md'), '# 变化')
+  const child = join(main, 'issues/02.md')
+  const before = readFileSync(child)
+  writeFileSync(child, '# 变化')
   assert.equal(invoke(peer, 'progress', '--binding', joined.binding, '--message', 'test').error, 'TASK_CHANGED')
+  writeFileSync(child, before)
+  writeFileSync(join(peer, 'src'), 'v1')
+  ok(peer, 'complete', '--binding', joined.binding, '--message', '完成', '--candidate', 'v1',
+    '--evidence', '已验', '--stopped', '--settled', '已清')
+  const review = ok(main, 'review', 'prepare', '--binding', teamRun.binding, '--dispatch', selected.receipt.dispatch,
+    '--candidate', 'v1', '--base', 'main', '--reviewer', 'independent', '--scope', 'AC', '--evidence', 'test', '--unverified', '无')
+  const ref = ['--review', review.receipt.review]
+  writeFileSync(child, before + '\n- [ ] 新增验收')
+  assert.equal(invoke(main, 'review', 'show', '--run', teamRun.run.id, ...ref).error, 'TASK_CHANGED')
+  assert.equal(invoke(main, 'review', 'record', '--binding', teamRun.binding, ...ref, '--report', '{}',
+    '--source', '原报告').error, 'TASK_CHANGED')
 })
 
 test('handoff: concurrent claim, worker pause, changed cursor, replay and fencing of former coordinator', async t => {
@@ -913,5 +946,139 @@ test('R12 a cancelled run retains a missing writer until explicit exit evidence 
   ok(main, ...exit, '--stopped')
   assert.equal(invoke(other, 'progress', ...b, '--stopped', '--message', '旧绑定').error, 'STALE_BINDING')
   ok(main, 'progress', ...bound, '--stopped', '--message', '结束', '--settled', '两位已退出')
+  assert.deepEqual(ok(main, 'status').claims, [])
+})
+
+function setSession(t, key, value) {
+  const previous = process.env[key]
+  t.after(() => {
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  })
+  process.env[key] = value
+}
+
+test('session hook locates a bound Codex, Pi or agy session without granting or resuming work', t => {
+  const {main, peer, base} = workspace(t)
+  setSession(t, 'CODEX_THREAD_ID', 'thread')
+  setSession(t, 'ANTIGRAVITY_CONVERSATION_ID', 'agy')
+  setSession(t, 'PI_SESSION_ID', 'pi-session')
+  const {binding, run} = ok(main, ...plan(main, 'a.md').args)
+  const hook = event => JSON.parse(execFileSync(process.execPath, [cli, 'hook'], {
+    cwd: base, input: JSON.stringify(event), encoding: 'utf8'
+  }))
+  const codex = {cwd: main, hook_event_name: 'SessionStart', session_id: 'thread', source: 'compact'}
+  assert.deepEqual(hook({...codex, cwd: peer}), {})
+  assert.deepEqual(hook({...codex, session_id: 'old'}), {})
+  assert.deepEqual(hook({...codex, source: 'startup'}), {})
+  assert.match(hook(codex).hookSpecificOutput.additionalContext, /重读/)
+  const pi = {cwd: main, client: 'pi', source: 'compact', session_id: 'pi-session'}
+  assert.equal(hook(pi).issue, run.id)
+  assert.match(hook(pi).additionalContext, /重读/)
+  assert.deepEqual(hook({...pi, session_id: 'old'}), {})
+  assert.deepEqual(hook({...pi, source: 'startup'}), {})
+  const paused = ok(main, 'control', 'pause', '--run', run.id, '--source', '暂停')
+  assert.match(hook({...codex, source: 'resume'}).systemMessage, /paused/)
+  assert.match(hook({...pi, source: 'resume'}).systemMessage, /paused/)
+  const agy = {cwd: main, hookEventName: 'SessionStart', conversationId: 'agy'}
+  assert.match(JSON.stringify(hook(agy).injectSteps), /paused/)
+  const event = {...agy, hookEventName: 'PreInvocation', transcriptPath: join(base, 'session.jsonl')}
+  const checkpoint = date => writeFileSync(event.transcriptPath, JSON.stringify({
+    type: 'CHECKPOINT', step_index: 4, created_at: date.toISOString()
+  }))
+  checkpoint(new Date(0))
+  assert.deepEqual(hook(event), {})
+  checkpoint(new Date())
+  const hint = JSON.stringify(hook(event))
+  assert.ok(hint.includes(run.id) && !hint.includes(binding))
+  assert.equal(ok(main, 'status').run.through, paused.run.through)
+  const recovery = ok(main, 'resume', '--binding', binding, '--through', String(paused.run.through))
+  const restored = ok(main, 'resume', '--binding', binding, '--confirm', recovery.confirm)
+  assert.equal(restored.run.state, 'paused')
+  assert.deepEqual(hook(event), {})
+  ok(main, 'control', 'resume', '--run', run.id, '--pause', '1', '--source', '已授权')
+  ok(main, 'complete', '--binding', binding, '--message', '完成', '--candidate', 'v', '--settled', '已验', '--stopped')
+  assert.deepEqual(hook(codex), {})
+  assert.deepEqual(hook(pi), {})
+})
+
+test('Orca handoff recovers once after SIGKILL with a lost coordinator, interrupted worker, pause and unread messages', t => {
+  const {main, peer, other, start, reserve, bound, run, log} = orcaFixture(t)
+  setSession(t, 'ORCA_AGENT_SESSION_ID', 'receiver')
+  const first = ok(main, ...start)
+  const packageArgs = JSON.parse(readFileSync(log + '.spec', 'utf8').split('\n').find(line => line.startsWith('[')))
+  const joined = ok(peer, ...packageArgs.slice(1, -1).map(value => value === 'SESSION_REQUEST' ? 'worker1' : value))
+  const w1 = ['--binding', joined.binding]
+  ok(peer, 'progress', ...w1, '--candidate', 'saved', '--message', '留下候选后中断')
+  const position = () => ['--through', String(ok(main, 'status').run.through)]
+  const second = ok(main, ...reserve('UI', other, 'ui', position()[1]))
+  const w2 = ['--binding', ok(other, ...joinArgs(second, 'worker2')).binding]
+  const stateFile = log + '.orca'
+  function host(changes) {
+    writeFileSync(stateFile, JSON.stringify({...JSON.parse(readFileSync(stateFile)), ...changes}))
+  }
+  writeFileSync(stateFile, JSON.stringify({generation: 1, sequence: 20, crash: true, wrongTree: true}))
+  const source = ['--source', '经授权接管协调权']
+  const prepare = ['handoff', 'prepare', ...run, ...position(), ...source, '--stopped', '--evidence', '原协调进程退出']
+  assert.equal(invoke(main, ...prepare).error, 'ORCA_MISMATCH')
+  host({wrongTree: false, busy: true})
+  const prepared = ok(main, ...prepare)
+  const handoff = [...run, ...source, '--handoff', prepared.run.handoff.id]
+  const claim = ['handoff', 'claim', ...handoff, ...position(), '--owner', 'B', '--request', 'B', '--sequence', '20']
+  assert.equal(invoke(main, ...claim).error, 'ORCA_BUSY')
+  host({busy: false})
+  const killed = spawnSync(process.execPath, [cli, ...claim, '--json'], {cwd: main, encoding: 'utf8'})
+  assert.equal(killed.signal, 'SIGKILL', killed.stderr)
+  const recovered = ok(main, ...claim)
+  assert.ok(recovered.claim && recovered.execute === false && !recovered.binding)
+  ok(other, 'control', 'pause', ...run, '--source', '用户暂停')
+  host({sequence: 21, unread: true})
+  const inspect = ok(main, 'handoff', 'inspect', ...run)
+  assert.equal(inspect.generation, 2)
+  assert.equal(inspect.bound, true)
+  assert.equal(inspect.workers[0].dispatch, 'D')
+  assert.deepEqual(inspect.unread, ['M0'])
+  const confirm = (sequence = '21') => ['handoff', 'confirm', ...handoff, ...position(),
+    '--claim', recovered.claim, '--sequence', sequence]
+  assert.equal(invoke(main, ...confirm()).error, 'PAUSED')
+  assert.equal(ok(main, 'status').claims.length, 3)
+  ok(other, 'progress', ...w2, '--stopped', '--message', '停写')
+  ok(main, 'control', 'resume', ...run, '--pause', '1', '--source', '授权继续')
+  assert.equal(invoke(main, ...confirm('20')).error, 'ORCA_CURSOR')
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_UNREAD')
+  host({unread: false, gap: true})
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_GAP')
+  host({gap: false, generation: 3})
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_MISMATCH')
+  host({generation: 2, extra: true})
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_UNREAD')
+  host({extra: false})
+  process.env.ORCA_AGENT_SESSION_ID = 'stranger'
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_MISMATCH')
+  process.env.ORCA_AGENT_SESSION_ID = 'receiver'
+  const finish = confirm()
+  const next = ok(main, ...finish)
+  assert.equal(ok(main, ...finish).binding, next.binding)
+  assert.equal(next.run.generation, 2)
+  assert.equal(readFileSync(log, 'utf8').split('run-use\n').length - 1, 1)
+  assert.equal(invoke(main, 'progress', ...bound, '--message', '旧协调者').error, 'STALE_BINDING')
+  const coordinator = ['--binding', next.binding]
+  const replace = ['reassign', ...coordinator, '--dispatch', first.receipt.dispatch, ...position(),
+    '--worker', 'replacement', ...source, '--stopped', '--evidence', '原执行进程退出']
+  host({sequence: 22, unread: true})
+  assert.equal(invoke(main, ...replace).error, 'ORCA_UNREAD')
+  host({unread: false})
+  const transfer = ok(main, ...replace)
+  const replacement = ok(peer, ...joinArgs(transfer, 'replacement'))
+  assert.equal(replacement.run.candidate, 'saved')
+  assert.equal(invoke(peer, 'progress', ...w1, '--message', '旧 Worker').error, 'STALE_BINDING')
+  for (const [tree, worker, candidate] of [[peer, ['--binding', replacement.binding], 'saved'], [other, w2, 'ui']]) {
+    const recovery = ok(tree, 'resume', ...worker, ...position())
+    ok(tree, 'resume', ...worker, '--confirm', recovery.confirm)
+    const report = ok(tree, 'complete', ...worker, '--message', '验证', '--candidate', candidate,
+      '--stopped', '--settled', '已停', '--evidence', '已验')
+    ok(main, 'close', ...coordinator, '--dispatch', report.run.dispatch, '--candidate', candidate, '--evidence', '采纳')
+  }
+  ok(main, 'complete', ...coordinator, '--message', '完成', '--candidate', 'final', '--stopped', '--settled', '已核实')
   assert.deepEqual(ok(main, 'status').claims, [])
 })

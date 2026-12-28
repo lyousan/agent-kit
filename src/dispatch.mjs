@@ -3,6 +3,7 @@ import { check, projectAt } from './project.mjs'
 import { claims, occupancy, writeScope } from './claims.mjs'
 import { checkPosition, requireFields } from './recovery.mjs'
 import { checkQuestions, question, revise, waitFor } from './coordination.mjs'
+import { findings } from './findings.mjs'
 import { showLink } from './insighter.mjs'
 import { prepare } from './orca.mjs'
 import { findRun } from './store.mjs'
@@ -28,7 +29,7 @@ export function dispatch(db, run, args, prepared, command) {
   }
   if (command === 'wait' || command === 'revise') {
     check(run.state === 'active' && !run.stopped && !run.blocked && !run.pending, 'NOT_READY', '请核对控制状态')
-    return command === 'wait' ? waitFor(run, args) : revise(run, args)
+    return command === 'wait' ? waitFor(run, args) : revise(run, args, prepared)
   }
   if (command === 'reassign') {
     requireFields(args, 'dispatch', 'worker', 'through', 'source', 'evidence')
@@ -38,6 +39,10 @@ export function dispatch(db, run, args, prepared, command) {
       'NOT_READY', '请核对派工与控制状态')
     check(args.isolated || args.stopped, 'WRITER_UNKNOWN', '须核实原执行者已停写或可靠隔离')
     check(!item.pending, 'OPERATION_PENDING', '先核实原步骤的在途操作')
+    if (item.repair) {
+      check(args.worker !== run.owner && !run.reviews.some(r => r.reviewer === args.worker),
+        'WRONG_RECIPIENT', '请核实修复者身份')
+    }
     item.transfers ??= []
     item.transfers.push({owner: item.owner, generation: item.generation, host: item.host,
       source: args.source, evidence: args.evidence, isolated: Boolean(args.isolated), through: run.through + 1})
@@ -90,10 +95,21 @@ export function dispatch(db, run, args, prepared, command) {
   check(!open.some(item => item.step === args.step), 'STEP_BUSY', '步骤已有派工 ' + args.step)
   check(open.length < run.write.limit, 'LIMIT_REACHED', '已达到并发上限')
   const {worker, write} = prepared
-  const busy = occupancy(worker, prepared.ticket?.file, claims(db), false, write)
+  const busy = occupancy(worker, prepared.ticket?.file, claims(db), run.task.github, write)
   check(!busy, 'OCCUPIED', '请核对占用 ' + busy?.resource + ' ' + (busy?.occupied || ''), busy)
   const item = {id: randomUUID(), step: args.step, goal: args.goal, owner: args.worker,
     root: worker.root, write, ticket: prepared.ticket, host: prepared.host, state: 'reserved', through: run.through + 1}
+  const previous = run.dispatches.findLast(d => d.step === item.step)
+  if (previous?.state === 'cancelled' && previous.previous) {
+    item.previous = previous.id
+    if (previous.repair) {
+      check(item.root === previous.root && item.ticket?.file === previous.ticket?.file &&
+        JSON.stringify(item.write) === JSON.stringify(previous.write) && item.owner === previous.owner,
+        'INVALID_SCOPE', '请沿用原修复者、票与返修范围')
+      item.repair = previous.repair
+      item.goal = previous.goal
+    }
+  }
   if (wait) wait.consumedBy = item.id
   run.dispatches.push(item)
   return item.id
@@ -103,6 +119,9 @@ export function checkRelease(run) {
   if (!run.dispatches) return
   if (run.state !== 'stopping') {
     checkQuestions(run, 'coordinator')
+    const abandoned = run.dispatches.find(d => d.repair && d.state === 'cancelled' &&
+      !run.dispatches.some(next => next.previous === d.id))
+    check(!abandoned, 'REVIEW_REQUIRED', '请先核实撤回的返修 ' + abandoned?.step)
     check(!run.waits?.some(w => !w.consumedBy), 'WAITING', '请先完成等待中的步骤')
   }
   for (const item of openSteps(run)) {
@@ -156,7 +175,7 @@ function stepView(run, item) {
   }
   const stopReport = stopped && item.reports?.findLast(report => report.stopped)
   return {id, step, goal, owner, root, branch: write.branch, paths: write.targets.map(t => t.path), state,
-    ticket: item.ticket?.file, generation: item.generation, host: hostView(item.host), summary: stopReport?.message || item.summary, todo: item.todo,
+    fixes: item.repair?.fixes.map(f => f.id), ticket: item.ticket?.file, generation: item.generation, host: hostView(item.host), summary: stopReport?.message || item.summary, todo: item.todo,
     stopped, recovering, candidate, blocked: blocked?.message, pending: Boolean(pending), through, next}
 }
 
@@ -165,10 +184,12 @@ function snapshot(run) {
   const steps = (run.dispatches || []).map(item => stepView(run, item))
   const awaitingStop = steps.filter(step => step.next === 'stop').map(step => step.id)
   const next = awaitingStop.length ? 'verify_stop' : nextAction(run)
-  return {id, title: task.title || task.file, owner, role: run.role, state, through, generation, controlRev,
+  return {id, title: task.title || task.file, wave: task.wave, only: task.only, owner, role: run.role, state, through, generation, controlRev,
     contextRev, stop, stopped, recovering, blocked: blocked?.message, pending: Boolean(pending),
     handoff: run.handoff && {id: run.handoff.id, state: run.handoff.state, receiver: run.handoff.owner || run.handoff.target},
     questions: run.questions?.filter(q => !q.answer).map(({id, to, from}) => ({id, to, from})),
+    reviews: run.reviews?.map(r => ({id: r.id, dispatch: r.dispatch, candidate: r.candidate, mode: r.mode,
+      reviewer: r.reviewer, verdict: r.report?.verdict, issues: findings(r).map(({id, state}) => ({id, state}))})),
     waits: run.waits, limit: run.write?.limit, steps, awaitingStop, next}
 }
 
@@ -202,9 +223,15 @@ export function showBoard({runs}) {
     if (run.handoff) lines.push('交接 ' + (run.handoff.receiver || '待认领') +
       (run.handoff.state === 'claimed' ? ' · 已认领，待确认' : ' · 已准备'))
     if (run.blocked) lines.push('阻塞 ' + run.blocked)
+    for (const review of run.reviews || []) {
+      const states = {pending: '待裁决', accept: '成立', reject: '驳回', defer: '后置'}
+      const issues = review.issues.map(f => f.id + ' ' + states[f.state])
+      lines.push(['审查记录', review.candidate, review.reviewer, review.verdict || '待审', ...issues].join(' · '))
+    }
     const steps = [...run.steps].sort((a, b) => Number(attention.has(b.next)) - Number(attention.has(a.next)))
     for (const item of steps) {
       lines.push([item.step, item.owner, actions[item.next]].join(' · '))
+      if (item.fixes) lines.push('  返修 ' + item.fixes.join('、'))
       if (item.candidate) lines.push('  候选 ' + item.candidate)
       if (item.blocked) lines.push('  阻塞 ' + item.blocked)
       else if (item.summary) lines.push('  进展 ' + item.summary)

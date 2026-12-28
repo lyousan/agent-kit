@@ -2,17 +2,18 @@ import { existsSync, readFileSync, readdirSync, realpathSync, lstatSync } from '
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
-import { catalog, daily, dependencies, expand, releaseSkill } from './catalog.mjs'
+import { catalog, presets, dependencies, expand, releaseSkill } from './catalog.mjs'
 import { folderName, folderSnapshot, inside, skillHeader } from './skill-files.mjs'
 import { kit } from './kit.mjs'
 import { check, digest } from './project.mjs'
 import { locate } from '../skills/jsk-swarm/locate.mjs'
 import { setup } from './setup.mjs'
+import { repository } from './rules.mjs'
 
 const cli = JSON.parse(readFileSync(join(kit, 'package.json'))).version
 const labels = {reuse: '复用', add: '新增', missing: '缺失', conflict: '冲突', unknown: '待核实'}
 
-function readLock(root, problems) {
+function readLock(root, problems, frozen) {
   const path = join(root, 'skills-lock.json')
   if (!existsSync(path)) return {path, version: null, skills: {}}
   let data, bytes
@@ -28,7 +29,8 @@ function readLock(root, problems) {
     check(name && typeof entry?.source === 'string' && entry.source &&
       typeof entry.sourceType === 'string' && entry.sourceType, 'INVALID_LOCK', path + ' ' + name)
   }
-  if (data.version === 1) problems.push({code: 'LEGACY_LOCK', path, options: ['先在副本预演 v1 迁移']})
+  if (data.version === 1 && !frozen) problems.push({code: 'LEGACY_LOCK', path,
+    options: ['用冻结预览核对原摘要，新增技能前先在副本预演迁移']})
   return {path, version: data.version, skills: data.skills, hash: digest(bytes)}
 }
 
@@ -72,7 +74,9 @@ function inspectFolder(row, version, doctor) {
       row.userOnly = header.userOnly
       row.dependencies = dependencies({...header, ...locked, computedHash: row.installedHash})
     }
-    if (locked?.computedHash && locked.computedHash !== row.installedHash) issues.push({code: 'MODIFIED', path})
+    if (locked?.computedHash && locked.computedHash !== row.installedHash) {
+      issues.push({code: 'MODIFIED', path, options: ['摘要不同，保留现场并与独立目录按原锁恢复的副本比对']})
+    }
     for (const ref of row.files || []) {
       if (!snapshot.files.includes(ref)) issues.push({code: 'MISSING_MATERIAL', path: join(path, ref)})
     }
@@ -94,6 +98,16 @@ function installed(root, lock, sources, skill, {doctor, offline, frozen}) {
   if (present) inspectFolder(row, lock.version, fromLock)
   if (entry) {
     if (!/^[0-9a-f]{64}$/i.test(entry.computedHash || '')) issues.push({code: 'UNKNOWN_HASH', path: lock.path})
+    if (frozen && !present && !offline && entry.sourceType !== 'local') {
+      const pinned = /^[a-f0-9]{40}$/i.test(entry.commit || '')
+      if (entry.sourceType !== 'github' || !repository.test(entry.source) || entry.sourceUrl ||
+          entry.skillName || entry.ref || entry.computedHashScope ||
+          !/^(?:[^/\\]+\/)*SKILL\.md$/.test(entry.skillPath || '') ||
+          entry.skillPath.split('/').some(part => ['.', '..', '.git'].includes(part)) ||
+          (!pinned && (lock.version !== 1 || entry.commit !== undefined))) {
+        issues.push({code: 'SOURCE_CONFLICT', path: lock.path, options: ['核对 GitHub 来源、技能路径和固定提交']})
+      }
+    }
     if (entry.sourceType === 'local') {
       const source = resolve(root, entry.source)
       const matches = sources.get(name)?.filter(s => s.sourceType === 'local' && resolve(root, s.source) === source) || []
@@ -188,15 +202,15 @@ function inventory(root, lock, problems, frozen) {
     const entry = Object.hasOwn(lock.skills, name) ? lock.skills[name] : undefined
     const reviewed = releaseSkill(name)
     if (reviewed && entry?.source === reviewed.source && entry.commit === reviewed.commit) return reviewed
-    return {name, source: entry?.source, sourceType: entry?.sourceType, commit: entry?.commit}
+    return {name, source: entry?.source, sourceType: entry?.sourceType, commit: entry?.commit, skillPath: entry?.skillPath}
   })
   return {available, selected}
 }
 
 async function inspect(root, args, doctor, terminal) {
   const problems = []
-  const lock = readLock(root, problems)
   const frozen = Boolean(args['frozen-lockfile'])
+  const lock = readLock(root, problems, frozen)
   const fromLock = doctor || frozen
   const data = fromLock ? inventory(root, lock, problems, frozen) : catalog(root, args, problems, lock.skills)
   let selected = data.selected
@@ -205,17 +219,17 @@ async function inspect(root, args, doctor, terminal) {
     let choices = args.skill || []
     if (!args.workflow && !preset && !choices.length && !selected.length && terminal && data.available.size) {
       console.log('可选 ' + [...data.available.keys()].join(', '))
-      const choice = (await terminal.question('选择 daily 或技能名（逗号分隔） ')).trim()
-      if (choice === 'daily') preset = choice
+      const choice = (await terminal.question('选择 daily、team 或技能名（逗号分隔） ')).trim()
+      if (Object.hasOwn(presets, choice)) preset = choice
       else choices = [choice]
       args.preset = preset
       args.skill = choices
     }
-    const names = [...(preset ? daily : []), ...choices.flatMap(s => s.split(',').map(n => n.trim()))]
+    const names = [...(preset ? presets[preset] : []), ...choices.flatMap(s => s.split(',').map(n => n.trim()))]
     if (!names.length) names.push(...selected)
     if (args.workflow) names.push('jsk-swarm')
     if (!data.available.size && problems.length) check(false, 'INVALID_SOURCE', problems.map(describe).join('\n'), {problems})
-    check(names.length && names.every(Boolean), 'MISSING_SELECTION', '请选择 --preset daily 或 --skill 名称',
+    check(names.length && names.every(Boolean), 'MISSING_SELECTION', '请选择 --preset daily、--preset team 或 --skill 名称',
       {fields: ['preset', 'skill'], available: [...data.available.keys()], problems})
     selected = expand(names, data.available, problems, preset)
   }
@@ -261,6 +275,10 @@ export function showPreview(plan) {
   const lines = ['jsk ' + plan.cli + ' · ' + plan.root + ' · ' + (plan.mode === 'doctor' ? '诊断' : '只读预览'),
     plan.lock.path + (plan.lock.version ? ' v' + plan.lock.version : ' 缺少锁文件')]
   const counts = new Map()
+  if (plan.frozen) {
+    lines.push(plan.offline ? '离线冻结 · 仅使用本地材料' : '在线冻结 · 确认后在副本核对缺项')
+    if (plan.lock.version === 1) lines.push('沿用 v1 摘要核对内容，未固定提交的来源可能已变化')
+  }
   for (const row of plan.skills) counts.set(row.action, (counts.get(row.action) || 0) + 1)
   if (counts.size) lines.push([...counts].map(([key, n]) => labels[key] + ' ' + n).join(' · '))
   let previous
@@ -294,12 +312,12 @@ export function showPreview(plan) {
 export async function preview(root, command, args) {
   const doctor = command === 'doctor'
   if (args['frozen-lockfile']) {
-    check(args.offline && !args.workflow && !args.preset && !args.skill && !args.source,
-      'USAGE', '按锁恢复请单独使用 init --offline --frozen-lockfile')
+    check((args.offline || args.refresh) && !args.workflow && !args.preset && !args.skill && !args.source,
+      'USAGE', '按锁恢复请单独使用 init --frozen-lockfile，选择 --offline 或 --refresh')
   }
   check(args.workflow || !(args.tracker || args.repo || args.ignore), 'USAGE', '请先选择 --workflow')
   check(!args.tracker || ['local', 'github'].includes(args.tracker), 'USAGE', '--tracker local|github')
-  check(!args.preset || args.preset === 'daily', 'UNKNOWN_PRESET', '--preset daily')
+  check(!args.preset || Object.hasOwn(presets, args.preset), 'UNKNOWN_PRESET', '--preset daily|team')
   check(!(args.offline && args.refresh), 'CONFLICT', '--offline 与 --refresh 互斥')
   const interactive = !doctor && !args.json && !args.yes && process.stdin.isTTY && process.stdout.isTTY
   const terminal = interactive ? createInterface({input: process.stdin, output: process.stdout}) : null

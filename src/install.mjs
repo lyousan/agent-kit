@@ -4,10 +4,11 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util'
 import { installSkills, version } from 'skills'
 import { kit } from './kit.mjs'
-import { folderSnapshot } from './skill-files.mjs'
+import { folderSnapshot, skillHeader } from './skill-files.mjs'
+import { dependencies } from './catalog.mjs'
 import { check, digest } from './project.mjs'
 import { publishSetup } from './setup.mjs'
 
@@ -31,6 +32,7 @@ function publish(root, from, to) {
 
 function verifyLock(plan, file, rows) {
   const lock = JSON.parse(readFileSync(file))
+  const legacy = plan.frozen && plan.lock.version === 1
   check(lock.version === 2, 'INVALID_LOCK', file)
   const previous = plan.frozen || !plan.lock.hash ? {skills: {}} : JSON.parse(readFileSync(plan.lock.path))
   check(Object.keys(previous).every(key => ['version', 'skills'].includes(key)), 'LOCK_CHANGED', plan.lock.path)
@@ -42,15 +44,26 @@ function verifyLock(plan, file, rows) {
     'UNEXPECTED_SKILL', file)
   for (const row of rows) {
     const entry = lock.skills[row.name]
-    if (plan.frozen) check(isDeepStrictEqual(entry, row.locked), 'LOCK_CHANGED', row.name)
+    if (plan.frozen && !legacy) check(isDeepStrictEqual(entry, row.locked), 'LOCK_CHANGED', row.name)
     const folder = join(dirname(file), relative(plan.root, row.path))
     const hash = folderSnapshot(folder).computedHash
     const sameSource = entry?.sourceType === row.sourceType && (row.sourceType === 'local'
       ? resolve(plan.root, entry.source) === resolve(plan.root, row.source)
-      : entry.source.toLowerCase() === row.source && entry.commit === row.commit && entry.skillPath === row.skillPath)
+      : entry.source.toLowerCase() === row.source.toLowerCase() && (!row.commit || entry.commit === row.commit) &&
+        entry.skillPath === row.skillPath)
+    const originalHash = legacy ? folderSnapshot(folder, 1).computedHash : hash
     check(sameSource &&
       entry.computedHash === hash && (!row.computedHash || hash === row.computedHash) &&
-      (!row.locked || hash === row.locked.computedHash), 'INSTALL_MISMATCH', row.name)
+      (!row.locked || originalHash === row.locked.computedHash), 'INSTALL_MISMATCH', row.name,
+      {expected: row.locked?.computedHash, actual: originalHash})
+    if (plan.frozen) {
+      const path = join(folder, 'SKILL.md')
+      const header = skillHeader(readFileSync(path, 'utf8'), path)
+      check(header.name === row.name, 'NAME_MISMATCH', path)
+      for (const edge of dependencies({...header, ...row.locked})) {
+        check(plan.skills.some(skill => skill.name === edge.name), 'MISSING_DEPENDENCY', row.name + ' → ' + edge.name)
+      }
+    }
   }
 }
 
@@ -64,21 +77,26 @@ function copySources(stage, root, rows) {
 }
 
 function restore(stage, plan, rows) {
-  // Keep remote sources and already installed copies out of the offline installer.
+  // Only missing entries reach the upstream installer.
   const skills = Object.fromEntries(rows.map(row => [row.name, row.locked]))
   writeFileSync(join(stage, 'skills-lock.json'), JSON.stringify({version: 2, skills}))
-  copySources(stage, plan.root, rows)
+  copySources(stage, plan.root, rows.filter(row => row.sourceType === 'local'))
   const result = spawnSync(process.execPath, [join(kit, 'node_modules/skills/bin/cli.mjs'),
     'install', '--agent', 'universal', '--frozen-lockfile', '--no-config', '--no-telemetry'],
     {cwd: stage, encoding: 'utf8'})
-  check(result.status === 0, 'RESTORE_FAILED', result.error?.message || result.stdout + result.stderr)
+  if (result.status !== 0) {
+    // Keep the final frame of each rewritten terminal line, including the upstream failure.
+    const output = [result.stdout, result.stderr].join('\n').split('\n')
+      .map(line => stripVTControlCharacters(line.split(/\r|\x1b\[1G/).at(-1))).join('\n').trim()
+    check(false, 'RESTORE_FAILED', result.error?.message || output)
+  }
 }
 
 async function stageSource(stage, plan, rows) {
   const first = rows[0]
   let source = first.source
   if (first.sourceType === 'github') {
-    check(!plan.offline && first.commit, 'REMOTE_DISABLED', source)
+    check(!plan.offline && (first.commit || (plan.frozen && plan.lock.version === 1)), 'REMOTE_DISABLED', source)
     source = 'https://github.com/' + source
   } else {
     copySources(stage, plan.root, rows)
@@ -101,10 +119,12 @@ async function recheck(plan, inspect) {
 async function install(plan, additions, inspect, stage) {
   const {root, lock} = plan
   const stagedLock = join(stage, 'skills-lock.json')
-  if (plan.frozen) {
+  // Upstream migration discards missing v1 hashes. Prepare those sources on a
+  // fresh lock, then compare the installed bytes using the original v1 format.
+  if (plan.frozen && lock.version === 2) {
     restore(stage, plan, additions)
   } else {
-    if (lock.hash) copyFileSync(lock.path, stagedLock)
+    if (lock.hash && !plan.frozen) copyFileSync(lock.path, stagedLock)
     const groups = Map.groupBy(additions, row => JSON.stringify([row.source, row.commit]))
     for (const rows of groups.values()) await stageSource(stage, plan, rows)
   }

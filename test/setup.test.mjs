@@ -241,3 +241,32 @@ test('free text and multiple remotes require evidence, changed material requires
   assert.equal(run('progress', ...bound, '--message', '缺材料').error, 'MATERIAL_MISMATCH')
   assert.equal(run('control', 'pause', '--run', accepted.run.id, '--source', '用户').run.state, 'paused')
 })
+
+test('role documents and baseline hints follow project navigation in a separate worktree', t => {
+  const {cwd, put, run, read} = fixture(t)
+  const git = (...args) => execFileSync('git', args, {cwd, encoding: 'utf8'})
+  git('init', '-q')
+  const roles = ['Coordinator', 'Implementer', 'Reviewer', 'Fixer']
+  put('AGENTS.md', roles.map(role => '[' + role + '](roles/' + role + '.md)').join('\n'))
+  for (const role of roles) put('roles/' + role + '.md', role + ' --base github/main')
+  put(tracker, 'GitHub Issues (example/app)')
+  put('task.md', ticket)
+  git('add', 'AGENTS.md', 'docs', 'roles', 'task.md')
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'seed')
+  for (const remote of ['origin', 'github']) git('remote', 'add', remote, 'https://example.invalid/app')
+  git('worktree', 'add', '-q', '--detach', 'other')
+  const args = ['context', '--root', 'other']
+  const {rules} = run(...args)
+  assert.deepEqual(rules.repositories, ['example/app'])
+  assert.deepEqual(rules.documents.filter(d => d.path.startsWith('roles/')).map(d => d.type),
+    roles.map(role => role.toLowerCase()))
+  assert.deepEqual(rules.pending.map(item => item.code), ['MULTIPLE_REMOTES'])
+  assert.equal(rules.baselines[0].ref, 'github/main')
+  const before = run(...args, '--task', 'task.md')
+  put('other/roles/Coordinator.md', 'use --base origin/main')
+  const updated = run(...args, '--task', 'task.md')
+  assert.notEqual(updated.task.version, before.task.version)
+  assert.ok(updated.rules.pending.some(issue => issue.code === 'VERIFY_BASE'))
+  assert.equal(read('roles/Coordinator.md'), 'Coordinator --base github/main')
+  assert.equal(run('context').rules.baselines[0].ref, 'github/main')
+})

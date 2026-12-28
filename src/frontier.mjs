@@ -99,7 +99,20 @@ function inspect(item, spec, allowed) {
 export function loadTasks(project, file, only, options = {}) {
   const rules = options.rules || rulesAt(project.root)
   const source = githubSource(rules, file, options.repo)
-  if (source) return githubTasks(project, source, only, options.refresh, inspect)
+  if (source) {
+    const graph = githubTasks(project, source, only, options.refresh, inspect)
+    if (options.wave) {
+      const {task, snapshot} = graph
+      check(graph.spec === task.file && only, 'INVALID_SCOPE', '请用父票和 --only 指定本波授权子票')
+      const wave = snapshot.wave
+      check(wave?.rows.some(row => row.id === options.wave) && (options.continuing || wave.reviewFrom === options.wave),
+        'VERIFY_WAVE', '请核对原计划、最早复核点与授权波次', {wave})
+      task.wave = options.wave
+      task.version = digest(JSON.stringify([task.sourceVersion, task.wave, only]))
+    }
+    return graph
+  }
+  check(!options.wave, 'INVALID_SCOPE', '--wave 仅用于 GitHub 父票')
   check(!options.refresh, 'INVALID_REFERENCE', '--refresh 仅用于 GitHub Issue')
   function local(path, bytes) {
     const task = readTask(project, path, bytes)
@@ -185,7 +198,7 @@ export function context(project, file, only, options = {}) {
   const raw = rulesAt(project.root)
   const rules = describeRules(project.root, raw)
   if (!file) {
-    check(!only && !options.repo && !options.refresh && !options.write && !options.coordinate, 'MISSING_TASK', '请指定 --task')
+    check(!only && !options.repo && !options.refresh && !options.write && !options.coordinate && !options.wave, 'MISSING_TASK', '请指定 --task')
     inspectClaims(project, rules, false)
     return {root: project.root, rules}
   }
