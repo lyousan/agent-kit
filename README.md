@@ -16,6 +16,12 @@ npx skills@latest add lyousan/agent-kit
 
 已有项目工作流时，使用 `/jsk-setup 将项目工作流迁移到 jsk，先预览入口替换和切回方式`。核对项目导航、角色文档、派工模板和可发现的技能。新工作树先按项目锁恢复依赖。用新会话确认从接手、独审到交付都走同一套入口。只切换恢复 Hook 仍会沿用原来的新任务指令。
 
+### 工作角色（0.3.2）
+
+`/jsk-swarm` 按当前工作选择[协调](skills/jsk-swarm/references/roles/coordinator.md)、[实施](skills/jsk-swarm/references/roles/implementer.md)或[返修](skills/jsk-swarm/references/roles/fixer.md)指引。[独审](skills/jsk-review/SKILL.md)由全新只读会话执行。新项目安装后即可使用。
+
+已有项目保留指定执行者、领域要求和验证方式。比如审查者需要额外检查兼容性，可写入 `docs/agents/reviewer.md`，也可以在项目导航用 `[Reviewer](已有路径.md)` 指向原文。每个角色优先使用导航链接，缺省读取 `docs/agents/` 下同名小写文件。迁移时逐项核对旧文档，将通用步骤交给对应 Skill。
+
 ### Codex 压缩恢复（从 RC3 开始）
 
 在 macOS 或 Linux 的 Git 主工作区里说 `/jsk-setup 启用 Codex 恢复 Hook`。确认变更后，在可信项目中用 `/hooks` 核实并信任新定义。压缩或续接原会话时，匹配的 Agent 会收到 Run、状态与重读提示。新会话或关闭 Hook 时，直接用 `/jsk-swarm 继续当前任务`。
@@ -45,7 +51,7 @@ CLI 复用 Codex、agy、Pi 或 Orca 的会话标识。纯终端在每个独立�
 
 ## 当前进度
 
-当前正式版为 `0.3.1`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
+当前正式版为 [v0.3.2](https://github.com/lyousan/agent-kit/releases/tag/v0.3.2)。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
 
 ## 从源码验证
 

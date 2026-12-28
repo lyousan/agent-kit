@@ -4,6 +4,10 @@
 
 用户可以从一条现有 GitHub 父票恢复首个未核销的 Wave，指定执行者、独审者、并发上限和停止点。压缩或换人后保留约束、工作、候选和裁决。每波能创建或复用 PR，按项目规则跟进，获得合并授权后核销。本地 Markdown 和无 Hook 的路径继续单独验收。
 
+## v0.3.2 · 工作角色
+
+[26 随包角色与恢复](issues/26-role-guides.md#comments) → [27 多人派工和独审](issues/27-role-packages.md#comments) → [28 发布与验收](issues/28-release-032.md)。0.3.1 接手 26，0.3.2-rc.1 接手 27 并在原 Run 完成恢复确认，0.3.2 固定版接手 28。通用方法随 Skill 提供，项目按需补充领域要求。
+
 ## v0.3.1 · 存量项目工作流切换
 
 [24 入口迁移](issues/24-workflow-cutover.md) → [25 发布与升级验证](issues/25-release-031.md)。新会话和新工作树应从项目导航、角色规约和派工模板进入同一套工作流。先在 prismitm 独立副本验证，再按 [bodapi 计划](bodapi-pilot.md) 于 #1238 交还后切换。

@@ -136,9 +136,13 @@ test('review in a plain directory binds the named files and keeps missing eviden
   assert.equal(call(...finish).error, 'STALE_REVIEW')
 })
 
-function reported(t) {
+function reported(t, withRoles = false) {
   const f = fixture(t, {team: true})
   const {ok, bound, position, run, write} = f
+  if (withRoles) {
+    write('peer/AGENTS.md', '[Implementer](build.md) [Reviewer](audit.md) [Fixer](repair.md)')
+    for (const name of ['build.md', 'audit.md', 'repair.md']) write('peer/' + name, name)
+  }
   const first = ok('dispatch', ...bound, ...position(), '--worker', 'developer', '--step', 'retry',
     '--tree', 'peer', '--write', 'a.js', '--goal', 'AC1')
   function joinWorker(invitation, owner) {
@@ -273,8 +277,11 @@ test('review show never fetches a missing mainline tree in a partial clone', t =
 })
 
 test('review limits a repair to accepted blockers, survives pause and closes each one on an independent delta', t => {
-  const {ok, call, run, root, bound, dispatch, position, pack, record, decision, original, joinWorker, submit, finish} = reported(t)
+  const {ok, call, run, root, bound, dispatch, position, pack, record, decision, original, joinWorker, submit, finish, first: reservation} = reported(t, true)
+  assert.deepEqual(reservation.run.dispatches[0].roleGuide.project, ['build.md'])
   const first = pack('independent', 'C1', ...dispatch)
+  assert.deepEqual(first.roleGuide, {name: 'Reviewer', skill: 'jsk-review/SKILL.md', project: ['audit.md']})
+  assert.deepEqual(first.standards, ['AGENTS.md', 'audit.md'])
   const rejected = {...blocker, id: 'R3', issue: '驳回的假设'}
   ok(...record(first, {verdict: 'REQUEST_CHANGES', findings: [blocker, note, rejected]}))
   const revise = () => ['revise', ...bound, ...dispatch, ...position(), '--worker', 'fixer', '--candidate', 'C1',
@@ -291,11 +298,16 @@ test('review limits a repair to accepted blockers, survives pause and closes eac
   assert.equal(call(...revise().map(x => x === 'fixer' ? 'independent' : x)).error, 'WRONG_RECIPIENT')
   const request = revise()
   const revision = ok(...request)
+  assert.equal(revision.run.roleGuide.name, 'Coordinator')
+  assert.deepEqual(revision.run.dispatches.at(-1).roleGuide.project, ['repair.md'])
   assert.equal(ok(...request).execute, false)
   assert.equal(call('progress', ...original, '--message', '旧许可').error, 'STALE_BINDING')
   const fixer = joinWorker(revision, 'fixer')
   const item = ok('status', '--root', 'peer').run
   assert.equal(item.role, 'Fixer')
+  assert.deepEqual(item.roleGuide, {name: 'Fixer', skill: 'jsk-swarm/references/roles/fixer.md', project: ['repair.md']})
+  const recovery = ok('resume', ...fixer, ...position())
+  assert.deepEqual(ok('resume', ...fixer, '--confirm', recovery.confirm).run.roleGuide, item.roleGuide)
   assert.deepEqual(item.repair.fixes.map(f => f.id), ['R1'])
   assert.equal(item.repair.fixes[0].close, blocker.close)
   assert.doesNotMatch(JSON.stringify(item), /驳回的假设|主持人私有说明|命名/)
@@ -321,13 +333,18 @@ test('review limits a repair to accepted blockers, survives pause and closes eac
 })
 
 test('review recurrence requires common cause and notification, retains open blockers and catches new findings', t => {
-  const {ok, call, pack, decision, record, finish, write, prepare} = fixture(t, {plain: true})
+  const {ok, call, pack, decision, record, finish, write, prepare, bound, position} = fixture(t, {plain: true})
   const first = pack()
   ok(...record(first, {findings: [blocker], verdict: 'REQUEST_CHANGES'}))
   assert.equal(call(...prepare('next')).error, 'DECISION_REQUIRED')
-  ok(...decision(first))
+  const single = ok(...decision(first))
+  assert.equal(single.run.role, 'Implementer')
+  assert.equal(single.run.roleGuide.name, 'Fixer')
+  const recovery = ok('resume', ...bound, ...position())
+  assert.equal(ok('resume', ...bound, '--confirm', recovery.confirm).run.roleGuide.name, 'Fixer')
   write('a.js', 'retry')
   const after = pack('next', 'C1', '--mode', 'incremental')
+  assert.equal(ok('status').run.roleGuide.name, 'Implementer')
   const extra = {...blocker, id: 'R4', issue: '新的失败路径'}
   ok(...record(after, {findings: [blocker, extra], verdict: 'REQUEST_CHANGES'}))
   assert.equal(call(...decision(after)).error, 'MISSING_FIELD')

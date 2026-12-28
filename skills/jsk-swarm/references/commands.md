@@ -50,7 +50,7 @@ Daily 使用 Matt 固定提交 `49dd158d1076134a641b33efb035946536778336` 的审
 
 ## 读取本地任务图
 
-项目导航中的 Coordinator、Implementer、Reviewer、Fixer 文件按角色列入 rules.documents。按 rules.baselines 的出处核对实际交付基线，使用 git rev-parse --verify 'REMOTE/main^{commit}' 定位提交。分别核对 GitHub 主仓、远端和基线，将实际选择与依据记入 --verified。
+项目导航中的 Coordinator、Implementer、Reviewer、Fixer 链接按角色列入 rules.documents。某角色没有链接时读取已有的 `docs/agents/<小写角色名>.md`。按 rules.baselines 的出处核对实际交付基线，使用 git rev-parse --verify 'REMOTE/main^{commit}' 定位提交。分别核对 GitHub 主仓、远端和基线，将实际选择与依据记入 --verified。
 
 ```text
 jsk context --task .scratch/import/spec.md --only 01,02 --json
@@ -239,9 +239,9 @@ jsk close --dispatch D --candidate VERSION --evidence BASIS --json
 
 ### 交付与接手
 
-手工派工先核对接收者 status --json 的 session，将公开指纹作为 --recipient SESSION 传给 dispatch、revise 或 reassign。只交付 Run ID、D、目标工作树、负责人、范围和停止点。Orca 派工以 --orca AGENT 取代 --recipient，按原启动回执匹配会话。回执不明先核实。
+手工派工先核对接收者 status --json 的 session，将公开指纹作为 --recipient SESSION 传给 dispatch、revise 或 reassign。交付 Run ID、D、目标工作树、负责人、范围、停止点与 run.dispatches 中 D 对应的 roleGuide。Orca 派工以 --orca AGENT 取代 --recipient，按原启动回执匹配会话。回执不明先核实。
 
-从目标工作树使用同一固定版。先看 status 和本树规约，对照原票、授权和工作包。为本会话生成独有的 KEY，丢回执原样重投。
+从目标工作树使用同一固定版。先看 status 和本树规约，对照原票、授权和工作包。为本会话生成独有的 KEY，丢回执原样重投。以接手、恢复返回的 run.roleGuide 为准。普通 Worker 按 Implementer 工作，裁决返修按 Fixer 工作。
 
 ```text
 jsk accept --run ID --dispatch D --owner W1 --request KEY --json
@@ -340,7 +340,7 @@ RID 取 receipt.review。授权与独立身份的实际核实依据写入 BASIS�
 
 ### 裁决和返修
 
-核对当前报告与现场。逐项裁决 Must fix，同一故障跨轴复用原编号。accept 表示证据成立，reject 记录驳回依据。Should fix 和 Optional 默认后置，也可显式 defer。缺证据时先补证。实际用户要求和停止点优先。
+核对当前报告与现场。逐项裁决 Must fix，同一故障跨轴复用原编号。accept 表示证据成立，reject 记录驳回依据。Should fix 和 Optional 默认后置，也可显式 defer。缺证据时先补证。实际用户要求和停止点优先。裁决完成后，单票原持权人按 run.roleGuide 读取[返修指引](roles/fixer.md)及本树补充。
 
 ```text
 jsk review decide --review RID --finding R1 --decision accept --source SOURCE --evidence BASIS --json

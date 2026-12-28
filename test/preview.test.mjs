@@ -179,6 +179,7 @@ test('doctor distinguishes cli compatibility, missing material and global ambigu
   assert.equal(row.ambiguous, true)
   assert.equal(row.globals.length, 1)
   assert.ok(row.issues.some(i => i.path.endsWith('/references/commands.md')))
+  assert.ok(row.issues.some(i => i.path.endsWith('/references/roles/implementer.md')))
   assert.ok(row.issues.some(i => i.code === 'CLI_VERSION'))
 })
 

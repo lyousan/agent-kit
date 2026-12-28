@@ -78,6 +78,7 @@ test('accept and status return one durable claim and deduplicate requests', t =>
   const args = [...acceptArgs(cwd), '--request', 'first']
   const first = ok(cwd, ...args)
   assert.ok(first.binding)
+  assert.deepEqual(first.run.roleGuide, {name: 'Implementer', skill: 'jsk-swarm/references/roles/implementer.md', project: []})
   assert.equal(first.run.stop, '止于报告')
   assert.equal(first.run.goal, '解析')
   assert.equal(first.run.through, 1)
@@ -280,6 +281,24 @@ test('cancellation preserves unresolved writes and waits for explicit settlement
   assert.equal(end.run.held, false)
 })
 
+test('role supplements follow project navigation and refresh with the recovery round', t => {
+  const cwd = project(t)
+  const docs = join(cwd, 'docs/agents')
+  mkdirSync(docs, {recursive: true})
+  writeFileSync(join(docs, 'implementer.md'), '实施')
+  writeFileSync(join(docs, 'fixer.md'), '返修')
+  const first = ok(cwd, ...acceptArgs(cwd))
+  assert.deepEqual(first.run.roleGuide.project, ['docs/agents/implementer.md'])
+  writeFileSync(join(cwd, 'AGENTS.md'), '[Implementer](docs/agents/implementer.md) [Implementer](extra.md)')
+  writeFileSync(join(cwd, 'extra.md'), '补充')
+  fails(cwd, 'RECOVERY_REQUIRED', ...bound(first, 'progress', '--message', '继续'))
+  const next = ok(cwd, ...bound(first, 'resume', '--through', '1'))
+  assert.deepEqual(next.run.roleGuide.project, ['docs/agents/implementer.md', 'extra.md'])
+  assert.ok(next.run.rules.some(rule => rule.path === 'extra.md' && rule.hash))
+  writeFileSync(join(cwd, 'extra.md'), '更新')
+  fails(cwd, 'STALE_CONFIRMATION', ...bound(first, 'resume', '--confirm', next.confirm))
+})
+
 test('a pinned copy runs the Skill independently and detects a changed or missing rule', t => {
   const cwd = project(t)
   const target = join(cwd, '固定 版')
@@ -291,6 +310,9 @@ test('a pinned copy runs the Skill independently and detects a changed or missin
   const run = fromPin(...acceptArgs(cwd))
   const skill = join(target, 'skills/jsk-swarm/SKILL.md')
   assert.ok(run.run.materials[skill])
+  for (const name of ['implementer', 'coordinator', 'fixer']) {
+    assert.ok(run.run.materials[join(target, 'skills/jsk-swarm/references/roles', name + '.md')])
+  }
   const update = ['progress', '--message', 'ok']
   fails(cwd, 'MATERIAL_MISMATCH', ...update)
   assert.equal(fromPin(...update).run.summary, 'ok')

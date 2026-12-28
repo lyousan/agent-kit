@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { catalog, presets, dependencies, expand, releaseSkill } from './catalog.mjs'
 import { folderName, folderSnapshot, inside, skillHeader } from './skill-files.mjs'
-import { cliVersion as cli, entries } from './kit.mjs'
+import { cliVersion as cli, entries, swarmFiles } from './kit.mjs'
 import { check, digest } from './project.mjs'
 import { locate, skillVersion } from '../locate.mjs'
 import { setup } from './setup.mjs'
@@ -45,7 +45,7 @@ function globalCopies(folder, target) {
 
 function inspectSwarm(directory, text, issues, target = directory) {
   const {required, entry} = locate(target, text, directory)
-  for (const file of ['references/commands.md', 'jsk.mjs', 'locate.mjs']) {
+  for (const file of swarmFiles) {
     if (!existsSync(join(directory, file))) issues.push({code: 'MISSING_MATERIAL', path: join(directory, file)})
   }
   if (!entry) issues.push({code: 'MISSING_CLI', path: target,

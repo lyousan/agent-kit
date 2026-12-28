@@ -149,6 +149,19 @@ jsk context --json
 
 新项目可在 `AGENTS.md` 里链接任务约定、开发指南与交付规约，例如 `docs/agents/issue-tracker.md`、`docs/agents/development.md`、`docs/agents/review.md` 和 `docs/agents/delivery.md`。已有项目直接引用原文。环境准备、如何验证和如何解释失败只在项目自己的文档与脚本中维护。
 
+### 工作角色与项目补充
+
+执行端由项目和用户指定。绑定和修改范围决定谁能写。工作角色决定本步读取哪份指引。接手、派工、恢复和独审包用 `roleGuide` 标明角色、相对技能目录的通用文件和相对工作树的项目补充。
+
+| 工作 | 随包指引 | 默认项目补充 |
+|---|---|---|
+| 协调、派工与采纳 | [Coordinator](../skills/jsk-swarm/references/roles/coordinator.md) | `docs/agents/coordinator.md` |
+| 单票实施和普通 Worker | [Implementer](../skills/jsk-swarm/references/roles/implementer.md) | `docs/agents/implementer.md` |
+| 全新只读会话核对候选 | [Reviewer](../skills/jsk-review/SKILL.md) | `docs/agents/reviewer.md` |
+| 原持权人或派工者修复已裁决项 | [Fixer](../skills/jsk-swarm/references/roles/fixer.md) | `docs/agents/fixer.md` |
+
+项目补充可选，各角色优先读取项目导航中的对应链接。Worker 以接手树为准，审查以候选树为准。原始执行身份保留在 `run.role`，单票返修沿用原绑定。材料变化走原有重读和确认流程。
+
 ### 3.3 预设与依赖
 
 | 选择 | 内容 |

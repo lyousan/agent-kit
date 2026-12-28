@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { check, digest, projectAt } from './project.mjs'
 import { verifyScope } from './claims.mjs'
-import { materials } from './kit.mjs'
+import { materials, roleGuide, showGuide } from './kit.mjs'
+import { projectRoles, rulesAt } from './rules.mjs'
 import { requireFields } from './recovery.mjs'
 import { relatedTicket } from './coordination.mjs'
 import { accepted, decide, repairScope, verifyClosures } from './findings.mjs'
@@ -67,8 +68,9 @@ export function reviewInputs(project, run, command, args, original, rules) {
   const files = prepare ? args.file : latest.files
   const reference = latest?.report ? latest : run.reviews?.find(r => r.id === latest?.previous)
   const snapshot = capture(tree, base, files, prepare ? (reference || latest)?.snapshot : undefined)
-  const source = digest(JSON.stringify([run.task.version, item.ticket?.version, run.contextRev, materials(tree)]))
-  return {snapshot, source, through: run.through}
+  const treeRules = dispatch ? rulesAt(tree.root) : rules
+  const source = digest(JSON.stringify([run.task.version, item.ticket?.version, run.contextRev, materials(tree, treeRules)]))
+  return {snapshot, source, through: run.through, documents: command === 'review show' ? treeRules.documents : undefined}
 }
 
 function current(run, review, observed) {
@@ -84,12 +86,14 @@ export function reviewPackage(run, review, observed) {
   const item = target(run, review.dispatch)
   const task = item.ticket || run.task
   const previous = run.reviews.find(r => r.id === review.previous)
+  const standards = observed.documents.filter(doc => !projectRoles.includes(doc.type) || doc.type === 'reviewer')
   return {mode: review.mode, reason: review.reason,
     previous: previous && {candidate: previous.candidate, version: previous.snapshot.version,
       report: previous.report, rulings: previous.rulings, required: accepted(previous).map(f => f.id)},
     review: review.id, reviewer: review.reviewer, candidate: review.candidate, root: item.root,
     task: task.file, goal: task.goal, criteria: task.criteria, stop: run.stop, scope: review.scope,
-    standards: run.rules.map(rule => rule.path), evidence: review.evidence, unverified: review.unverified,
+    roleGuide: roleGuide('Reviewer', standards), standards: standards.map(doc => doc.path),
+    evidence: review.evidence, unverified: review.unverified,
     snapshot: review.snapshot, verdict: review.report?.verdict}
 }
 
@@ -196,6 +200,7 @@ export function showPackage(pack) {
   return ['独审 ' + pack.review + ' · ' + pack.reviewer + ' · ' + (pack.verdict || '待审'),
     pack.mode === 'incremental' ? '增量复审 · 待核实 ' + (pack.previous.required.join('、') || '无') : '全审',
     pack.task + ' · ' + pack.scope + ' · 停止点 ' + pack.stop, pack.root,
+    showGuide(pack.roleGuide),
     '候选 ' + pack.candidate + ' · ' + snapshot.version,
     snapshot.head && '基线 ' + snapshot.start + ' · HEAD ' + snapshot.head + ' · tree ' + snapshot.tree,
     '审查文件 ' + snapshot.files.map(item => item.name).join('、'),

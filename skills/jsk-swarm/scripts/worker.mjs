@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { check, digest, projectAt } from './project.mjs'
 import { question, checkQuestions } from './coordination.mjs'
 import { verifyScope } from './claims.mjs'
-import { materials } from './kit.mjs'
+import { materials, roleGuide } from './kit.mjs'
 import { loadTasks } from './frontier.mjs'
 import { changes, invitation, requireFields, response, resume } from './recovery.mjs'
 
@@ -28,6 +28,7 @@ export function workerInputs(project, run, id, rules, joining, refresh) {
     check(parent.task.version === run.task.version, 'TASK_CHANGED', '请核对原 Wave')
   }
   return {shared, task: graph.task, snapshot: graph.snapshot, versions: materials(project, rules),
+    roleGuide: roleGuide(item.repair ? 'Fixer' : 'Implementer', rules.documents),
     documents: rules.documents.map(doc => join(project.root, doc.path))}
 }
 
@@ -127,6 +128,7 @@ export function updateWorker(run, project, command, args, request, id, inputs, r
     for (const key of ['round', 'readView', 'recovering', 'confirmed', 'contextRev', 'materials', 'stopped', 'pending',
       'blocked', 'summary', 'todo', 'candidate']) item[key] = worker[key]
   }
+  if (command === 'accept' || command === 'resume') item.roleGuide = inputs.roleGuide
   item.through = run.through + 1
   item.revision = item.through
   if (command !== 'progress' || args.stopped || args.pending || args.settled || args.resolved) {

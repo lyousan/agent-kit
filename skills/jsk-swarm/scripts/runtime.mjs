@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { cliVersion, materials } from './kit.mjs'
+import { cliVersion, materials, roleGuide } from './kit.mjs'
 import { check, digest, projectAt } from './project.mjs'
 import { claimVersion, loadTasks } from './frontier.mjs'
 import { claims, occupancy, verifyScope, writeScope } from './claims.mjs'
@@ -62,7 +62,6 @@ function accept(db, project, args, selection, versions, cli) {
   const id = randomUUID()
   return {
     id, root: project.root, task, publishing: args.publish, delivery: args.delivery, goal, write, verified: args.verified, claimVersion: args.version,
-    rules: selection.rules.documents.map(({path, source, hash}) => ({path, source, hash})),
     source: args.source, stop: args.stop, scope: args.scope || task.file,
     constraint: args.constraint, role: write?.limit ? 'Coordinator' : 'Implementer', skill: 'jsk-swarm',
     claimFormat: 2, ...(write?.limit && {dispatches: []}),
@@ -213,7 +212,7 @@ export function runtime(command, project, args) {
       check(args.json && !args.run && run && Number.isSafeInteger(position) && position >= 0 && position <= run.through,
         'INVALID_CURSOR', '请从本工作树使用 status --since N --json 核对有效位置')
       const newer = event => event.through > position
-      return {id: run.id, role: run.role, dispatch: run.dispatch, through: run.through, state: run.state,
+      return {id: run.id, role: run.role, roleGuide: run.roleGuide, dispatch: run.dispatch, through: run.through, state: run.state,
         held: run.held, stopped: run.stopped, pending: run.pending, stop: run.stop, controlRev: run.controlRev,
         needsRecovery: Boolean(run.needsRecovery || run.recovering), blocked: run.blocked,
         questions: run.questions?.filter(q => !q.answer || q.answeredAt > position), waits: run.waits,
@@ -294,6 +293,7 @@ function update(command, project, args, request, payload) {
   const versions = safety || worker ? null : materials(project, rules)
   const cli = selection ? cliVersion : null
   let prepared
+  let dispatchDocuments
   const reviewing = command.startsWith('review ')
   const transfer = command.startsWith('handoff ')
   const replayFirst = transfer || reviewing || command === 'revise' || command === 'close'
@@ -333,7 +333,10 @@ function update(command, project, args, request, payload) {
         if (reviewing || (observed.run.reviews && ['close', 'complete', 'revise'].includes(command))) {
           original.review = reviewInputs(project, observed.run, command, args, original, rules)
         }
-        if (command === 'dispatch') prepared.ticket = relatedTicket(project, observed.run, args, rules, original)
+        if (command === 'dispatch') {
+          prepared.ticket = relatedTicket(project, observed.run, args, rules, original)
+          dispatchDocuments = rulesAt(prepared.worker.root).documents
+        }
         if (observed.run.orca && ['dispatch', 'revise', 'reassign'].includes(command)) {
           original.orca = verifyDispatch(observed.run)
         }
@@ -348,6 +351,7 @@ function update(command, project, args, request, payload) {
             }
             check(tree.root === step.root && tree.project === project.project, 'WRONG_PROJECT', step.root)
             verifyScope(tree, step)
+            if (command !== 'close') dispatchDocuments = rulesAt(tree.root).documents
           }
           relatedTicket(project, observed.run, args, rules, original)
         }
@@ -398,9 +402,18 @@ function update(command, project, args, request, payload) {
           if (command === 'revise') prepared = reviewedRepair(run, args, original.review)
           if (args.recipient && run.dispatches) checkRecipient(run, args.recipient)
           dispatchId = dispatch(db, run, args, prepared, command)
-          if (args.recipient) run.dispatches.find(d => d.id === dispatchId).recipient = args.recipient
+          if (args.recipient || dispatchDocuments) {
+            const item = run.dispatches.find(d => d.id === dispatchId)
+            if (args.recipient) item.recipient = args.recipient
+            if (dispatchDocuments) item.roleGuide = roleGuide(item.repair ? 'Fixer' : 'Implementer', dispatchDocuments)
+          }
           if (original.orca) run.orca = original.orca
         } else report(run, command, args)
+      }
+      if (selection || command === 'resume' || reviewing) {
+        run.rules = rules.documents.map(({type, path, source, hash}) => ({type, path, source, hash}))
+        const fixing = run.role === 'Implementer' && run.reviews?.at(-1)?.rulings?.some(r => r.decision === 'accept')
+        run.roleGuide = roleGuide(fixing ? 'Fixer' : run.role, run.rules)
       }
       if (run.dispatches && !args.fact) run.revision = run.through + 1
       receipt = {command, claim, review, dispatch: dispatchId, grant: run.dispatches?.find(d => d.id === dispatchId)?.generation, through: run.through + 1, revision: run.revision,

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
-import { kit } from './kit.mjs'
+import { kit, showGuide } from './kit.mjs'
 import { check, digest } from './project.mjs'
 
 export function invoke(args, input) {
@@ -42,6 +42,7 @@ function workPackage(run, step) {
   return [
     'jsk ' + step.step + ' · ' + step.goal,
     '仅在工作树 ' + step.root + ' 执行。阅读 ' + join(kit, 'skills/jsk-swarm/SKILL.md') + ' 及其命令规约。',
+    showGuide(step.roleGuide) + '。接手后按 run.roleGuide 重读本树材料。',
     '原票 ' + (run.task.github ? ticket + ' · Wave ' + run.task.wave : join(run.root, ticket)) + '。停止点 ' + run.stop,
     '固定 CLI 为 ' + entry + '。先 status --json，再用 Node 按以下 JSON 数组传入参数。启动回执尚未确认时由协调者核实原请求后再接手。',
     JSON.stringify([entry, ...args]),

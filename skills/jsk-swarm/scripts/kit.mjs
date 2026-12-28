@@ -3,10 +3,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { check, digest } from './project.mjs'
 import { skillVersion } from '../locate.mjs'
-import { rulesAt } from './rules.mjs'
+import { projectRoles, rulesAt } from './rules.mjs'
 
 export const kit = fileURLToPath(new URL('../../..', import.meta.url))
-export const cliVersion = '0.3.1'
+export const cliVersion = '0.3.2'
 const scripts = [
   'kit.mjs', 'runtime.mjs', 'project.mjs', 'frontier.mjs', 'claims.mjs', 'dispatch.mjs',
   'coordination.mjs', 'handoff.mjs', 'insighter.mjs', 'orca.mjs', 'worker.mjs', 'github.mjs',
@@ -19,12 +19,26 @@ const companionNames = ['jsk-review', 'jsk-spec', 'jsk-pr']
 export const entries = ['jsk-swarm', 'jsk-setup', ...companionNames]
 const companions = companionNames.map(name => 'skills/' + name + '/SKILL.md')
 const distribution = ['package.json', 'package-lock.json', 'bin/jsk.mjs']
+const roleFile = type => 'references/roles/' + type + '.md'
+const roleFiles = projectRoles.filter(type => type !== 'reviewer').map(roleFile)
+export const swarmFiles = ['references/commands.md', 'jsk.mjs', 'locate.mjs', ...roleFiles]
 const core = [
-  ...scripts, 'skills/jsk-swarm/SKILL.md', 'skills/jsk-swarm/jsk.mjs',
-  'skills/jsk-swarm/references/commands.md', 'skills/jsk-swarm/locate.mjs'
+  ...scripts, 'skills/jsk-swarm/SKILL.md', ...swarmFiles.map(file => 'skills/jsk-swarm/' + file)
 ]
 
 export const files = [...distribution, ...core, ...companions]
+
+export function roleGuide(name, documents) {
+  const type = name.toLowerCase()
+  const skill = type === 'reviewer' ? 'jsk-review/SKILL.md' : 'jsk-swarm/' + roleFile(type)
+  const project = documents.filter(doc => doc.type === type).map(doc => doc.path)
+  return {name, skill, project}
+}
+
+export function showGuide(guide) {
+  const path = join(kit, 'skills', guide.skill)
+  return ['角色 ' + guide.name, existsSync(path) ? path : '请核对缺失的 ' + path, ...guide.project].join(' · ')
+}
 
 export function checkVersions() {
   const mismatches = []

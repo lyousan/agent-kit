@@ -11,7 +11,7 @@ const names = {
   triage: /^(?:Triage labels?|分流规则|分诊标签)$/i
 }
 const defaults = {tracker: 'issue-tracker.md', domain: 'domain.md', triage: 'triage-labels.md'}
-const projectRoles = ['coordinator', 'implementer', 'reviewer', 'fixer']
+export const projectRoles = ['coordinator', 'implementer', 'reviewer', 'fixer']
 
 export function readDocument(root, path) {
   check(!path.startsWith('/') && !path.includes('\\') && !path.split('/').includes('..') &&
@@ -89,7 +89,7 @@ export function rulesAt(root) {
   const documents = [...navigation]
   for (const nav of navigation) references(nav, paths)
   for (const [type, sources] of Object.entries(paths)) {
-    if (!sources.size && defaults[type]) sources.set('docs/agents/' + defaults[type], 'default')
+    if (!sources.size) sources.set('docs/agents/' + (defaults[type] || type + '.md'), 'default')
     if (sources.size > 1) pending.push({code: 'RULE_CONFLICT', type, paths: [...sources.keys()]})
     for (const [path, source] of sources) {
       const doc = document(root, type, path, source)

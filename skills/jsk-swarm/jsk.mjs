@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
 import { check, projectAt } from './scripts/project.mjs'
-import { checkVersions } from './scripts/kit.mjs'
+import { checkVersions, showGuide } from './scripts/kit.mjs'
 import { context } from './scripts/frontier.mjs'
 import { showRules } from './scripts/rules.mjs'
 import { bindSession, sessionId } from './scripts/session.mjs'
@@ -173,14 +173,19 @@ function showRun({run, database, session, receipt, execute, operations, operatio
       ...run.task.criteria, ...run.decisions.map(d => JSON.stringify(d)),
       ...run.controls.map(c => JSON.stringify(c)), '候选 ' + (run.candidate || '待定'),
       '轮次 ' + run.round + ' · ' + run.skill + ' · CLI ' + run.cli,
-      ...Object.keys(run.materials), '完整材料版本与历史请用 status --run ' + run.id + ' --json')
+      run.roleGuide && showGuide(run.roleGuide), '完整材料版本与历史请用 status --json')
     if (run.blocked) lines.push('解除条件 ' + run.blocked.until + ' · ' + run.blocked.responsible)
   }
   if (execute === false) lines.push('重复请求，原回执位置 ' + receipt.through)
-  if (receipt?.review) lines.push('审查 ' + receipt.review)
+  if (receipt?.review) {
+    lines.push('审查 ' + receipt.review)
+    if (run.roleGuide?.name === 'Fixer') lines.push(showGuide(run.roleGuide))
+  }
   if (receipt?.dispatch) lines.push('派工 ' + receipt.dispatch)
   if (receipt?.dispatch) {
-    const host = run.dispatches.find(item => item.id === receipt.dispatch)?.host
+    const item = run.dispatches.find(item => item.id === receipt.dispatch)
+    if (item?.state === 'reserved' && item.roleGuide) lines.push(showGuide(item.roleGuide))
+    const host = item?.host
     if (host) lines.push({delivered: 'Orca 已投递，查看 board 核对接手', cleared: '已核清原启动，允许撤回',
       uncertain: '启动待核实，请保留占用'}[host.state])
   }

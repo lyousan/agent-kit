@@ -262,6 +262,7 @@ function team(t, limit = 2) {
 test('coordinator reserves one step, board is read-only and omits credentials and materials', async t => {
   const {main, peer, other, coordinator, bound, reserve, run} = team(t)
   assert.equal(coordinator.run.role, 'Coordinator')
+  assert.equal(coordinator.run.roleGuide.name, 'Coordinator')
   assert.deepEqual(coordinator.run.write.targets, [])
   assert.equal(invoke(main, 'checkpoint', 'comment', ...bound, '--source', 'test', '--message', 'x').error, 'COORDINATOR_ONLY')
   const results = await race(...[1, 2].map(() => ({cwd: main, args: reserve()})))
@@ -377,6 +378,7 @@ test('worker invitation is directed, single-use, scoped to the correct tree and 
   assert.equal(retry.binding, accepted.binding)
   assert.equal(retry.execute, false)
   assert.equal(retry.run.role, 'Worker')
+  assert.equal(retry.run.roleGuide.name, 'Implementer')
   assert.equal(retry.run.stop, '等用户确认')
   assert.equal(retry.run.scope, 'src')
   assert.equal(ok(peer, 'status').run.dispatch, first.receipt.dispatch)
@@ -545,6 +547,9 @@ console.log(JSON.stringify({ok:true,_meta:{runtimeId:'host'},result}))
 
 test('Orca separates native start, delivery, local acceptance and read-only inspection', async t => {
   const {main, peer, start, log, run} = orcaFixture(t)
+  writeFileSync(join(peer, 'AGENTS.md'), '[Implementer](build.md) [Reviewer](audit.md)')
+  writeFileSync(join(peer, 'build.md'), '执行本树验证')
+  writeFileSync(join(peer, 'audit.md'), '只读核对')
   const calls = await race(...[0, 1].map(() => ({cwd: main, args: start})))
   const fresh = calls.find(row => row.execute !== false)
   assert.ok(fresh.receipt)
@@ -557,6 +562,9 @@ test('Orca separates native start, delivery, local acceptance and read-only insp
   assert.equal(step.host.sessionId, 'S')
   assert.equal(ok(peer, 'inspect', ...run, '--dispatch', step.id).exact, true)
   assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+  const prompt = readFileSync(log + '.spec', 'utf8')
+  assert.match(prompt, /Implementer .*references\/roles\/implementer.md .*build.md/)
+  assert.doesNotMatch(prompt, /audit.md/)
   assert.doesNotMatch(readFileSync(log, 'utf8'), /send/)
 })
 
