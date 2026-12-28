@@ -6,7 +6,7 @@ import { skillVersion } from '../locate.mjs'
 import { rulesAt } from './rules.mjs'
 
 export const kit = fileURLToPath(new URL('../../..', import.meta.url))
-export const cliVersion = '0.3.0'
+export const cliVersion = '0.3.1'
 const scripts = [
   'kit.mjs', 'runtime.mjs', 'project.mjs', 'frontier.mjs', 'claims.mjs', 'dispatch.mjs',
   'coordination.mjs', 'handoff.mjs', 'insighter.mjs', 'orca.mjs', 'worker.mjs', 'github.mjs',

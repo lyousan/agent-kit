@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jsk-swarm
 
-CLI 0.3.0 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执行本 Skill 旁的 `node jsk.mjs`（使用实际路径）。加 `--json` 读结构化结果。
+CLI 0.3.1 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执行本 Skill 旁的 `node jsk.mjs`（使用实际路径）。加 `--json` 读结构化结果。
 
 先单独查 `jsk status --json`，核对项目导航、用户授权及停止点。只看面板用 `jsk board`，向用户报告负责人、阻塞和待裁决事项。已有 Run 或发生压缩，先恢复。
 
