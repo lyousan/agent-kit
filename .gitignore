@@ -1,5 +1,2 @@
-# Machine-local link to the verified development kit.
-/.agents/skills/jsk-swarm
-/.jsk/
 /node_modules/
 .DS_Store
