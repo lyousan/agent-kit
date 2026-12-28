@@ -31,9 +31,19 @@ npx skills@latest update -p --source lyousan/agent-kit
 
 检查并提交更新后的 `skills-lock.json`。其他工作树同步该锁后，用 `npx skills@latest install --frozen-lockfile` 恢复。新开 Agent 会话，用 `/jsk-setup` 核对加载版本。使用 `--no-lockfile` 临时试用时，按原安装命令重新安装。
 
+更新中断时，先用 `/jsk-setup 检查技能版本`。也可运行 `node .agents/skills/jsk-swarm/jsk.mjs doctor --offline`。查看每个已装入口的路径、所需版本和锁定来源。CLI_VERSION 表示版本不一致，MODIFIED 表示本地内容与锁有差异。先另存手改，再按原来源续装。需要回退时，在干净副本中还原升级前的锁，执行上面的冻结恢复命令并重开会话。
+
+## 常用流程
+
+- `/jsk-spec` 遵循项目的 Tracker。GitHub 项目可以直接从对话生成预览，授权后按差量发布。本地 Markdown 项目沿用 Matt 的 `.scratch/`。
+- `/jsk-swarm` 接手单票或协调同库工作树。压缩后用 `/jsk-swarm 继续当前任务`，核实停止点、未决操作和恢复轮次。暂停中可以交接，新协调者须取得继续授权。
+- `/jsk-review` 用独立会话核对候选，确认阻塞后返修、复审。`/jsk-pr` 按已授权的交付上限推进，止于 PR 时保留合并决定。
+
+CLI 复用 Codex、agy、Pi 或 Orca 的会话标识。纯终端在每个独立会话开始时设置一次 `export JSK_SESSION_ID="$(node -p 'crypto.randomUUID()')"`。手工派工使用接收方 `status --json` 输出的公开会话指纹。各参与者使用独立会话。旧版在途任务沿原固定副本交还，再用新入口接手。
+
 ## 当前进度
 
-当前源码候选为 `0.3.0-rc.3`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
+当前正式版为 `0.3.0`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
 
 ## 从源码验证
 

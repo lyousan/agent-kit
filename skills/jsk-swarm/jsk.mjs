@@ -2,48 +2,50 @@
 import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
 import { check, projectAt } from './scripts/project.mjs'
+import { checkVersions } from './scripts/kit.mjs'
 import { context } from './scripts/frontier.mjs'
 import { showRules } from './scripts/rules.mjs'
+import { bindSession, sessionId } from './scripts/session.mjs'
 import { showWave } from './scripts/wave.mjs'
 
-const report = ['binding', 'message', 'candidate', 'evidence', 'todo', 'source']
+const report = ['message', 'candidate', 'evidence', 'todo', 'source']
 const commands = {
   init: ['preset', 'skill', 'source', 'offline', 'frozen-lockfile', 'refresh', 'dry-run', 'yes', 'version', 'workflow', 'tracker', 'repo', 'ignore', 'hooks'],
   doctor: ['offline'],
   context: ['task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate'],
-  pr: ['report', 'repo', 'pull', 'refresh', 'binding', 'source', 'version', 'authorize', 'yes'],
-  spec: ['task', 'repo', 'parent', 'map', 'refresh', 'binding', 'source', 'version', 'yes'],
-  'publication reconcile': ['binding', 'run', 'claim', 'operation', 'refresh', 'stopped', 'evidence'],
-  accept: ['delivery', 'publish', 'run', 'dispatch', 'invite', 'task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
+  pr: ['report', 'repo', 'pull', 'refresh', 'source', 'version', 'authorize', 'yes'],
+  spec: ['task', 'report', 'repo', 'parent', 'map', 'refresh', 'source', 'version', 'yes'],
+  'publication reconcile': ['run', 'operation', 'refresh', 'stopped', 'evidence'],
+  accept: ['delivery', 'publish', 'report', 'parent', 'map', 'run', 'dispatch', 'task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
   status: ['run', 'since'],
   hook: [],
-  'review prepare': ['mode', 'reason', 'binding', 'dispatch', 'candidate', 'reviewer', 'writer', 'base', 'file', 'scope', 'evidence', 'unverified', 'refresh'],
-  'review decide': ['binding', 'review', 'finding', 'decision', 'evidence', 'source', 'cause', 'notify'],
+  'review prepare': ['mode', 'reason', 'dispatch', 'candidate', 'reviewer', 'writer', 'base', 'file', 'scope', 'evidence', 'unverified', 'refresh'],
+  'review decide': ['review', 'finding', 'decision', 'evidence', 'source', 'cause', 'notify'],
   'review show': ['run', 'review'],
-  'review record': ['binding', 'review', 'source', 'report', 'refresh'],
+  'review record': ['review', 'source', 'report', 'refresh'],
   board: ['run', 'insighter'],
   hosts: [],
   inspect: ['run', 'dispatch'],
-  reconcile: ['binding', 'run', 'claim', 'dispatch', 'stopped', 'evidence'],
-  dispatch: ['binding', 'step', 'tree', 'worker', 'write', 'goal', 'through', 'orca', 'task', 'version', 'refresh'],
+  reconcile: ['run', 'dispatch', 'stopped', 'evidence'],
+  dispatch: ['recipient', 'step', 'tree', 'worker', 'write', 'goal', 'through', 'orca', 'task', 'version', 'refresh'],
   'handoff inspect': ['run', 'orca-run'],
-  'handoff prepare': ['orca-run', 'run', 'binding', 'through', 'to', 'source', 'evidence', 'stopped', 'isolated', 'handoff'],
+  'handoff prepare': ['recipient', 'orca-run', 'run', 'through', 'to', 'source', 'evidence', 'stopped', 'isolated', 'handoff'],
   'handoff claim': ['sequence', 'run', 'handoff', 'through', 'owner', 'source'],
-  'handoff confirm': ['sequence', 'run', 'handoff', 'through', 'claim', 'source', 'refresh'],
-  'handoff cancel': ['binding', 'handoff', 'through', 'source'],
-  ask: ['binding', 'to', 'message'],
-  answer: ['binding', 'reply', 'message'],
-  wait: ['binding', 'step', 'after', 'through'],
-  revise: ['worker', 'refresh', 'binding', 'dispatch', 'candidate', 'evidence', 'through'],
-  reassign: ['refresh', 'binding', 'dispatch', 'worker', 'through', 'source', 'evidence', 'stopped', 'isolated'],
-  close: ['binding', 'dispatch', 'candidate', 'evidence'],
-  withdraw: ['binding', 'dispatch', 'source', 'through', 'stopped', 'isolated', 'evidence'],
-  'checkpoint comment': ['binding', 'source', 'message'],
-  'checkpoint github': ['binding', 'source', 'kind', 'revision', 'set', 'refresh', 'yes'],
+  'handoff confirm': ['sequence', 'run', 'handoff', 'through', 'source', 'refresh'],
+  'handoff cancel': ['handoff', 'through', 'source'],
+  ask: ['to', 'message'],
+  answer: ['reply', 'message'],
+  wait: ['step', 'after', 'through'],
+  revise: ['recipient', 'worker', 'refresh', 'dispatch', 'candidate', 'evidence', 'through'],
+  reassign: ['recipient', 'refresh', 'dispatch', 'worker', 'through', 'source', 'evidence', 'stopped', 'isolated'],
+  close: ['dispatch', 'candidate', 'evidence'],
+  withdraw: ['dispatch', 'source', 'through', 'stopped', 'isolated', 'evidence'],
+  'checkpoint comment': ['source', 'message'],
+  'checkpoint github': ['source', 'kind', 'revision', 'set', 'refresh', 'yes'],
   'checkpoint summary': ['run'],
   'checkpoint inspect': ['run', 'operation', 'refresh'],
-  'checkpoint reconcile': ['run', 'claim', 'binding', 'operation', 'retry', 'attempt', 'stopped', 'evidence', 'refresh'],
-  resume: ['run', 'binding', 'through', 'owner', 'takeover', 'source', 'stopped', 'isolated', 'confirm', 'refresh'],
+  'checkpoint reconcile': ['run', 'operation', 'retry', 'attempt', 'stopped', 'evidence', 'refresh'],
+  resume: ['run', 'through', 'owner', 'takeover', 'source', 'stopped', 'isolated', 'confirm', 'refresh'],
   'control pause': ['run', 'source'],
   'control resume': ['run', 'source', 'pause'],
   'control cancel': ['run', 'source'],
@@ -135,13 +137,14 @@ function showTask({root, task, spec, tickets, frontier, snapshot, busy, write}) 
   ].filter(Boolean).join('\n')
 }
 
-function showRun({run, database, binding, confirm, receipt, invite, claim, execute, operations, operation, observation, next, claims = []}) {
+function showRun({run, database, session, receipt, execute, operations, operation, observation, next, claims = []}) {
   const others = claims.filter(row => row.id !== run?.id).map(row =>
     ['占用', row.phase === 'reserved' ? '预留待接手' : row.owner, row.id, row.root, row.file, row.state, showWrite(row.write) || '全仓'].join(' · '))
-  if (!run) return ['当前工作树无在途任务 · ' + database, ...others].join('\n')
+  if (!run) return ['当前工作树无在途任务 · ' + database, '会话 ' + (session || '待确认'), ...others].join('\n')
   const lines = [
     [run.id, run.state, run.recovering && '待确认', run.blocked && '受阻',
       run.stopped && '已停写', run.held && '持权', run.owner, run.role, run.phase].filter(Boolean).join(' · '),
+    session && '会话 ' + session,
     'through ' + run.through + ' · controlRev ' + run.controlRev + ' · contextRev ' + run.contextRev,
     '停止点 ' + run.stop, run.delivery && '交付上限 ' + run.delivery, run.constraint, showWrite(run.write), ...others, run.blocked && '阻塞 ' + run.blocked.message,
     run.task.wave && 'Wave ' + run.task.wave + ' · 授权票 ' + run.task.only,
@@ -181,12 +184,8 @@ function showRun({run, database, binding, confirm, receipt, invite, claim, execu
     if (host) lines.push({delivered: 'Orca 已投递，查看 board 核对接手', cleared: '已核清原启动，允许撤回',
       uncertain: '启动待核实，请保留占用'}[host.state])
   }
-  if (invite) lines.push('invite ' + invite)
   if (run.handoff) lines.push('交接 ' + run.handoff.id + ' · ' + run.handoff.state)
   if (run.handoff?.host) lines.push('用 handoff inspect --run ' + run.id + ' 核对 Orca 归属和消息，禁止重复切换')
-  if (claim) lines.push('claim ' + claim)
-  if (binding) lines.push('binding ' + binding)
-  if (confirm) lines.push('confirm ' + confirm)
   return lines.filter(Boolean).join('\n')
 }
 
@@ -203,6 +202,19 @@ if (process.argv[2] === 'hook') {
 try {
   const { command, values } = parse()
   const project = projectAt(values.root)
+  if (command === 'accept' || (values.yes && !values['dry-run'] && !values['frozen-lockfile'] &&
+      !values.hooks?.startsWith('remove-'))) checkVersions()
+  const reading = ['context', 'status', 'init', 'doctor', 'review show', 'hosts', 'board', 'inspect',
+    'handoff inspect', 'checkpoint summary', 'checkpoint inspect'].includes(command)
+  const preview = !values.yes && (command === 'pr' || (command === 'spec' && (values.task || values.report)))
+  if (!reading && !preview) {
+    if (['dispatch', 'revise', 'reassign', 'handoff prepare'].includes(command) && !values.orca &&
+        !(command === 'handoff prepare' && values.run)) {
+      check(/^[a-f0-9]{64}$/.test(values.recipient), 'RECIPIENT_REQUIRED', '请核实接收者 status --json 的 session，传入 --recipient')
+    }
+    if (values.confirm) check(/^[1-9]\d*$/.test(values.confirm), 'STALE_CONFIRMATION', '请确认恢复轮次 run.round')
+    bindSession(project, command, values)
+  }
   let result
   let render
   if (command === 'init' || command === 'doctor') {
@@ -229,6 +241,8 @@ try {
     else if (command === 'inspect') render = view => 'Orca · ' + view.state + (view.exact ? ' · 精确关联' : ' · 待核实')
     else render = command === 'board' ? (await import('./scripts/dispatch.mjs')).showBoard : showRun
   }
+  if (command === 'status') result.session = sessionId()
+  for (const field of ['binding', 'claim', 'invite', 'confirm']) delete result[field]
   if (values.json) console.log(JSON.stringify({ schemaVersion: 1, ...result }))
   else if (result.confirmed === false) console.log('已取消')
   else console.log(render(result))

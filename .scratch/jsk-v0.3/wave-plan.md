@@ -4,6 +4,38 @@
 
 用户可以从一条现有 GitHub 父票恢复首个未核销的 Wave，指定执行者、独审者、并发上限和停止点。压缩或换人后保留约束、工作、候选和裁决。每波能创建或复用 PR，按项目规则跟进，获得合并授权后核销。本地 Markdown 和无 Hook 的路径继续单独验收。
 
+<a id="rc4"></a>
+
+## RC4 · 简化与回归
+
+2026-12-28 · Wave 6–8 已验收，正式发行见 [23](issues/23-release.md) · [设计取舍](../../docs/design.md#tracker) · [会话绑定](../../docs/runtime.md#binding) · [RC3 验收](issues/17-hook-pilot.md#comments)
+
+RC3 试用暴露了三处额外工作。bodapi 的 #1238 发布后留下六份本地文件，Agent 在多个调用之间传递凭据，五个 Skill 更新中断后出现两个新入口与三个旧入口混用。RC4 用这三个现场验证改进。
+
+| Wave | 建议自举顺序 | 这一波结束时可验证的结果 |
+|---|---|---|
+| 6 · Skill 与 Tracker | [18 精简五个入口](issues/18-skill-guidance.md) → [21 按 Tracker 发布](issues/21-tracker.md) | 用户能看到接入和发布的实际影响。GitHub 规格直接发布，工作树干净。本地 Matt 票据仍可离线使用 |
+| 7 · 接手与升级 | [19 自动管理绑定](issues/19-binding.md) → [20 中断后恢复同版技能](issues/20-skill-update.md) | 用 19 的固定版接手 20，实测压缩恢复。并行 Worker 换人、协调者交接和部分升级都能找回原工作 |
+| 8 · 自用验收 | [22 对比常用路径并固定 RC4](issues/22-rc4.md) | 回放同一组任务，对比 RC3 和 RC4 的必读材料、主动调用和人工介入，留下可复现的安装、恢复与回退证据 |
+
+**从 18 开始**。18 与 21 先解决同一个规格入口的指引和行为，19 随后统一处理发布和派工的绑定。票内 `Blocked by` 只表达直接依赖，前沿可能同时出现多张票。按本表用上一张验收通过的固定版逐票自举，按用户授权的 Wave 停下。
+
+1. 从固定 RC3 查 `status`。用 `context --task .scratch/jsk-v0.3/spec.md --only 18 --json` 核对首票。18 在修改前记录 RC3 的交互基线，22 使用同样输入复测。
+2. 每票直接执行 `node --test`。候选在独立目录或 clone 验证，读回库路径。交还后在票内记录加载版本、Run、候选摘要、证据和未验项。下一票实际接手后补记关联，遵循[换版约定](../../docs/design.md#self-hosting)。
+3. 22 固定候选后，分别记录隔离验收、GitHub 发布后的安装回读、下一张获授权真实票的接手结果。各项按实际完成时间核销。两仓业务试用另见 [bodapi 计划](bodapi-pilot.md)和[验收条件](#必须保留的行为)。
+
+### Wave 6 验收与复盘
+
+RC3 接手 [18](issues/18-skill-guidance.md#comments)，固定版 0.3.0-rc.4-18 在同库接手 [21](issues/21-tracker.md#comments)。两票已交还。候选 0.3.0-rc.4-21 已在独立库验收。下一波从该候选接手 19。
+
+普通单票的必读 Skill 指引从 425 行降至 30 行，接手和交还由 5 次调用降至 4 次。恢复保留重读与明确确认。规格发布复用 Matt 任务图和原操作回查，GitHub 工作树零新增草案。本轮远端写入使用隔离替身。绑定传递与更新中断分别留给 19 和 20。
+
+### Wave 7–8 验收与复盘
+
+21 的固定版接手 [19](issues/19-binding.md#comments)。[20](issues/20-skill-update.md#comments) 用 19 交付的会话绑定完成同库恢复。20 固定版接手 [22](issues/22-rc4.md#comments)，Node 22.20.0、24.15.0、26.15.0 各通过 189 项。RC4 用于接手 [23 正式发行](issues/23-release.md)。
+
+公开 CLI 让 Agent 确认读过的轮次，复用已有会话与代次。派工由实际接收者核对，交接保留用户暂停。升级复用 skills 和项目锁，doctor 负责解释磁盘差异。业务验收由项目执行。
+
 ## Wave 1 验收进度
 
 2026-12-28 · [02](issues/02-existing-project.md#comments) 和 [03](issues/03-wave-context.md#comments) 均已交还。0.2.0 完成 02，0.3.0-wave.1.0 完成 03。候选 0.3.0-wave.1.1 在独立库通过验证，已接手 Wave 2 的 04。

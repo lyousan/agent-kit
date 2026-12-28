@@ -34,17 +34,16 @@ export function prepare(agent, root) {
     selector: 'identity:' + tree.identity.key, agent, state: 'uncertain', launched: false, delivered: false}
 }
 
-function workPackage(run, step, invite) {
+function workPackage(run, step) {
   const entry = join(kit, 'skills/jsk-swarm/jsk.mjs')
-  const args = ['accept', '--run', run.id, '--dispatch', step.id, '--owner', step.owner,
-    '--invite', invite, '--request', 'SESSION_REQUEST', '--json']
+  const args = ['accept', '--run', run.id, '--dispatch', step.id, '--owner', step.owner, '--json']
   if (run.task.github) args.push('--refresh')
   const ticket = step.ticket?.file || run.task.file
   return [
     'jsk ' + step.step + ' · ' + step.goal,
     '仅在工作树 ' + step.root + ' 执行。阅读 ' + join(kit, 'skills/jsk-swarm/SKILL.md') + ' 及其命令规约。',
     '原票 ' + (run.task.github ? ticket + ' · Wave ' + run.task.wave : join(run.root, ticket)) + '。停止点 ' + run.stop,
-    '固定 CLI 为 ' + entry + '。先 status --json，再用 Node 按以下 JSON 数组传入参数，将 SESSION_REQUEST 替换为本会话独有请求号，重试沿用原值。凭据仅供自己使用。',
+    '固定 CLI 为 ' + entry + '。先 status --json，再用 Node 按以下 JSON 数组传入参数。启动回执尚未确认时由协调者核实原请求后再接手。',
     JSON.stringify([entry, ...args]),
     '核对返回的状态、绑定、sharedDecisions、授权路径及停止点后开工，暂停或接手失败先报告。只写 ' +
       JSON.stringify(step.write.targets.map(target => target.path)),
@@ -52,10 +51,10 @@ function workPackage(run, step, invite) {
   ].join('\n')
 }
 
-export function launch(run, step, invite) {
+export function launch(run, step) {
   const host = step.host
   const reply = invoke(['orchestration', 'worker-start', '--worktree', host.selector, '--agent', host.agent,
-    '--spec-file', '-', '--full'], workPackage(run, step, invite))
+    '--spec-file', '-', '--full'], workPackage(run, step))
   return receipt(host, reply)
 }
 

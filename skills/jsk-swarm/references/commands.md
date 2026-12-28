@@ -98,7 +98,7 @@ jsk resume --run ID --through N --owner SESSION --source AUTHORIZATION --takeove
 ```text
 jsk context --task '#128' --wave 5 --only 129,130 --coordinate 2 --refresh --json
 jsk accept --task '#128' --wave 5 --only 129,130 --coordinate 2 --refresh --version HASH --verified BASIS --owner A --source SOURCE --constraint ROLES --stop STOP --json
-jsk dispatch --binding B --through N --step api --worker W1 --tree ../worker --write src/api --task '#129' --version CHILD_HASH --goal GOAL --refresh --json
+jsk dispatch --recipient SESSION --through N --step api --worker W1 --tree ../worker --write src/api --task '#129' --version CHILD_HASH --goal GOAL --refresh --json
 ```
 
 后续按多人规约执行。Worker 用定向包接手时加 --refresh。派工、返修、换人和协调交接确认各加 --refresh。已接手的原绑定可用本地快照续接。遇到 STALE_REFRESH 重读现场。来源变化先停写核实。整合用 wait 等齐已采纳步骤，再以等待名派工，省略子票。GitHub 子票关闭和本地采纳分别核实。
@@ -110,9 +110,9 @@ jsk dispatch --binding B --through N --step api --worker W1 --tree ../worker --w
 仅当前 Wave 协调者操作。REV 取 snapshot.wave.sources 的对应 revision，包含评论 ID 和摘要。原执行评论确实缺失时可用 new。预览核对 before、body、目标和授权。下例分别预览执行评论及进度，最后一条仅在用户已明确授权对应写回时使用。
 
 ```text
-jsk checkpoint github --binding B --refresh --kind implement --revision REV --set '候选=HEAD abc1234' --set '下一步=等审查' --json
-jsk checkpoint github --binding B --refresh --kind wave-plan --revision REV --set '状态=进行中' --json
-jsk checkpoint github --binding B --refresh --kind wave-plan --revision REV --set '状态=进行中' --source SOURCE --request KEY --yes --json
+jsk checkpoint github --refresh --kind implement --revision REV --set '候选=HEAD abc1234' --set '下一步=等审查' --json
+jsk checkpoint github --refresh --kind wave-plan --revision REV --set '状态=进行中' --json
+jsk checkpoint github --refresh --kind wave-plan --revision REV --set '状态=进行中' --source SOURCE --request KEY --yes --json
 ```
 
 执行字段沿用原快照，进度字段用表头原文，仅更新本波。每次修改后回读。GitHub 评论接口缺少原子比较写入，发现其他写者先协调停写。新用户约束先登记到本地 Run。写回权限与 PR、推送、合并分别核实。
@@ -145,18 +145,18 @@ jsk context --task FILE
 jsk accept --task FILE --version HASH --owner SESSION --source SOURCE --scope SCOPE --stop STOP --constraint RULE
 ```
 
-HASH 取 task.version，SESSION 用本次会话独有标识。SOURCE 标明指令来源及原意。独立单票遇到前置票或缺失字段，用 `--verified` 写明实际核对依据，必要时 `--goal` 补目标。确认有权开工再接手。B 表示当前会话持有的 binding，ID 为 run.id。普通命令按内容去重，丢响应重发原命令。独立发生的同内容操作用不同的 `--request KEY`，重试沿用原键。遇到 execute=false 先看当前状态。
+HASH 取 task.version，SESSION 用本次会话独有标识。SOURCE 标明指令来源及原意。独立单票遇到前置票或缺失字段，用 `--verified` 写明实际核对依据，必要时 `--goal` 补目标。确认有权开工再接手。ID 为 run.id。status 的 session 是公开指纹。无原生会话标识时，在独立终端启动 Agent 前设置一次 `export JSK_SESSION_ID="$(node -p 'crypto.randomUUID()')"`，各会话分开设置。普通命令按内容去重，丢响应重发原命令。独立发生的同内容操作用不同的 `--request KEY`，重试沿用原键。遇到 execute=false 先看当前状态。
 
 ## 工作变化
 
 ```text
-jsk progress --binding B --message SUMMARY --decision DECISION --reject REASON --source SOURCE --todo NEXT
-jsk block --binding B --message WHY --responsible WHO --until CONDITION
-jsk progress --binding B --message SUMMARY --resolved BASIS
-jsk complete --binding B --message RESULT --candidate VERSION --evidence REF --unverified GAPS --stopped --settled BASIS
+jsk progress --message SUMMARY --decision DECISION --reject REASON --source SOURCE --todo NEXT
+jsk block --message WHY --responsible WHO --until CONDITION
+jsk progress --message SUMMARY --resolved BASIS
+jsk complete --message RESULT --candidate VERSION --evidence REF --unverified GAPS --stopped --settled BASIS
 ```
 
-按需选择字段。决定、否决及新限制 `--constraint` 须附来源。用 `--pending` 保存全部未决写入，查清后用 `--settled` 记录处置依据。只有已停写且全部核清才能交还。迟到材料用 `progress --binding B --fact --message FACT --source SOURCE`。旧绑定只能追加待核实事实。
+按需选择字段。决定、否决及新限制 `--constraint` 须附来源。用 `--pending` 保存全部未决写入，查清后用 `--settled` 记录处置依据。只有已停写且全部核清才能交还。迟到材料用 `progress --fact --message FACT --source SOURCE`。旧绑定只能追加待核实事实。
 
 <a id="local-comment"></a>
 
@@ -165,10 +165,10 @@ jsk complete --binding B --message RESULT --candidate VERSION --evidence REF --u
 仅在获得追加授权后使用。目标固定为当前 Run 的 Markdown 票，评论以引用格式追加到唯一的 `## Comments` 区块，缺少时创建。保留 jsk 标记用于回读。相同来源、相同内容默认视为同一次操作，独立的第二次评论可在前一次核清后指定新请求键。
 
 ```text
-jsk checkpoint comment --binding B --source SOURCE --message TEXT --request KEY --json
+jsk checkpoint comment --source SOURCE --message TEXT --request KEY --json
 jsk checkpoint summary --run ID --json
 jsk checkpoint inspect --run ID --operation OP --json
-jsk checkpoint reconcile --binding B --operation OP --json
+jsk checkpoint reconcile --operation OP --json
 ```
 
 OP 取自 `operations[].id`。`summary` 和 `inspect` 只读。核对原目标、版本、领取者、尝试号和 `observation`，按下表处理。重放得到 `execute=false` 时查看原回执和当前限制。
@@ -185,31 +185,31 @@ OP 取自 `operations[].id`。`summary` 和 `inspect` 只读。核对原目标�
 仅确认原尝试未生效且已停止、授权仍有效时，使用最后一次 `attempts[].number` 作为 N。进程仍在或尝试号过期时先重新调查。换绑后先完成当前轮次的恢复确认。
 
 ```text
-jsk checkpoint reconcile --binding B --operation OP --retry --attempt N --stopped --evidence BASIS --json
+jsk checkpoint reconcile --operation OP --retry --attempt N --stopped --evidence BASIS --json
 ```
 
 取消中的 Run 使用上式去掉 `--retry`，核实为原基线后登记取消。仅准备且从未领取的操作，取消时直接使用普通 reconcile。核清后再用 `progress --stopped --settled` 交还。若回读与原文或预期版本冲突，普通 `--settled` 无法代替核实。
 
 ## 压缩或换会话
 
-从最新 status 取得 through。保有原绑定用第一条，新会话获准接管用第二条。原写者已可靠隔离时可用 `--isolated` 替换 `--stopped`。接管后改用返回的新 B。
+从最新 status 取得 through。保有原绑定用第一条，新会话获准接管用第二条。原写者已可靠隔离时可用 `--isolated` 替换 `--stopped`。接管会轮换代次。
 
 关闭 Hooks 时，Runtime 只能看到已登记的指令、材料和操作。发现上下文缺口就重新读取并发起新轮次。已有恢复待确认时先完成确认，再按最新授权解除暂停。重复提交旧指令时仍须检查返回的控制版本和当前状态。
 
 ```text
-jsk resume --binding B --through N
+jsk resume --through N
 jsk resume --run ID --through N --owner SESSION --source AUTHORIZATION --takeover EVIDENCE --stopped
-jsk resume --binding B --confirm TOKEN
+jsk resume --confirm ROUND
 ```
 
-读完本轮材料再调用第三条。TOKEN 是恢复结果的 confirm，绑定本轮版本及已读位置。现场变化则重新读取并开启新轮次。工作树、原库或材料有误时，找回原副本再继续。
+读完本轮材料再调用第三条。ROUND 取恢复结果的 run.round。现场变化则重新读取并开启新轮次。工作树、原库或材料有误时，找回原副本再继续。
 
 ## 暂停和取消
 
 ```text
 jsk control pause --run ID --source SOURCE
 jsk control cancel --run ID --source SOURCE
-jsk progress --binding B --stopped --message REPORT
+jsk progress --stopped --message REPORT
 jsk control resume --run ID --pause REV --source AUTHORIZATION
 ```
 
@@ -228,9 +228,9 @@ jsk board
 jsk board --run ID --json
 jsk context --task task.md --coordinate 2 --json
 jsk accept --task task.md --coordinate 2 --version HASH --owner A --source SOURCE --stop STOP --json
-jsk dispatch --binding B --through N --step api --worker W1 --tree ../worker --write src/api --goal GOAL --json
-jsk withdraw --binding B --dispatch D --source SOURCE --json
-jsk close --binding B --dispatch D --candidate VERSION --evidence BASIS --json
+jsk dispatch --recipient SESSION --through N --step api --worker W1 --tree ../worker --write src/api --goal GOAL --json
+jsk withdraw --dispatch D --source SOURCE --json
+jsk close --dispatch D --candidate VERSION --evidence BASIS --json
 ```
 
 - 协调席占用本地票和协调工作树。用已准备好的另一棵同库工作树。目标、步骤名和接收者由协调者明确指定。N 取最新 through，D 取 receipt.dispatch。相同请求重试沿用原参数。过期时先核对 board 的 steps。
@@ -239,17 +239,17 @@ jsk close --binding B --dispatch D --candidate VERSION --evidence BASIS --json
 
 ### 交付与接手
 
-将 Run ID、D、目标工作树、指定的 W1、目标与定向 invite 通过获准渠道交给对应执行者。保留协调者 binding，凭据只交给接收者。重投原派工请求可在有效预留期找回 invite。交接后在途定向工作包仍可使用。先查原派工和启动回执，核实未接手且原尝试已停止后方可撤回重派。
+手工派工先核对接收者 status --json 的 session，将公开指纹作为 --recipient SESSION 传给 dispatch、revise 或 reassign。只交付 Run ID、D、目标工作树、负责人、范围和停止点。Orca 派工以 --orca AGENT 取代 --recipient，按原启动回执匹配会话。回执不明先核实。
 
-从目标工作树使用同一固定版。先看 status 和本树规约，对照原票、授权和工作包。为本会话生成独有的 KEY，丢回执原样重投。以下 W 是成功接手返回的 Worker binding。
+从目标工作树使用同一固定版。先看 status 和本树规约，对照原票、授权和工作包。为本会话生成独有的 KEY，丢回执原样重投。
 
 ```text
-jsk accept --run ID --dispatch D --invite INVITE --owner W1 --request KEY --json
+jsk accept --run ID --dispatch D --owner W1 --request KEY --json
 jsk status --json
-jsk progress --binding W --message SUMMARY --todo NEXT --json
-jsk resume --binding W --through N --json
-jsk resume --binding W --confirm TOKEN --json
-jsk complete --binding W --message RESULT --candidate VERSION --evidence REF --stopped --settled BASIS --json
+jsk progress --message SUMMARY --todo NEXT --json
+jsk resume --through N --json
+jsk resume --confirm ROUND --json
+jsk complete --message RESULT --candidate VERSION --evidence REF --stopped --settled BASIS --json
 ```
 
 - 读取本工作树 status 的 run。taskRoot 指向原票所在的协调树，root 为本次修改的工作树。核对 constraint、sharedDecisions 和本人 decisions。出现 needsRecovery 或压缩时按本轮 through 重新读取并确认。无关成员的普通进展可以同时提交。
@@ -264,25 +264,25 @@ jsk complete --binding W --message RESULT --candidate VERSION --evidence REF --s
 
 ### 启动回执异常
 
-重投原 dispatch 仅回读已有操作。优先看本地接手。已有 active 绑定就跟踪该执行者。用 inspect 查同一环境的原请求或派工。按原协调绑定执行 `jsk reconcile --binding B --dispatch D --json` 补回准确回执。pending、absent、换环境或缺少请求号时保留占用。核对原启动进程以及 Worker 确实停写且未接手后，才可在 reconcile 加 `--stopped --evidence BASIS`，核清后 withdraw 再按授权另派。
+重投原 dispatch 仅回读已有操作。优先看本地接手。已有 active 绑定就跟踪该执行者。用 inspect 查同一环境的原请求或派工。按原协调绑定执行 `jsk reconcile --dispatch D --json` 补回准确回执。pending、absent、换环境或缺少请求号时保留占用。核对原启动进程以及 Worker 确实停写且未接手后，才可在 reconcile 加 `--stopped --evidence BASIS`，核清后 withdraw 再按授权另派。
 
 ### 失联与换绑
 
-按工作树用 `jsk status --since N --json` 读角色增量，控制和未决状态每次返回。交接或压缩时读取完整工作包。失联先保留占用，核实已停写或可靠隔离并核清在途操作。协调者持最新位置运行 `jsk reassign --binding B --through N --dispatch D --worker W2 --isolated --source SOURCE --evidence BASIS --json`。确认已停写时用 --stopped 代替 --isolated。沿用原树和范围，新接收者按新 invite 接手，必须 resume 后确认。
+按工作树用 `jsk status --since N --json` 读角色增量，控制和未决状态每次返回。交接或压缩时读取完整工作包。失联先保留占用，核实已停写或可靠隔离并核清在途操作。协调者持最新位置运行 `jsk reassign --recipient SESSION --through N --dispatch D --worker W2 --isolated --source SOURCE --evidence BASIS --json`。确认已停写时用 --stopped 代替 --isolated。沿用原树和范围，指定接收者接手，必须 resume 后确认。
 
 ### 定向问答、等待与裁决
 
 ```text
-jsk ask --binding W --message QUESTION --json
-jsk ask --binding B --to D --message QUESTION --json
-jsk answer --binding B --reply QUESTION_ID --message ANSWER --json
-jsk wait --binding B --through N --step integrate --after api,ui --json
-jsk revise --binding B --through N --dispatch D --candidate VERSION --evidence REASON --json
+jsk ask --message QUESTION --json
+jsk ask --to D --message QUESTION --json
+jsk answer --reply QUESTION_ID --message ANSWER --json
+jsk wait --through N --step integrate --after api,ui --json
+jsk revise --recipient SESSION --through N --dispatch D --candidate VERSION --evidence REASON --json
 ```
 
 待答项默认交协调者，指定接收者用派工号。问题供协调者与相关成员核对，面板只显示待答责任。回答只记录答复，硬约束另用 progress --constraint --source。用 status 读本角色 questions。共享库属于协作项目，私密原文留在原渠道。
 
-跨票时协调者认领首票就用 --only 列全授权编号。对其他同图票按相同 --only、--coordinate 预览，从协调树 dispatch 时加 --task FILE --version HASH。接收者从 taskRoot 核对分派票。等待名称用独立步骤名，等齐经 close 采纳的候选后按该名称派工一次。检查 waits[].missing、readyAt 和 consumedBy。需要返修时对 reported 的原候选用 revise，交付新派工号和 invite。旧候选作为历史保留。
+跨票时协调者认领首票就用 --only 列全授权编号。对其他同图票按相同 --only、--coordinate 预览，从协调树 dispatch 时加 --task FILE --version HASH。接收者从 taskRoot 核对分派票。等待名称用独立步骤名，等齐经 close 采纳的候选后按该名称派工一次。检查 waits[].missing、readyAt 和 consumedBy。需要返修时对 reported 的原候选用 revise，交付新派工号。旧候选作为历史保留。
 
 ### 可选会话提示
 
@@ -296,26 +296,26 @@ jsk revise --binding B --through N --dispatch D --candidate VERSION --evidence R
 
 ### 协调权交接
 
-从协调工作树按 status 读取最新 N 和交接 H。交接期间冻结新协调操作，Worker 沿用自己的授权。B 先读工作包、限制、控制与未决操作，认领后用自己的 claim 确认。暂停优先，授权解除后重读。手工派工按下列本地流程交接。已有 Orca 归属时同时执行下方宿主核对。
+从协调工作树按 status 读取最新 N 和交接 H。交接期间冻结新协调操作，Worker 沿用自己的授权。接收者先读工作包、限制、控制与未决操作，认领后在该会话确认。暂停中交接保留暂停，另按用户授权解除。手工派工按下列本地流程交接。已有 Orca 归属时同时执行下方宿主核对。
 
 ```text
-jsk handoff prepare --binding B --through N --source SOURCE --json
+jsk handoff prepare --recipient SESSION --through N --source SOURCE --json
 jsk handoff claim --run ID --handoff H --owner NEW --request KEY --through N --source SOURCE --json
-jsk handoff confirm --run ID --handoff H --claim TOKEN --through N --source SOURCE --json
-jsk handoff cancel --binding B --handoff H --through N --source SOURCE --json
+jsk handoff confirm --run ID --handoff H --through N --source SOURCE --json
+jsk handoff cancel --handoff H --through N --source SOURCE --json
 ```
 
-原协调者消失时，prepare 改用 --run ID --stopped --evidence BASIS 替换 --binding B。已可靠隔离可用 --isolated。接收者失联再准备时同时引用 --handoff H。正常交接尚无人认领时才可 cancel，保留返回的新绑定。查看 board 的 handoff 字段，重投沿用原请求。
+原协调者消失时，接收者用 --run ID --stopped --evidence BASIS 替换 --recipient SESSION 准备交接。已可靠隔离可用 --isolated。接收者失联再准备时同时引用 --handoff H。正常交接尚无人认领时才可 cancel，原会话自动取得新代次。查看 board 的 handoff 字段，重投沿用原请求。
 
-交接时若预留的启动结果不明，接收者用 reconcile --run ID --claim TOKEN --dispatch D 核对原操作。仍需停写证据时按启动回执异常规约办理。重读最新位置再确认。
+交接时若预留的启动结果不明，接收者用 reconcile --run ID --dispatch D 核对原操作。仍需停写证据时按启动回执异常规约办理。重读最新位置再确认。
 
-原协调者失联且 GitHub 评论待核实时，先用停写或隔离证据恢复交接。接收者用 checkpoint inspect 核对，再用 checkpoint reconcile --run ID --claim TOKEN --operation OP --refresh 补已生效的回执。若回读仍是基线，核实原尝试已退出和远端未生效后加 --attempt N --stopped --evidence BASIS 登记取消。接收凭据只用于核实，禁止重试写入。确认交接前核对最新父票。
+原协调者失联且 GitHub 评论待核实时，先用停写或隔离证据恢复交接。接收者用 checkpoint inspect 核对，再用 checkpoint reconcile --run ID --operation OP --refresh 补已生效的回执。若回读仍是基线，核实原尝试已退出和远端未生效后加 --attempt N --stopped --evidence BASIS 登记取消。接收者只核实，禁止重试写入。确认交接前核对最新父票。
 
 #### Orca 接收会话
 
 1. 已记录 Orca 派工时自动定位原 Run。也可给 prepare 和 inspect 加 --orca-run R 指定已有编排。确认已授权切换宿主。普通 prepare 从当前宿主协调会话执行。
 2. 在同一协调工作树的新 Orca 会话运行 jsk handoff inspect --run ID --json。核对 tasks、workers、changes、unread 和原始指令。接收会话须空闲，run-use 会解绑该会话的其他编排。
-3. 在 claim 命令追加 --sequence S，取最新 sequence。认领会持久化调用意图并尝试一次 run-use。中断后在原接收会话重投完全相同的 claim 取回凭据。再次 inspect，核对 bound、原实例和代次恰好增加一次。切换不明时保留冻结，核实原会话和调用结果。
+3. 在 claim 命令追加 --sequence S，取最新 sequence。认领会持久化调用意图并尝试一次 run-use。中断后在原接收会话重投完全相同的 claim 核对原回执。再次 inspect，核对 bound、原实例和代次恰好增加一次。切换不明时保留冻结，核实原会话和调用结果。
 4. 用 Orca 原生入口处理未读，并核实会话中的用户指令。收到暂停立即登记。重读 status 和 inspect 后，在 confirm 追加 --sequence S，GitHub 父票还需 --refresh。保持接收会话一致。代次不符、消息缺口或新控制均需核实。后续派工、返修或换人前复查宿主和未读。
 
 ### Insighter 只读对照
@@ -331,9 +331,9 @@ boardVersion 1 以 instance、runs[].id、through 定位快照。steps[].id 是�
 主持人从协调工作树登记候选。单票省略 --dispatch，普通目录用可重复的 --file 替代 --base。按项目约定选主线，另用 --writer 逐个补登宿主外作者、修复者和冲突改写者的身份。使用全新会话或定向标识作为 REVIEWER，用宿主核对归属和只读权限。只传递 show 输出和获准材料。scope 写明验收、已确认决策和范围，evidence 仅列客观证据。记录 report 时从 stdin 输入原审查 JSON。
 
 ```text
-jsk review prepare --binding B --dispatch D --candidate C --reviewer REVIEWER --base main --scope SCOPE --evidence REF --unverified GAPS --json
+jsk review prepare --dispatch D --candidate C --reviewer REVIEWER --base main --scope SCOPE --evidence REF --unverified GAPS --json
 jsk review show --run ID --review RID --json
-jsk review record --binding B --review RID --report - --source BASIS --json
+jsk review record --review RID --report - --source BASIS --json
 ```
 
 RID 取 receipt.review。授权与独立身份的实际核实依据写入 BASIS。当前轮登记后核对 Run 中 reviews。每次新准备取代同一目标的上一轮，旧报告留在原候选。采纳或交还前再核对，来源、范围或材料变化时先找回原现场。仅自查的候选保留待审。
@@ -343,12 +343,12 @@ RID 取 receipt.review。授权与独立身份的实际核实依据写入 BASIS�
 核对当前报告与现场。逐项裁决 Must fix，同一故障跨轴复用原编号。accept 表示证据成立，reject 记录驳回依据。Should fix 和 Optional 默认后置，也可显式 defer。缺证据时先补证。实际用户要求和停止点优先。
 
 ```text
-jsk review decide --binding B --review RID --finding R1 --decision accept --source SOURCE --evidence BASIS --json
-jsk revise --binding B --dispatch D --through N --candidate C --evidence BASIS --json
+jsk review decide --review RID --finding R1 --decision accept --source SOURCE --evidence BASIS --json
+jsk revise --recipient SESSION --dispatch D --through N --candidate C --evidence BASIS --json
 ```
 
 - 同一问题再次成立时，先查共同根因、遗漏入口与失败时序。合并反例与对照，必要时重排并按已有授权通知受影响者。用 --cause ANALYSIS --notify RECORD 记录处置和通知依据。通知由主持人执行，无受影响者时写明核实依据。
-- 已独审的派工只给裁决成立的 Must fix 返修。默认原作者，明确指定修复者时加 --worker FIXER。交付新派工号和 invite。接手者以 Fixer 身份核对 repair.fixes 中的范围与关闭条件。遵守原票、控制和原修改路径。单票由原持权者按成立项修改。候选、证据或角色变化后须重新核对。
+- 已独审的派工只给裁决成立的 Must fix 返修。默认原作者，明确指定修复者时加 --worker FIXER。交付新派工号。接手者以 Fixer 身份核对 repair.fixes 中的范围与关闭条件。遵守原票、控制和原修改路径。单票由原持权者按成立项修改。候选、证据或角色变化后须重新核对。
 - 新派工交回后用新 D、候选和全新审查会话执行 review prepare。增量复审加 --mode incremental，全审加 --mode full --reason BASIS。原裁决要求逐项复核。新阻塞按新编号裁决，重开旧项提供新证据。
 - 核对 board 和 status。APPROVE_WITH_NOTES 可采纳。REQUEST_CHANGES 的原始结论保留，全部阻塞经授权驳回且无证据缺口时可按裁决采纳。发现候选或来源变化先重新核实。中断后按原请求重投，已处理的操作以原回执为准。
 
@@ -359,7 +359,7 @@ jsk revise --binding B --dispatch D --through N --candidate C --evidence BASIS -
 status 返回 publishingNow 时先检查目标、版本、原进程和授权。回查只读远端并在本库补回执。
 
 ```text
-jsk publication reconcile --binding B --operation ID --refresh --json
+jsk publication reconcile --operation ID --refresh --json
 ```
 
-交接接收者持已核实的 claim，可用 --run RUN --claim TOKEN 代替 --binding B。暂停中仅核实。状态不明时保留占用，禁止另键重发。只有确认尝试已停止且人工核清结果后，才加 --stopped --evidence BASIS 登记处置。随后按最新控制、授权和实际差异重新预览，只有确认未生效且获重试授权时才用新 --request。远端缺少原子比较写入的路径须保持单写者。
+交接接收者在认领会话使用 --run RUN。暂停中仅核实。状态不明时保留占用，禁止另键重发。只有确认尝试已停止且人工核清结果后，才加 --stopped --evidence BASIS 登记处置。随后按最新控制、授权和实际差异重新预览，只有确认未生效且获重试授权时才用新 --request。远端缺少原子比较写入的路径须保持单写者。

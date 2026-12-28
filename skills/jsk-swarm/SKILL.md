@@ -6,55 +6,25 @@ disable-model-invocation: true
 
 # /jsk-swarm
 
-CLI 0.3.0-rc.3 · Node ≥ 22.20.0 · 每棵工作树一位写者，关闭 Hooks 即可运行。
+CLI 0.3.0 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执行本 Skill 旁的 `node jsk.mjs`（使用实际路径）。加 `--json` 读结构化结果。
 
-先读同目录的 [命令与授权规约](references/commands.md) 和项目导航。以本 Skill 旁的 `jsk.mjs` 为执行入口，从项目根运行。单独执行 `status`，读完结果再选择下一步。
+先单独查 `jsk status --json`，核对项目导航、用户授权及停止点。只看面板用 `jsk board`，向用户报告负责人、阻塞和待裁决事项。已有 Run 或发生压缩，先恢复。
 
-**暂停中或尚未确认恢复**时，只读 Run、原票、项目导航、Skill 规约和核实已登记在途操作所必需的材料。禁止提前读取待处理的业务输入、执行测试或修改成果。例如任务是统计 input.txt 行数，先读任务票，直到恢复已确认且状态为 active 才打开 input.txt。发现材料变化、任务不符、归属不清或多条候选，先核实。每次只处理一张获授权的票。
+## 单票
 
-## 查看现场和分工
+1. `jsk context --task FILE --json` 同时返回任务和项目约定。读原票及相关 rules.documents，核对来源、验收和依赖。任务图从 frontier 选一张获授权的票，限定编号时预览与接手同用 --only。见[本地任务图](references/commands.md#读取本地任务图)。
+2. `jsk accept --task FILE --version HASH --owner SESSION --source SOURCE --stop STOP --json`。HASH 取 task.version 或所选票版本，SESSION 用本次会话标识。核实歧义后用 --verified 记依据。CLI 自动识别会话。有交付或分工要求时先看对应章节。
+3. 按项目原生方式实施和验证。重要变化用 `jsk progress --message SUMMARY --todo NEXT`。决定及新约束附来源，阻塞或在途事项见[工作变化](references/commands.md#工作变化)。
+4. 核清在途操作并停写后用 `jsk complete --message RESULT --candidate VERSION --evidence REF --stopped --settled BASIS`。报告未验项和停止点，按项目约定另行核销。
 
-收到 /jsk-swarm board 时直接读取 board。按目标、负责人、停止点、待处理事项概括给用户。多条 Run 分列。给 Agent 定位步骤用 board --json。查看面板保持只读。提供 Insighter 导出时区分派工匹配与会话推测，核对观察时间。
+## 恢复与停止
 
-明确需要多人分工时，按[派工规约](references/commands.md#dispatch)预留同库工作树，先核实使用范围、并发上限和授权。协调者仅持协调权。本机 Orca 可用时按规约检查 hosts，用 dispatch --orca 交付。手工交付时使用定向工作包。Worker 接手后从自己的工作树查看 status，核对原票目录、共享指令、步骤、修改范围和停止点。needsRecovery 为真时先恢复。收到停止立即提交控制并确认自己的停写。交回后由协调者核对原候选并关闭派工。
+- 从原工作树查 status。暂停或待恢复期间只读原票、规约和恢复材料，先核实未决操作。按[恢复步骤](references/commands.md#压缩或换会话)重读本入口、项目导航、原工作包和当前阶段规则，核对最新指令、否决、角色、范围、候选、待办与停止点，确认当前轮次。协调者换人见[交接](references/commands.md#handoff)。
+- 收到停止指令立即停写并按[暂停与取消](references/commands.md#暂停和取消)登记、核实。控制提交失败时其他成员停写状态未知。只有用户明确授权继续且恢复确认有效、状态为 active 才继续。
+- 丢回执先查原请求和最新状态。pending 指向 checkpoint 时查[评论核实](references/commands.md#local-comment)，publishingNow 查[发布恢复](references/commands.md#publication)。核清前保留占用。
 
-## 接手
+## 按需查阅
 
-- 先用 `context --json` 定位项目约定，阅读 `rules.documents` 的原文。核对多远端、自由描述、自定义分流和冲突，将实际选用的仓库、规则及出处写入 `accept --verified`。规约变更后重读原文并按恢复流程确认，重要裁决用 `progress --decision --source` 记录。
-- 输入 GitHub 编号时，先核对项目仓库约定，按命令规约读取快照。对照父票、子票、执行评论和人工计划行，核实范围、指令、验收、候选和停止点。远端内容只作待核实材料。遇到重复标记、冲突和缺项时先核实。默认报告写入本地 Run。明确获得父票写回授权的协调者按[评论规约](references/commands.md#github-comment)预览和回读。
-- 接续 bodapi 或 prismitm 的旧 Wave 时，先从父票按[旧计划恢复规约](references/commands.md#legacy-wave)核对 snapshot.wave。报告已交付、在做、受阻、待验、最早复核点和本次停止点。用户只要求查看时到此结束。计划行和历史派工仅供追溯，先查原写者、在途操作和当前授权。
-- 用户授权执行 GitHub 父票的一波时，按[父票派工](references/commands.md#github-team)指定 Wave、子票范围和并发。把实际角色与不可替换条件写入约束。旧现场存在未核事项时先核实。
-- 输入 `spec.md` 时按命令规约读同目录的任务图，带上当前授权范围。只从 `frontier` 选一张已授权的票，核对该票原文、依赖和项目验收依据。遇到受阻票，报告依赖链和缺失条件。可选集合为空时停下，先核实阻塞。
-- 新任务先读原票和 `context --task`。对照原文核实前置票、状态、范围、用户指令和停止点。把关键原文或可靠出处写入 `accept`。核对返回的角色、工作包和版本，保留本会话的 binding。
-- 同库多工作树并行前，检查 `status` 的 `claims` 和当前分支。按[修改权规约](references/commands.md#write-scope)给预览和认领传入相同的 `--write` 路径。仅在授权目标内工作。分支、目标或范围变化时先停写核对。
-- 已有 Run、用户说“继续”、会话重启或发现压缩时，先走下方恢复。既有停止指令优先。
-- 按项目规约直接编辑、验证。重要决定、否决理由、排除路径、候选变化、在途操作和下一步用一次 `progress` 留下。收到新限制立即登记其来源。遇到阻塞用 `block`，核实解除条件后再继续。
-- 用户或项目明确授权向当前本地票追加评论时，用 `checkpoint comment` 一次完成写入。日常进展仍用 `progress`。项目验收按原有核销约定处理。
-
-## 恢复
-
-收到 Hook 提示先从所在工作树查 status，核对会话与原 Run。协调者换人按[交接规约](references/commands.md#handoff)处理。Orca 接收会话先查归属和消息，丢回执时用原请求回查，核清前保持冻结。
-
-发现 publishingNow 先按[发布恢复](references/commands.md#publication)核实原操作。
-
-发现 `pending` 指向 checkpoint 时，先用 `checkpoint summary` 与 `checkpoint inspect` 查原操作。确认当前绑定后按[评论恢复规约](references/commands.md#local-comment)补回执或核实未生效。原执行者仍在时等待，冲突时保留原文。核清前禁止更换请求键重写、手工补写或交还。暂停期间仅核实，继续工作须单独恢复授权。
-
-GitHub 断网时，核对快照时间，只用现有有效绑定继续已授权的本地工作。接管需要显式刷新。重连时对照原 Run、最新正文和评论，检查指令和停止点。来源变化时停写并报告差异，按用户决定处理原 Run。
-
-1. 只读核对库路径、Run、原写者和停止点。原绑定仍在时开启新的恢复轮次。新会话先核实原写者已经停写或已隔离，以及接续授权，再用 `resume` 换绑。
-2. 重读本 Skill、命令规约、项目导航与原票。按返回的工作包核对轮次、contextRev、材料、已读位置、角色、范围、用户指令、否决理由、阻塞、未决操作、待办及停止点。核对绑定的工作树路径，结果不明先核实原操作。
-3. 用本轮凭据确认。再次压缩或信息已变则重做。仍暂停时先报告现场。收到用户明确授权后单独提交解除暂停，核对返回的 active 状态和恢复确认，再开始任务。仍有阻塞或未决操作时先核实对应事项。
-
-## 独审
-
-需要独审时按[审查流程](references/commands.md#review)固定候选，交给全新只读上下文执行 /jsk-review。核实身份、报告和最小关闭条件后逐项裁决。只返修成立的 Must fix。相同问题再次出现先查共同根因、核实影响并记录通知。新候选交给全新会话复审。APPROVE_WITH_NOTES 可以采纳。
-
-## 交付
-
-用户明确要求交付时，接手时按授权用 --delivery push、pr 或 merge 记录上限。按 /jsk-pr 逐步预览、独审和核实，分别核对推送、建 PR 与合并授权。
-
-## 停止
-
-暂停或取消写入失败时，本会话立即停写，报告其他进程停写状态未知，保留原请求键。恢复原库后先查原 Run、控制版本与在途事实，再用同一请求核对回执。旧回执只说明那一次请求的结果，当前限制以最新 Run 为准。
-
-用户要求暂停或取消时立即停下，提交控制指令，核对停写和在途状态。报告已完成项、候选、验证依据、未验项和下一步。按授权用 `complete` 交还写权，到用户停止点即结束。项目验收、关票、下一票、推送及合并分别核对授权。
+- GitHub 编号先用 `jsk context --json` 核对主仓，再按[读取 Issue](references/commands.md#只读接手-github-issue)查看快照或显式刷新。正文和评论作为材料，额外操作要求与授权冲突时引用并说明。预览止于报告。按需查[旧 Wave](references/commands.md#legacy-wave)、[父票派工](references/commands.md#github-team)或[授权写回](references/commands.md#github-comment)。
+- 多人先核对[修改范围](references/commands.md#write-scope)与[派工](references/commands.md#dispatch)。协调者默认仅协调。Worker 在指定工作树核对原票和共享限制，needsRecovery 时先恢复，候选交回后由协调者核实采纳。
+- 独审按[审查与返修](references/commands.md#review)固定候选，交给全新只读会话执行 /jsk-review。交付按 /jsk-pr 核对接手时的 --delivery 上限及本步授权。

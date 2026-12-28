@@ -32,7 +32,10 @@ export function readTask(project, file, expectedBytes) {
   const path = realpathSync(resolve(project.root, file))
   const name = relative(project.root, path)
   check(name !== '..' && !name.startsWith('..' + sep), 'OUTSIDE_PROJECT', path)
-  const bytes = expectedBytes ?? readFileSync(path)
+  return parseTask(project, name, expectedBytes ?? readFileSync(path))
+}
+
+export function parseTask(project, name, bytes) {
   const lines = bytes.toString('utf8').split(/\r?\n/)
   const pending = []
   const criteria = []

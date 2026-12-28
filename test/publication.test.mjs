@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -39,7 +39,7 @@ function github() {
     else if (resource === 'compare') result = {base_commit: {sha: db.commit.sha}, status: db.compare}
     else if (path === 'issues' && url.includes('state=all')) result = db.issues
     else if (resource === 'issues' && id === 'comments') result = db.comments.find(c => c.id === Number(sub))
-    else if (sub === 'comments') result = id === '1' ? db.comments : []
+    else if (sub === 'comments') result = issue === db.issues[0] ? db.comments : []
     else if (sub === 'parent') result = db.issues.find(i => i.id === issue.parent)
     else if (sub === 'sub_issues') result = db.issues.filter(i => i.parent === issue.id)
     else if (sub === 'dependencies') result = db.issues.filter(i => issue.dependencies?.includes(i.id))
@@ -61,7 +61,7 @@ function github() {
       if (!process.env.DELAY_CLOSE) {
         for (const row of db.issues.slice(1)) Object.assign(row, {state: 'closed', state_reason: 'completed'})
       }
-    } else if (path === 'issues') db.issues.push({...data, repository_url: 'https://api.github.com/repos/lyousan/bodapi', number: db.issues.length + 1, id: 101 + db.issues.length, state: 'open'})
+    } else if (path === 'issues') db.issues.push({...data, repository_url: 'https://api.github.com/repos/lyousan/bodapi', number: (db.issues.at(-1)?.number ?? 0) + 1, id: 101 + db.issues.length, state: 'open'})
     else if (sub === 'sub_issues') db.issues.find(i => i.id === data.sub_issue_id).parent = issue.id
     else if (sub === 'dependencies') (issue.dependencies ??= []).push(data.issue_id)
     else if (sub === 'comments') db.comments.push({...data, id: 555})
@@ -83,9 +83,9 @@ function fixture(t) {
   const save = db => write('remote.json', JSON.stringify(db))
   const state = () => JSON.parse(read('remote.json'))
   writeFileSync(join(cwd, 'gh'), '#!/usr/bin/env node\n(' + github.toString() + ')()', {mode: 0o755})
-  const env = {...process.env, PATH: cwd + ':' + process.env.PATH}
-  const raw = (args, extra) => spawnSync(process.execPath, [cli, ...args, '--json'],
-    {cwd, env: {...env, ...extra}, encoding: 'utf8'})
+  const env = {...process.env, CODEX_THREAD_ID: 'sender', PATH: cwd + ':' + process.env.PATH}
+  const raw = (args, extra, input) => spawnSync(process.execPath, [cli, ...args, '--json'],
+    {cwd, env: {...env, ...extra}, encoding: 'utf8', input})
   const run = (...args) => {
     const result = raw(args)
     assert.equal(result.status, 0, result.stderr + result.stdout.slice(0, 200))
@@ -108,10 +108,127 @@ function fixture(t) {
     return run('accept', '--task', file, '--version', task.version, '--verified', 'verified', '--owner', 'A',
       '--source', 'owner', '--stop', 'wave', ...args)
   }
-  const apply = (args, binding, plan = run(...args)) => [...args, '--yes', '--version', plan.version,
-    '--binding', binding, '--source', 'owner']
-  return {write, read, raw, run, fails, save, state, accept, apply, cwd}
+  const apply = (args, plan = run(...args)) => [...args, '--yes', '--version', plan.version,
+    '--source', 'owner']
+  return {env, write, read, raw, run, fails, save, state, accept, apply, cwd}
 }
+
+function githubProject(t) {
+  const f = fixture(t)
+  for (const name of ['spec.md', 'issues', 'wave-plan.md']) rmSync(join(f.cwd, name), {recursive: true})
+  const git = (...args) => execFileSync('git', args, {cwd: f.cwd, encoding: 'utf8'})
+  git('init', '-q')
+  mkdirSync(join(f.cwd, 'docs/agents'), {recursive: true})
+  f.write('docs/agents/issue-tracker.md', 'GitHub Issues（lyousan/bodapi）')
+  f.write('.git/info/exclude', '/gh\n/requests\n/remote.json\n')
+  git('add', 'docs')
+  const status = () => git('status', '--porcelain', '-uall')
+  const before = status()
+  return {...f, checkTree() {
+    assert.equal(status(), before)
+    assert.equal(existsSync(join(f.cwd, '.scratch')), false)
+  }}
+}
+
+function report(ids) {
+  return JSON.stringify({
+    spec: '# 规划\n' + ids.map(id => 'P' + id).join(' '),
+    issues: ids.map(id => '# ' + id + ': 任务' + id + '\n**What to build:** 实现\n**Status:** ready-for-agent\n' +
+      '**Blocked by:** ' + (id === '04' ? '01, 02' : 'None') + '\n- [ ] P' + id + ' 验收\n## Comments\n私有材料'),
+    waves: ids.length > 1 ? wave.replace('T01 和 T02', 'T01 T02 T03，随后 T04') +
+      '\n| 2 | 待开始 | - | - | - | - |' : undefined
+  })
+}
+
+test('GitHub spec creates a parent from stdin, binds the approved input and resumes without files', t => {
+  const f = githubProject(t)
+  const input = report(['01'])
+  const preview = JSON.parse(f.raw(['spec', '--report', '-', '--refresh'], {}, input).stdout)
+  assert.equal(preview.repo, repo)
+  assert.equal(preview.action.key, 'spec')
+  assert.doesNotMatch(JSON.stringify(preview), /私有材料/)
+  assert.equal(f.state().writes.length, 0)
+  const accept = ['accept', '--publish', '--report', '-', '--version', preview.claimVersion,
+    '--owner', 'A', '--source', 'owner', '--verified', 'tracker', '--stop', 'spec']
+  assert.equal(JSON.parse(f.raw(accept, {}, input.replace('实现', '扩大范围')).stdout).error, 'TASK_CHANGED')
+  const accepted = JSON.parse(f.raw(accept, {}, input).stdout)
+  assert.ok(accepted.run.held && !accepted.binding)
+  const args = ['spec', '--refresh']
+  f.fails('INVALID_SCOPE', ...args, '--parent', '99')
+  f.fails('LOCAL_ONLY', 'checkpoint', 'comment', '--source', 'owner', '--message', 'x')
+  for (const key of ['spec', 'T01']) {
+    const plan = f.run(...args)
+    assert.equal(plan.action.key, key)
+    const write = [...args, '--yes', '--version', plan.version, '--source', 'owner']
+    if (key === 'spec') f.run(...write)
+    else assert.equal(f.raw(write, {KILL_AFTER_WRITE: '1'}).signal, 'SIGKILL')
+  }
+  const lost = f.run('status').run
+  f.env.CODEX_THREAD_ID = 'receiver'
+  f.run('resume', '--run', lost.id, '--through', String(lost.through), '--owner', 'B',
+    '--source', 'owner', '--takeover', 'writer exited', '--stopped')
+  f.run('publication', 'reconcile', '--operation', lost.publishingNow.id, '--refresh')
+  const current = f.run('status').run
+  const read = f.run('resume', '--through', String(current.through))
+  f.run('resume', '--confirm', String(read.run.round))
+  assert.equal(JSON.parse(f.raw(args, {CODEX_THREAD_ID: 'sender'}).stdout).error, 'STALE_BINDING')
+  const restored = ['spec', '--refresh']
+  for (const kind of ['child', 'plan']) {
+    const plan = f.run(...restored)
+    assert.equal(plan.action.kind, kind)
+    f.run(...restored, '--yes', '--version', plan.version, '--source', 'owner')
+  }
+  assert.equal(f.run(...restored).action, undefined)
+  assert.equal(f.state().writes.length, 4)
+  assert.equal(f.run('complete', '--message', 'published', '--candidate', '#1',
+    '--stopped', '--settled', 'verified').run.held, false)
+  f.checkTree()
+})
+
+test('GitHub #1238 reuses the parent and preserves human progress across two waves', t => {
+  const f = githubProject(t)
+  const input = report(['01', '02', '03', '04'])
+  const parent = {number: 1238, id: 101, state: 'open', title: '原票', body: '原验收'}
+  f.save({...f.state(), issues: [parent]})
+  const source = ['--report', input, '--parent', '1238']
+  const preview = f.run('spec', ...source, '--refresh')
+  assert.equal(preview.action.key, 'T01')
+  assert.equal(f.state().writes.length, 0)
+  f.run('accept', '--publish', ...source, '--version', preview.claimVersion,
+    '--owner', 'A', '--source', 'owner', '--verified', 'tracker', '--stop', 'spec')
+  const args = ['spec', '--refresh']
+  for (let index = 0; index < 11; index++) {
+    const plan = f.run(...args)
+    assert.ok(plan.action)
+    f.run(...args, '--yes', '--version', plan.version, '--source', 'owner')
+  }
+  const db = f.state()
+  assert.deepEqual(db.issues[0], parent)
+  assert.deepEqual(db.issues.slice(1).map(i => i.parent), [101, 101, 101, 101])
+  assert.deepEqual(db.issues.at(-1).dependencies, [102, 103])
+  assert.match(db.comments[0].body, /T04 #1242/)
+  assert.match(db.comments[0].body, /\| 2 \| 待开始/)
+  db.comments[0].body = db.comments[0].body.replace('待开始', '人工进度')
+  db.issues[1].state = 'closed'
+  db.issues[1].body = '<!-- jsk:0123456789abcdef:T01 -->\n原有票据'
+  f.save(db)
+  const repeated = f.run('spec', ...source, '--map', 'T01=1239', '--refresh')
+  assert.equal(repeated.action, undefined)
+  assert.equal(repeated.matches[1].state, 'closed')
+  assert.deepEqual(f.state(), db)
+  f.checkTree()
+})
+
+test('GitHub spec resolves tracker ambiguity before reading and validates the in-memory graph', t => {
+  const f = githubProject(t)
+  f.write('docs/agents/issue-tracker.md', 'GitHub Issues github.com/lyousan/bodapi github.com/lyousan/other')
+  const input = report(['01'])
+  f.fails('VERIFY_REPOSITORY', 'spec', '--report', input, '--refresh')
+  f.fails('INVALID_GRAPH', 'spec', '--report', input.replace('None', '01'), '--repo', repo)
+  f.fails('SCENARIO_GAP', 'spec', '--report', input.replace('P01', 'P02'), '--repo', repo)
+  f.fails('INVALID_SPEC', 'spec', '--report', '{', '--repo', repo)
+  assert.equal(f.read('requests'), '')
+})
 
 test('spec validates scenarios and direct edges offline before publishing', t => {
   const f = fixture(t)
@@ -128,24 +245,24 @@ test('spec validates scenarios and direct edges offline before publishing', t =>
 
 test('spec resumes after process death, verifies each write and publishes a single complete graph', t => {
   const f = fixture(t)
-  const {binding, run} = f.accept('spec.md', '--publish')
-  const first = f.apply(remote, binding)
+  const {run} = f.accept('spec.md', '--publish')
+  const first = f.apply(remote)
   assert.equal(f.state().writes.length, 0)
   assert.equal(f.raw(first, {KILL_AFTER_WRITE: '1'}).signal, 'SIGKILL')
   const lost = f.run('status').run
   assert.equal(lost.publishingNow.kind, 'issue')
-  f.fails('OPERATION_PENDING', 'progress', '--binding', binding, '--message', 'x', '--settled', 'x')
+  f.fails('OPERATION_PENDING', 'progress', '--message', 'x', '--settled', 'x')
   f.run('control', 'pause', '--run', run.id, '--source', 'pause')
-  const recover = ['publication', 'reconcile', '--refresh', '--binding', binding, '--operation', lost.publishingNow.id]
+  const recover = ['publication', 'reconcile', '--refresh', '--operation', lost.publishingNow.id]
   assert.equal(f.run(...recover).receipt.observation.number, 1)
   assert.equal(f.run(...recover).receipt.state, 'applied')
-  f.fails('NOT_READY', ...f.apply(remote, binding))
+  f.fails('NOT_READY', ...f.apply(remote))
   f.run('control', 'resume', '--run', run.id, '--pause', '1', '--source', 'resume')
   f.fails('STALE_PLAN', ...first)
   for (const kind of ['issue', 'child', 'issue', 'child', 'dependency', 'plan']) {
     const next = f.run(...remote)
     assert.equal(next.action.kind, kind)
-    const attempt = f.raw(f.apply(remote, binding, next), {LOST_REPLY: '1'})
+    const attempt = f.raw(f.apply(remote, next), {LOST_REPLY: '1'})
     assert.equal(attempt.status, 0, attempt.stderr)
     assert.equal(JSON.parse(attempt.stdout).receipt.state, 'applied')
   }
@@ -160,7 +277,7 @@ test('spec resumes after process death, verifies each write and publishes a sing
 
 test('spec matches closed legacy issues, checks conflicts and preserves manual progress', t => {
   const f = fixture(t)
-  const {binding} = f.accept('spec.md', '--publish')
+  f.accept('spec.md', '--publish')
   const issues = [1, 2, 3].map(number => ({number, id: 100 + number, title: 'legacy ' + number,
     state: number === 2 ? 'closed' : 'open', body: '人工正文', parent: number === 3 ? 101 : undefined}))
   issues[1].title = 'T01 读取01'
@@ -168,7 +285,7 @@ test('spec matches closed legacy issues, checks conflicts and preserves manual p
   f.save({issues, comments: [{id: 555, body: wave.replace('T01 和 T02', '人工').replace('待开始', '已验收')}], writes: []})
   const args = [...remote, '--parent', '1', '--map', 'T01=2,T02=3']
   f.fails('VERIFY_MATCH', ...remote)
-  const prior = f.apply(args, binding)
+  const prior = f.apply(args)
   const db = f.state()
   db.issues[1].parent = 103
   f.save(db)
@@ -176,12 +293,12 @@ test('spec matches closed legacy issues, checks conflicts and preserves manual p
   delete db.issues[1].parent
   f.save(db)
   assert.equal(f.run(...prior).receipt.kind, 'child')
-  const patch = f.apply(args, binding)
+  const patch = f.apply(args)
   const edit = f.state()
   edit.comments[0].body += '\n人工补充'
   f.save(edit)
   f.fails('STALE_PLAN', ...patch)
-  f.run(...f.apply(args, binding))
+  f.run(...f.apply(args))
   assert.equal(f.run(...args).action, undefined)
   assert.equal(f.state().writes.length, 2)
   assert.ok(f.state().comments[0].body.startsWith(edit.comments[0].body))
@@ -204,10 +321,10 @@ function delivery(t, limit, fromSpec = false) {
   const head = git('rev-parse', 'HEAD')
   const tree = git('rev-parse', 'HEAD^{tree}')
   if (fromSpec) {
-    const {binding} = f.accept('spec.md', '--publish')
-    for (let i = 0; i < 7; i++) f.run(...f.apply(remote, binding))
+    f.accept('spec.md', '--publish')
+    for (let i = 0; i < 7; i++) f.run(...f.apply(remote))
     assert.equal(f.run(...remote).action, undefined)
-    f.run('complete', '--binding', binding, '--candidate', 'spec', '--message', 'published', '--settled', 'read', '--stopped')
+    f.run('complete', '--candidate', 'spec', '--message', 'published', '--settled', 'read', '--stopped')
   }
   const db = f.state()
   if (!fromSpec) db.issues = [1, 2, 3].map(number => ({number, id: number + 100, parent: number > 1 ? 101 : null,
@@ -221,30 +338,28 @@ function delivery(t, limit, fromSpec = false) {
   const doc = {parent: 1, children: [2, 3], wave: '1', branch: 'feature/w1', target: 'main',
     base: 'main', head, main, title: 'Wave 1', summary: '两张票', scope: 'scope report',
     evidence: '首败 #A，重试 #B，node --test 通过', unverified: 'CI', danger: 'revert'}
-  let accepted
   if (fromSpec) {
     const selection = ['--task', repo + '#1', '--wave', '1', '--only', '2,3', '--coordinate', '2', '--refresh']
     const preview = f.run('context', ...selection)
     assert.equal(preview.snapshot.wave.reviewFrom, '1')
     assert.deepEqual(preview.frontier, [repo + '#2'])
-    accepted = f.run('accept', ...selection, '--version', preview.task.version, '--verified', 'checked',
+    f.run('accept', ...selection, '--version', preview.task.version, '--verified', 'checked',
       '--source', 'owner', '--owner', 'A', '--delivery', limit, '--stop', limit)
-  } else accepted = f.accept('issues/01.md', '--delivery', limit)
-  const {binding} = accepted
+  } else f.accept('issues/01.md', '--delivery', limit)
   function review(reviewer = 'reader') {
-    const prepared = f.run('review', 'prepare', '--binding', binding, '--reviewer', reviewer, '--base', 'main',
+    const prepared = f.run('review', 'prepare', '--reviewer', reviewer, '--base', 'main',
       '--reason', 'new candidate', '--scope', 'all', '--candidate', doc.head, '--evidence', 'test', '--unverified', 'none')
     const report = {review: prepared.receipt.review, reviewer, verdict: 'APPROVE', gaps: [], findings: [],
       axes: {spec: 'checked AC', standards: 'project', ponytail: 'minimal'}}
-    f.run('review', 'record', '--binding', binding, '--review', report.review, '--source', 'session',
+    f.run('review', 'record', '--review', report.review, '--source', 'session',
       '--report', JSON.stringify(report))
   }
   const preview = () => ['pr', '--refresh', '--repo', repo, '--report', JSON.stringify(doc)]
-  const act = kind => [...f.apply(preview(), binding), '--authorize', kind]
+  const act = kind => [...f.apply(preview()), '--authorize', kind]
   const ready = () => Object.assign(doc, {ci: [{name: 'test', id: 777, sha: head}], mergeTree: tree, acceptance: 'wave verified'})
-  const finish = () => f.run('complete', '--binding', binding, '--candidate', doc.head,
+  const finish = () => f.run('complete', '--candidate', doc.head,
     '--message', 'done', '--settled', 'checked', '--stopped')
-  return {...f, doc, git, binding, review, preview, act, ready, finish}
+  return {...f, doc, git, review, preview, act, ready, finish}
 }
 
 test('PR draft and native push preserve authorization, remote ownership and the PR stop', t => {
@@ -266,7 +381,7 @@ test('PR draft and native push preserve authorization, remote ownership and the 
   const permit = f.run(...push)
   f.fails('NOT_READY', ...push)
   assert.equal(f.state().writes.length, 0)
-  const recover = ['publication', 'reconcile', '--binding', f.binding, '--operation', permit.operation, '--refresh']
+  const recover = ['publication', 'reconcile', '--operation', permit.operation, '--refresh']
   f.fails('UNCERTAIN', ...recover)
   db.refs[f.doc.branch] = permit.native.head
   f.save(db)
@@ -274,11 +389,11 @@ test('PR draft and native push preserve authorization, remote ownership and the 
   assert.equal(f.raw(f.act('pr'), {KILL_AFTER_WRITE: '1'}).signal, 'SIGKILL')
   const interrupted = f.run('status').run
   const lost = interrupted.publishingNow
-  const round = f.run('resume', '--binding', f.binding, '--through', String(interrupted.through))
+  const round = f.run('resume', '--through', String(interrupted.through))
   assert.equal(round.run.delivery, 'pr')
   assert.equal(round.run.publishingNow.id, lost.id)
-  f.run('resume', '--binding', f.binding, '--confirm', round.confirm)
-  assert.equal(f.run('publication', 'reconcile', '--binding', f.binding, '--operation', lost.id,
+  f.run('resume', '--confirm', String(round.run.round))
+  assert.equal(f.run('publication', 'reconcile', '--operation', lost.id,
     '--refresh').receipt.observation.number, 42)
   assert.equal(f.run(...f.preview()).action, undefined)
   assert.equal(f.run('pr', '--repo', repo, '--pull', '42', '--refresh').pull.head, f.doc.head)
@@ -352,7 +467,7 @@ test('PR complete Wave from local spec through GitHub coordinator checks merge t
   after.compare = 'behind'
   for (const item of after.issues.slice(1)) Object.assign(item, {state: 'closed', state_reason: 'completed'})
   f.save(after)
-  const recover = ['publication', 'reconcile', '--binding', f.binding, '--operation', op.id, '--refresh']
+  const recover = ['publication', 'reconcile', '--operation', op.id, '--refresh']
   f.fails('UNCERTAIN', ...recover)
   after.compare = 'ahead'
   f.save(after)

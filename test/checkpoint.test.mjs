@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../test-support/engine.mjs', import.meta.url))
 const message = '本票已复核，止于本地。'
 
 function fixture(t, graph = false, suffix = '') {

@@ -1,24 +1,68 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { check, digest, readTask } from './project.mjs'
-import { loadTasks } from './frontier.mjs'
-import { get } from './github.mjs'
+import { check, digest, parseTask, readTask } from './project.mjs'
+import { loadTasks, localGraph } from './frontier.mjs'
+import { get, githubSource } from './github.mjs'
 import { columns, progress } from './wave.mjs'
 
 const scenarios = text => [...new Set(text.match(/\bP\d+\b/g) || [])]
+const publicText = text => text.split(/^##\s+Comments\s*$/mi)[0].trim()
+
+// The accepted publication travels with the Run. It needs no worktree files.
+export function publicationTask(project, args, rules) {
+  check(!args.task && !args.dispatch && !args.wave, 'INVALID_SCOPE', '请单独传入 --report')
+  const repo = githubSource(rules, '#1', args.repo).mapping
+  let input
+  try {
+    input = JSON.parse(args.report)
+  } catch {
+    check(false, 'INVALID_SPEC', '请提供含 spec、issues 与可选 waves 的 JSON')
+  }
+  check(typeof input?.spec === 'string' && Array.isArray(input.issues) && input.issues.length &&
+    (input.waves === undefined || typeof input.waves === 'string'), 'INVALID_SPEC', '请核对 spec、issues 和 waves')
+  const body = publicText(input.spec)
+  const task = parseTask(project, 'spec.md', body)
+  check(task.title, 'INVALID_SPEC', '规格缺少标题')
+  const sources = input.issues.map(text => {
+    const id = typeof text === 'string' && text.trim().match(/^#\s+(\d+)\s*[:：]\s*\S/)?.[1]
+    check(id, 'INVALID_TICKET', '每张票用 # 01: 标题 开始')
+    const body = publicText(text)
+    return {...parseTask(project, 'issues/' + id + '.md', body), body}
+  })
+  const {tickets} = localGraph(task, task, sources)
+  const file = 'spec:' + repo + '#' + (args.parent || digest(task.title))
+  const plan = compile(file, task.title, body, tickets, path => sources.find(s => s.file === path),
+    publicText(input.waves || ''))
+  const target = {repo, parent: args.parent, map: args.map}
+  const keys = new Set(['spec', ...plan.tickets.map(ticket => ticket.key)])
+  for (const key of mappings(target).keys()) check(keys.has(key), 'INVALID_REFERENCE', key)
+  const publication = {target, plan}
+  return {file, ref: JSON.stringify([project.project, file]), title: task.title, criteria: task.criteria,
+    version: digest(JSON.stringify(publication)), publication}
+}
 
 function draft(project, file) {
   check(file && !file.includes('#'), 'INVALID_SPEC', '请指定本地 spec.md')
   const {task, spec, tickets} = loadTasks(project, file)
   check(spec && task.file === spec && task.title && tickets?.length, 'INVALID_SPEC', '请指定含编号票的 spec.md')
-  function markdown(path) {
+  function read(path) {
     const source = readTask(project, path)
     const text = readFileSync(join(project.root, source.file), 'utf8')
     check(digest(text) === source.version, 'TASK_CHANGED', path)
-    return text.split(/^##\s+Comments\s*$/mi)[0].trim()
+    return {...source, body: publicText(text)}
   }
-  const body = markdown(spec)
-  check(digest(readFileSync(join(project.root, spec))) === task.version, 'TASK_CHANGED', file)
+  const parent = read(spec)
+  check(parent.version === task.version, 'TASK_CHANGED', file)
+  const path = join(dirname(spec), 'wave-plan.md')
+  const waves = existsSync(join(project.root, path)) ? read(path).body : ''
+  const result = compile(spec, task.title, parent.body, tickets, read, waves)
+  const graph = loadTasks(project, file)
+  check(graph.task.version === task.version && JSON.stringify(graph.tickets) === JSON.stringify(tickets),
+    'TASK_CHANGED', file)
+  return result
+}
+
+function compile(file, title, body, tickets, read, waves) {
   const ordered = []
   const seen = new Set()
   function add(ticket) {
@@ -26,15 +70,14 @@ function draft(project, file) {
     check(!ticket.reasons.some(r => !['WAITING', 'STATUS', 'VERIFY_ACCEPTANCE'].includes(r.code)),
       'INVALID_GRAPH', ticket.file, {reasons: ticket.reasons})
     for (const id of ticket.dependencies) add(tickets.find(t => t.id === id))
-    const text = markdown(ticket.file)
-    const local = readTask(project, ticket.file)
+    const local = read(ticket.file)
     check(!local.pending.length, 'INVALID_TICKET', ticket.file)
     const key = 'T' + ticket.id
     const header = ticket.title.match(/^(T\d+)\b/)
     check(!header || header[1] === key, 'ID_MISMATCH', ticket.file)
     const title = key + ' ' + ticket.title.replace(/^T\d+\b\s*[:：-]?\s*/, '')
     const covers = scenarios(local.criteria.join('\n'))
-    ordered.push({key, title, body: text, labels: [local.status], covers,
+    ordered.push({key, title, body: local.body, labels: [local.status], covers,
       dependencies: ticket.dependencies.map(id => 'T' + id)})
     seen.add(ticket.id)
   }
@@ -44,12 +87,7 @@ function draft(project, file) {
   const missing = required.filter(id => !covered.includes(id))
   const unknown = covered.filter(id => !required.includes(id))
   check(!missing.length && !unknown.length, 'SCENARIO_GAP', '核实场景覆盖 ' + [...missing, ...unknown].join(', '))
-  const path = join(dirname(spec), 'wave-plan.md')
-  const waves = existsSync(join(project.root, path)) ? markdown(path) : ''
-  const graph = loadTasks(project, file)
-  check(graph.task.version === task.version && JSON.stringify(graph.tickets) === JSON.stringify(tickets),
-    'TASK_CHANGED', file)
-  return {file: spec, parent: {key: 'spec', title: task.title, body, labels: ['type:spec']}, tickets: ordered, waves}
+  return {file, parent: {key: 'spec', title, body, labels: ['type:spec']}, tickets: ordered, waves}
 }
 
 function allIssues(path) {
@@ -138,8 +176,8 @@ function planBody(local, found, repo, prior) {
   return body
 }
 
-export function specPlan(project, args) {
-  const local = draft(project, args.task)
+export function specPlan(project, args, publication) {
+  const local = publication?.plan || draft(project, args.task)
   const {repo} = args
   const plan = {repo, ...local, summary: [local.parent.title, ...local.tickets.map(t =>
     t.title + ' ← ' + (t.dependencies.join(', ') || '无'))].join('\n')}

@@ -2,13 +2,15 @@ import { spawnSync } from 'node:child_process'
 import { check, digest } from './project.mjs'
 import { findRun, saveRun, withStore } from './store.mjs'
 import { originalTask, verifyOriginal } from './runtime.mjs'
-import { rulesAt } from './rules.mjs'
+import { describeRules, rulesAt } from './rules.mjs'
+import { claimVersion } from './frontier.mjs'
+import { writeScope } from './claims.mjs'
 import { materials } from './kit.mjs'
 import { checkSnapshot, githubSource } from './github.mjs'
 import { requireFields } from './recovery.mjs'
 import { observeDelivery, prPlan, verifyDelivery } from './pr.mjs'
 import { reviewInputs } from './review.mjs'
-import { specPlan, observeSpec } from './spec.mjs'
+import { publicationTask, specPlan, observeSpec } from './spec.mjs'
 
 function permit(run, args) {
   check(run.held && run.binding === args.binding, 'STALE_BINDING', '请核实当前绑定')
@@ -24,7 +26,7 @@ function save(db, run) {
 
 function lookup(project, args) {
   const id = args.run || args.binding?.split('.')[0]
-  check(id, 'MISSING_FIELD', '请指定 --binding 或交接凭据')
+  check(id, 'MISSING_FIELD', '请回到原会话')
   return withStore(project, 'status', db => {
     const run = findRun(db, id)
     check(run.root === project.root, 'WRONG_ROOT', run.root)
@@ -112,9 +114,22 @@ function apply(project, args, plan, rules) {
 export function publication(project, command, args) {
   if (command === 'publication reconcile') return reconcile(project, args)
   const rules = rulesAt(project.root)
+  let task
+  if (command === 'spec' && args.report) {
+    check(!args.binding && !args.yes, 'INVALID_SCOPE', '先预览并接手，发布时使用原绑定')
+    task = publicationTask(project, args, rules)
+  } else if (command === 'spec' && !args.task && args.binding) {
+    const run = lookup(project, args)
+    permit(run, args)
+    check(run.publishing && run.task.publication && !args.repo && !args.map && !args.parent,
+      'INVALID_SCOPE', '使用原发布目标，只需 --refresh')
+    task = run.task
+  }
+  if (task) args = {...args, ...task.publication.target}
   if (args.refresh || args.yes) requireFields(args, 'repo')
   if (args.repo) args.repo = githubSource(rules, '#1', args.repo).mapping
-  const plan = command === 'pr' ? prPlan(project, args) : specPlan(project, args)
+  const plan = command === 'pr' ? prPlan(project, args) : specPlan(project, args, task?.publication)
+  if (task) plan.claimVersion = claimVersion(task.version, describeRules(project.root, rules), writeScope(project))
   plan.version = digest(JSON.stringify(plan))
   if (!args.yes) return plan
   return apply(project, args, plan, rules)
@@ -125,7 +140,7 @@ export function showPublication(plan) {
   if (plan.receipt) return [plan.receipt.kind, plan.receipt.state, plan.receipt.id,
     JSON.stringify(plan.receipt.observation)].join(' · ')
   const draft = plan.tickets && !plan.repo && [plan.parent.body, ...plan.tickets.map(t => t.body), plan.waves].join('\n\n')
-  return [plan.repo || '本地草案', plan.summary, draft, plan.body,
+  return [plan.repo || '本地草案', plan.summary, draft, plan.body, plan.claimVersion && '接手版本 ' + plan.claimVersion,
     plan.action && '下一项 ' + plan.action.kind + ' ' + plan.action.path,
     plan.action && JSON.stringify(plan.action.data), plan.version].filter(Boolean).join('\n')
 }

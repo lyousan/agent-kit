@@ -139,12 +139,18 @@ export function loadTasks(project, file, only, options = {}) {
   if (!existsSync(directory) || !existsSync(join(project.root, specPath))) return single()
   const spec = fromSpec ? task : readTask(project, specPath)
   const files = readdirSync(directory).filter(name => /^\d+(?:-.*)?\.md$/.test(name)).sort()
-  const issues = files.map(name => {
+  const sources = files.map(name => {
     const path = join(feature, 'issues', name)
     const source = path === task.file ? task : local(path)
     check(source.file === path, 'INVALID_ISSUE_PATH', path)
-    return issue(source)
+    return source
   })
+  return localGraph(task, spec, sources, only)
+}
+
+export function localGraph(task, spec, sources, only) {
+  const fromSpec = task.file === spec.file
+  const issues = sources.map(issue)
   connect(issues)
   const selected = fromSpec ? issues : issues.filter(i => i.task.file === task.file)
   check(fromSpec || selected.length === 1, 'INVALID_TICKET', task.file)

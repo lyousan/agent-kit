@@ -12,6 +12,7 @@ import { folderSnapshot } from '../skills/jsk-swarm/scripts/skill-files.mjs'
 import { digest } from '../skills/jsk-swarm/scripts/project.mjs'
 
 const kit = fileURLToPath(new URL('..', import.meta.url))
+process.env.JSK_SESSION_ID = 'install-test'
 const cli = join(kit, 'bin/jsk.mjs')
 const add = ['init', '--offline', '--yes', '--source', './vendor/a', '--source', './vendor/b']
 const one = ['init', '--offline', '--yes', '--source', './vendor/a']
@@ -412,7 +413,7 @@ test('skills add and frozen restore deliver a runnable workflow without a separa
   const accepted = run('accept', '--task', 'task.md', '--version', task.version, '--owner', 'A',
     '--source', '用户', '--stop', '交还')
   assert.equal(accepted.run.cli, JSON.parse(readFileSync(join(kit, 'package.json'))).version)
-  const done = run('complete', '--binding', accepted.binding, '--stopped', '--message', '完成',
+  const done = run('complete', '--stopped', '--message', '完成',
     '--candidate', f.commit, '--settled', '已核清')
   assert.equal(done.run.held, false)
   const guide = join(f.target('jsk-swarm'), 'references/commands.md')
@@ -514,4 +515,46 @@ test('spec and PR share swarm, preserve local edits and restore from the upstrea
   const before = snapshot(f.cwd)
   assert.ok(f.run(...args).skills.find(row => row.name === 'jsk-pr').issues.some(i => i.code === 'MODIFIED'))
   assert.deepEqual(snapshot(f.cwd), before)
+})
+
+test('interrupted upstream upgrade diagnoses two new and three old skills and permits a clean frozen restore', t => {
+  const f = mirror(t, 2, join(kit, 'skills'))
+  const upstream = (...args) => execFileSync(process.execPath, [join(kit, 'node_modules/skills/bin/cli.mjs'),
+    ...args, '--agent', 'universal', '--no-config', '--no-telemetry'], {cwd: f.cwd, env: f.env})
+  const addSkills = (...names) => upstream('add', 'example/mirror', '--yes', '--no-gitignore', ...names)
+  const entry = join(f.target('jsk-swarm'), 'jsk.mjs')
+  const run = (...args) => f.invoke(entry, ...args)
+  addSkills('--skill', 'jsk-swarm')
+  assert.equal(run('doctor').blocked, false)
+  addSkills()
+  const lock = readFileSync(f.lock)
+  const current = run('doctor').cli
+  const original = JSON.parse(lock)
+  for (const name of ['jsk-spec', 'jsk-pr', 'jsk-review']) {
+    const guide = join(f.target(name), 'SKILL.md')
+    writeFileSync(guide, readFileSync(guide, 'utf8').replace(current, '0.2.0'))
+    original.skills[name].computedHash = folderSnapshot(f.target(name)).computedHash
+  }
+  writeFileSync(f.lock, JSON.stringify(original))
+  const report = run('doctor', '--offline')
+  assert.ok(report.blocked)
+  const old = report.skills.filter(row => !row.cli.compatible)
+  assert.deepEqual(old.map(row => row.name), ['jsk-pr', 'jsk-review', 'jsk-spec'])
+  assert.ok(old.every(row => row.cli.required === '0.2.0' && row.resolved === join(row.path, 'SKILL.md') &&
+    row.issues.some(issue => issue.code === 'CLI_VERSION' && issue.options.length)))
+  assert.equal(run('accept', '--task', 'task.md').mismatches.length, 3)
+  assert.equal(existsSync(join(f.cwd, '.jsk/runtime/runtime.db')), false)
+  const guide = join(f.target('jsk-pr'), 'SKILL.md')
+  writeFileSync(guide, readFileSync(guide, 'utf8') + 'personal')
+  assert.ok(run('doctor').skills.find(row => row.name === 'jsk-pr').issues.some(issue => issue.code === 'MODIFIED'))
+  assert.match(readFileSync(guide, 'utf8'), /personal$/)
+  const saved = readFileSync(guide)
+  addSkills()
+  assert.equal(run('doctor').blocked, false)
+  assert.equal(readFileSync(guide, 'utf8') + 'personal', saved.toString().replace('0.2.0', current))
+  rmSync(join(f.cwd, '.agents'), {recursive: true})
+  writeFileSync(f.lock, lock)
+  upstream('install', '--frozen-lockfile')
+  assert.equal(run('doctor').blocked, false)
+  assert.deepEqual(readFileSync(f.lock), lock)
 })

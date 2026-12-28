@@ -4,9 +4,9 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { catalog, presets, dependencies, expand, releaseSkill } from './catalog.mjs'
 import { folderName, folderSnapshot, inside, skillHeader } from './skill-files.mjs'
-import { cliVersion as cli } from './kit.mjs'
+import { cliVersion as cli, entries } from './kit.mjs'
 import { check, digest } from './project.mjs'
-import { locate } from '../locate.mjs'
+import { locate, skillVersion } from '../locate.mjs'
 import { setup } from './setup.mjs'
 import { discoverHooks, hookPlan, showHooks } from './hooks.mjs'
 import { repository } from './rules.mjs'
@@ -70,6 +70,17 @@ function inspectFolder(row, version, doctor) {
     const header = skillHeader(text, file)
     if (header.name !== name) issues.push({code: 'NAME_MISMATCH', path: file, actual: header.name})
     if (name === 'jsk-swarm') row.cli = inspectSwarm(path, text, issues)
+    if (entries.includes(name)) {
+      row.resolved = realpathSync(file)
+      if (name !== 'jsk-swarm') {
+        const required = skillVersion(text)
+        row.cli = {required, actual: cli, compatible: required === cli}
+        if (required !== cli) issues.push({code: 'CLI_VERSION', path: row.resolved, required, actual: cli})
+      }
+      for (const issue of issues) {
+        if (issue.code === 'CLI_VERSION') issue.options = ['先保留本地修改，按原来源续装同版技能或在干净目录按锁恢复']
+      }
+    }
     if (doctor) {
       row.userOnly = header.userOnly
       row.dependencies = dependencies({...header, ...locked, computedHash: row.installedHash})
@@ -303,7 +314,7 @@ export function showPreview(plan) {
     if (row.files?.length > 1) lines.push('  随附 ' + row.files.filter(f => f !== 'SKILL.md').join(', '))
     if (row.locked && row.issues.length) lines.push('  锁定 ' + row.locked.source + ' ' + (row.locked.commit || ''))
     if (row.globals.length) lines.push('  全局 ' + row.globals.join(', ') + (row.ambiguous ? ' · 加载歧义' : ''))
-    if (row.cli) lines.push('  需要 CLI ' + (row.cli.required || '未知') + ' · ' + (row.cli.compatible ? '兼容' : '待核实'))
+    if (row.cli) lines.push('  ' + (row.resolved || row.path) + ' · 需要 CLI ' + (row.cli.required || '未知') + ' · ' + (row.cli.compatible ? '兼容' : '待核实'))
     for (const issue of row.issues) lines.push('  ' + describe(issue))
   }
   if (plan.workflow) {

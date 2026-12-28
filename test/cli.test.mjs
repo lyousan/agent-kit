@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
-const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../test-support/engine.mjs', import.meta.url))
 const task = '我的 任务.md'
 const sample = '# 导入\nWhat to build: 解析\nStatus: ready-for-agent\nBlocked by: None\n- [ ] 中文路径\n'
 
@@ -285,16 +285,17 @@ test('a pinned copy runs the Skill independently and detects a changed or missin
   const target = join(cwd, '固定 版')
   const pin = fileURLToPath(new URL('../scripts/pin.mjs', import.meta.url))
   execFileSync(process.execPath, [pin, target], {cwd})
+  process.env.JSK_SESSION_ID = 'pin-test'
   const runner = join(target, 'skills/jsk-swarm/jsk.mjs')
   const fromPin = (...args) => JSON.parse(execFileSync(process.execPath, [runner, ...args, '--json'], {cwd}))
   const run = fromPin(...acceptArgs(cwd))
   const skill = join(target, 'skills/jsk-swarm/SKILL.md')
   assert.ok(run.run.materials[skill])
-  const update = bound(run, 'progress', '--message', 'ok')
+  const update = ['progress', '--message', 'ok']
   fails(cwd, 'MATERIAL_MISMATCH', ...update)
   assert.equal(fromPin(...update).run.summary, 'ok')
   rmSync(skill)
-  const result = spawnSync(process.execPath, [runner, ...bound(run, 'progress', '--message', 'next')], {cwd})
+  const result = spawnSync(process.execPath, [runner, 'progress', '--message', 'next'], {cwd})
   assert.match(result.stderr.toString(), /MATERIAL_MISMATCH/)
   assert.equal(fromPin('control', 'pause', '--run', run.run.id, '--source', '用户').run.state, 'paused')
   assert.equal(fromPin('status').run.id, run.run.id)

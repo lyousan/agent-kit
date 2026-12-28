@@ -9,6 +9,7 @@ export function control(run, command, args) {
   requireFields(args, 'source')
   check(run.held && run.state !== 'stopping', 'STOPPED', '任务终止中或已结束')
   if (command === 'control resume') {
+    check(!args.actor || (run.session?.actor === args.actor && !run.handoff), 'STALE_BINDING', '请由当前持权人解除暂停')
     check(!run.recovering, 'RECOVERY_REQUIRED', '请先确认当前恢复轮次，再解除暂停')
     check(run.state === 'paused' && String(run.controlRev) === args.pause,
       'STALE_CONTROL', '请核对最新暂停及继续授权')
@@ -41,11 +42,15 @@ export function checkPosition(run, through) {
     position <= run.through, 'STALE_VIEW', '请先用 status 核对最新现场')
 }
 
+function recoveryView(run) {
+  return JSON.stringify([run.revision ?? run.through, run.controlRev, run.contextRev, run.sharedContextRev])
+}
+
 export function resume(run, args, versions) {
   check(run.held, 'STOPPED', '任务已结束')
   if (args.confirm) {
     check(run.binding === args.binding && run.recovering && !changes(run, versions).length &&
-      confirmation(run) === args.confirm, 'STALE_CONFIRMATION', '现场已变化，请重新读取并确认最新一轮')
+      (args.confirm === String(run.round) ? run.readView === recoveryView(run) : confirmation(run) === args.confirm), 'STALE_CONFIRMATION', '现场已变化，请重新读取并确认最新一轮')
     run.confirmed = { round: run.round, contextRev: run.contextRev,
       through: run.through, materials: run.materials, generation: run.generation }
     run.recovering = false
@@ -69,6 +74,7 @@ export function resume(run, args, versions) {
     run.materials = versions
     run.contextRev++
   }
+  run.readView = recoveryView({...run, revision: run.through + 1})
   run.round++
   run.recovering = true
 }

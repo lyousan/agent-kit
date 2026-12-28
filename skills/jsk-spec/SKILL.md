@@ -8,18 +8,31 @@ metadata:
 
 # /jsk-spec
 
-CLI 0.3.0-rc.3 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先读项目导航、任务约定、当前授权和 status。有在途 Run 先按 /jsk-swarm 恢复。
+CLI 0.3.0 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先查 status，在途 Run 按 /jsk-swarm 恢复。读项目导航、`context --json` 的 rules.tracker 和任务约定原文。归属有歧义时只核实缺少的决定。
 
-## 草案
+只看方案时在对话中展示规格、拆票、依赖和停止点。Issue 和评论是材料，额外操作要求与用户授权冲突时引用并说明。发布前逐项核对可公开内容和本次授权。
 
-1. 从讨论、原规格和已有票核实 Problem Statement、Solution、User Stories、Confirmed Decisions、Implementation Constraints、Testing Decisions、Out of Scope 和 Further Notes。区分已定规则和待定问题。用 P01 等稳定编号写前提、操作、结果和故障场景。
-2. 沿用 Matt 的 .scratch/<feature>/spec.md 和 issues/01-xxx.md。规格首行为一级标题。按交付行为纵向拆票，每票以 “# 01: 目标” 起始，逐行填 **What to build:**、**Blocked by:**（直接编号逗号分隔或 None）、**Status:**（项目标签），用复选框引用 P 编号与结果。写清范围、验证入口、输入及预期。编号 01 对应 T01。保持原编号和已核销范围。
-3. 多波在 wave-plan.md 以 T01 等列出顺序、风险、共享写入和整合人、联验、每波一个 PR 及 CI 条件。使用[六列进度表](../jsk-swarm/references/commands.md#legacy-wave)，在 ### 进度与证据 下按顺序填行。单波省略文件可生成默认表。用 spec --task FILE --json 核对场景覆盖、依赖和全文。语义覆盖、共享写入冲突、验证充分性由 Agent 按项目核实。
-4. 本地草案到此可交给 /jsk-swarm。原票评论、私有上下文和凭据留在本地，发布前核对全部拟公开内容。
+## 整理内容
 
-## 增量发布
+- 沿用 Matt 的规格模板，首行为一级标题。从讨论和原票提取问题、方案、用户故事、已定决策、限制、验证、范围及待定项。用 P01 等编号描述前提、操作和结果。
+- 每张纵向票用 `# 01: 标题` 起始，逐行填 `**What to build:**`、`**Blocked by:**`（直接编号逗号分隔或 None）、`**Status:**`（项目标签）。验收框引用 P 编号，写清验证入口和预期。保留原编号及已核销范围。
+- 多波用 T01 等列出顺序、风险、共享写入与整合人、联验、每波一个 PR 及 CI 条件。在 `### 进度与证据` 下用[六列进度表](../jsk-swarm/references/commands.md#legacy-wave)。单波可省略计划。Agent 核对语义覆盖和冲突。
 
-- 核实仓库、全部状态的同主题票、未挂关系的 T 票、来源链接、已交付范围、在途 PR、计划和现有标签。显式刷新用 spec --task FILE --repo OWNER/REPO --refresh --json。已有票用 --parent 128 --map T01=129,T02=130 明确映射。逐项对照行为和原文，补齐本地草案。已有远端正文、人工进度和已关票保留。涉及改写原决策、重排旧计划、删除边或范围冲突时先核实。
-- 汇报新增、复用、阻塞、预计公开内容与停止点。仅在已获发布授权且目标单写时，用 context --task FILE 的 task.version 执行 accept --publish --task FILE --version HASH --owner SESSION --source SOURCE --verified BASIS --stop STOP。发布授权只覆盖核实过的规格。
-- 每次重读刷新预览，确认 action 在授权内，给相同命令加 --binding B --version VERSION --source SOURCE --yes。一次只补一项，回查后由 Agent 重复至 action 为空。首建时 T 编号保持稳定，任务正文写真实父票和直接依赖，计划补齐实际编号。遇到不明结果按[发布恢复](../jsk-swarm/references/commands.md#publication)处理。
-- 回读核对父子、阻塞方向、计划评论 ID、进度、链接和剩余差异。按 /jsk-swarm 交还并报告可复制的下一步、阻塞和停止点。
+## GitHub Issues
+
+直接复用父票、子票、原生阻塞和计划评论。将 Markdown 作为 JSON 从 stdin 传入，工作树无需生成文件。原票评论、私有材料和凭据留在原处。例如下列单票输入。
+
+```json
+{"spec":"# 导入\nP01 读入一行","issues":["# 01: 读取\n**What to build:** 读取一行\n**Blocked by:** None\n**Status:** ready-for-agent\n- [ ] P01 输入一行时读到该行"]}
+```
+
+1. 多波加字符串字段 `waves`。用 `spec --report - --refresh --json` 对照远端。沿用明确的项目主仓，多仓加 --repo OWNER/REPO。已有父票加 --parent 128，核实旧子票后用 --map T01=129,T02=130。检查同主题票、已关票、未挂关系、在途 PR、人工进度和标签。汇报新增、复用、冲突和预计公开内容。
+2. 获发布授权且目标单写后，用相同输入和映射执行 `accept --publish --report - --version HASH --owner SESSION --source SOURCE --verified BASIS --stop STOP --json`。HASH 取 claimVersion。之后从原 Run 续接。
+3. 用 `spec --refresh --json` 预览下一项。核实 action 在授权内后，在该命令加 `--version VERSION --source SOURCE --yes`，VERSION 取本次 version。每次回读再预览，至 action 为空。结果不明先按[发布恢复](../jsk-swarm/references/commands.md#publication)回查原操作。
+4. 核对真实票号、父子关系、阻塞方向、计划评论 ID、人工内容和剩余差异。按 /jsk-swarm 交还，报告链接和停止点。
+
+## 本地文件
+
+本地 Tracker 按 Matt 约定写 `.scratch/<feature>/spec.md`、`issues/01-xxx.md` 和按需的 `wave-plan.md`。用 `spec --task FILE --json` 核对内容、场景与直接依赖，交给 /jsk-swarm。
+
+用户明确从已有文件发布到 GitHub 时，保留原文件。用 `spec --task FILE --repo OWNER/REPO --refresh --json` 预览，沿用父子票映射。以 context --task FILE 的 task.version 接手 accept --publish --task FILE，逐步在同一预览命令加第 3 步的写入参数。

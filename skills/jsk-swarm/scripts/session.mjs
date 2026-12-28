@@ -1,14 +1,68 @@
 import { readFileSync } from 'node:fs'
-import { digest, projectAt } from './project.mjs'
+import { check, digest, projectAt } from './project.mjs'
 import { claims, verifyScope } from './claims.mjs'
 import { findRun, withStore } from './store.mjs'
+
+export function sessionId() {
+  const env = process.env
+  const native = env.CODEX_THREAD_ID || env.CODEX_SESSION_ID || env.ANTIGRAVITY_CONVERSATION_ID || env.PI_SESSION_ID
+  const host = env.ORCA_AGENT_SESSION_ID || env.ORCA_TERMINAL_HANDLE
+  if (native || host) return digest(JSON.stringify([native, host]))
+  if (env.JSK_SESSION_ID) return digest(env.JSK_SESSION_ID)
+}
+
+export function checkRecipient(run, actor) {
+  const busy = run.dispatches.some(item => ['active', 'reserved'].includes(item.state) &&
+    (item.session?.actor === actor || item.recipient === actor))
+  check(actor !== run.session?.actor && !busy, 'WRONG_RECIPIENT', '请核对接收者与当前协调及实施会话')
+}
+
+export function workerKey(run, item, actor) {
+  return run.id + '.' + item.id + '.' + digest(JSON.stringify([actor, item.generation || 1]))
+}
+
+export function receiverKey(run, actor) {
+  return digest(JSON.stringify([run.binding, run.handoff.id, actor]))
+}
+
+// Resolve only the current worktree. The writer rechecks the resulting grant in its transaction.
+export function bindSession(project, command, args) {
+  const actor = sessionId()
+  check(actor, 'SESSION_REQUIRED', '请使用有会话标识的宿主，或在独立终端一次设置并保留 JSK_SESSION_ID')
+  if (command === 'accept' || command === 'handoff claim' || args.takeover ||
+      (command === 'handoff prepare' && args.run) || command.startsWith('control ')) {
+    args.actor = actor
+    return
+  }
+  const {run, step} = withStore(project, 'status', db => {
+    const local = claims(db).find(c => c.root === project.root)
+    const prior = args.request && db.prepare('SELECT run FROM requests WHERE key=?').get(args.request)
+    const id = args.run || prior?.run || local?.id
+    if (!id) return {}
+    const run = findRun(db, id)
+    const step = run.dispatches?.findLast(d => d.root === project.root && d.session?.actor === actor)
+    return {run, step}
+  })
+  check(run, 'NO_SESSION', '请查 status，核对原工作树与在途 Run')
+  if (run.root === project.root && run.handoff?.recipient === actor &&
+      (command === 'handoff confirm' || command.endsWith('reconcile'))) {
+    args.claim = receiverKey(run, actor)
+    args.run = run.id
+    return
+  }
+  const member = run.root === project.root ? run : step
+  check(member?.session?.actor === actor, 'STALE_BINDING', '请回到原会话，或核实停写并按接管规约恢复')
+  args.binding = member === run ? run.binding : workerKey(run, member, actor)
+}
 
 export function rememberSession(member) {
   const ids = [process.env.CODEX_SESSION_ID, process.env.CODEX_THREAD_ID,
     process.env.ANTIGRAVITY_CONVERSATION_ID, process.env.PI_SESSION_ID,
     process.env.ORCA_AGENT_SESSION_ID, process.env.ORCA_TERMINAL_HANDLE].filter(Boolean)
+  const actor = sessionId()
+  if (actor) ids.push(actor)
   if (member.session) member.pastSessions = [...new Set([...(member.pastSessions || []), ...member.session.keys])]
-  member.session = ids.length ? {keys: [...new Set(ids.map(digest))], at: Date.now()} : undefined
+  member.session = {actor, keys: [...new Set(ids.map(digest))], at: Date.now()}
 }
 
 function afterCompression(event, session) {

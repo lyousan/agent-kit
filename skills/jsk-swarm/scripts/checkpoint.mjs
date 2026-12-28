@@ -70,7 +70,7 @@ function permit(run, binding, github = false) {
   check(!run.stopped && !run.blocked && (!run.pending || unresolved(run)),
     'NOT_READY', '请核实停写、阻塞和未决事项')
   if (github) check(run.task.wave && run.dispatches, 'INVALID_SCOPE', '请核对父票协调权')
-  else check(!run.task.github, 'LOCAL_ONLY', '当前操作只支持本地票据')
+  else check(!run.task.github && !run.task.publication, 'LOCAL_ONLY', '当前操作只支持本地票据')
 }
 
 // Read the graph and kit outside the transaction. The write compares the Run position again.

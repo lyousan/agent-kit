@@ -7,7 +7,7 @@ import { claims, occupancy, verifyScope, writeScope } from './claims.mjs'
 import { describeRules, rulesAt } from './rules.mjs'
 import { checkSnapshot } from './github.mjs'
 import { findRun, saveRun, withStore } from './store.mjs'
-import { invitation, changes, control, requireFields, response, resume } from './recovery.mjs'
+import { changes, control, requireFields, response, resume } from './recovery.mjs'
 import { updateWorker, workerInputs, workerResponse, workerView } from './worker.mjs'
 import { capabilities, inspect, launch, observe, reconcile } from './orca.mjs'
 import { annotate } from './insighter.mjs'
@@ -17,7 +17,8 @@ import { relatedTicket, refreshWaits } from './coordination.mjs'
 import { board, checkRelease, dispatch, prepareDispatch } from './dispatch.mjs'
 import { checkpoint, unresolved } from './checkpoint.mjs'
 import { readable, reviewAction, reviewInputs, reviewPackage, reviewedRepair, requireApproval } from './review.mjs'
-import { rememberSession } from './session.mjs'
+import { checkRecipient, rememberSession } from './session.mjs'
+import { publicationTask } from './spec.mjs'
 
 function accept(db, project, args, selection, versions, cli) {
   const {task, tickets, spec, write} = selection
@@ -244,7 +245,7 @@ export function runtime(command, project, args) {
     if (!args.orca) return result
     const step = result.run.dispatches.find(item => item.id === result.receipt.dispatch)
     // The reservation and unique launch claim have committed. Never replay the external call.
-    const outcome = launch(result.run, step, invitation({...result.run, binding: result.binding}, step.id))
+    const outcome = launch(result.run, step)
     return withStore(project, 'receipt', db => {
       const run = findRun(db, result.run.id)
       const current = run.dispatches.find(item => item.id === step.id)
@@ -272,11 +273,19 @@ function update(command, project, args, request, payload) {
   const worker = joining || (token && step)
   if (command === 'accept' && (args.dispatch || args.run || args.invite)) {
     check(joining && !args.task && !args.write && !args.coordinate && !args.only && !args.repo && !args.wave,
-      'CONFLICT', '请按工作包指定 --run、--dispatch、--invite、--owner 和 --request')
+      'CONFLICT', '请按工作包指定 --run、--dispatch 和 --owner')
   }
   const safety = command === 'control pause' || command === 'control cancel' || args.fact || (command === 'progress' && args.stopped)
   const rules = safety ? null : rulesAt(project.root)
-  const selection = command === 'accept' && !worker ? loadTasks(project, args.task, args.only, {...args, rules}) : undefined
+  let selection
+  if (command === 'accept') {
+    check(args.report || (!args.parent && !args.map), 'INVALID_SCOPE', '发布映射需指定 --report')
+    if (args.report) {
+      check(args.publish && !worker && !args.refresh, 'INVALID_SCOPE', '请用 accept --publish --report -')
+      const task = publicationTask(project, args, rules)
+      selection = {task, spec: task.file}
+    } else if (!worker) selection = loadTasks(project, args.task, args.only, {...args, rules})
+  }
   if (selection) {
     selection.rules = describeRules(project.root, rules)
     selection.write = writeScope(project, args.write, args.coordinate)
@@ -304,7 +313,7 @@ function update(command, project, args, request, payload) {
   if (command === 'dispatch') prepared = prepareDispatch(project, args)
   let original
   if (!selection) {
-    check(id, 'MISSING_FIELD', '请指定 --binding 或 --run')
+    check(id, 'MISSING_FIELD', '请核对当前会话或 --run')
     if (!safety) {
       const observed = withStore(project, 'status', db => status(db, project, {run: id}))
       check(observed.run, 'STORE_MISSING', observed.database)
@@ -378,12 +387,18 @@ function update(command, project, args, request, payload) {
         if (['close', 'complete'].includes(command)) requireApproval(run, args, original.review)
         if (reviewing) review = reviewAction(run, command, args, original.review)
         else if (transfer) claim = handoff(run, command, args, prepared)
-        else if (isControl) control(run, command, args)
+        else if (isControl) {
+          const member = memberStop ? run.dispatches.find(d => d.root === project.root && d.state === 'active') : run
+          check(!args.actor || member.session?.actor === args.actor, 'STALE_BINDING', '请由当前参与者登记控制')
+          control(run, command, args)
+        }
         else if (command === 'reconcile') dispatchId = reconcile(run, args, prepared)
         else if (command === 'resume') resume(run, args, versions)
         else if (['dispatch', 'withdraw', 'close', 'reassign', 'ask', 'answer', 'wait', 'revise'].includes(command)) {
           if (command === 'revise') prepared = reviewedRepair(run, args, original.review)
+          if (args.recipient && run.dispatches) checkRecipient(run, args.recipient)
           dispatchId = dispatch(db, run, args, prepared, command)
+          if (args.recipient) run.dispatches.find(d => d.id === dispatchId).recipient = args.recipient
           if (original.orca) run.orca = original.orca
         } else report(run, command, args)
       }
@@ -391,7 +406,7 @@ function update(command, project, args, request, payload) {
       receipt = {command, claim, review, dispatch: dispatchId, grant: run.dispatches?.find(d => d.id === dispatchId)?.generation, through: run.through + 1, revision: run.revision,
         generation: run.generation, issued: !isControl && !args.fact && !run.handoff && run.held}
     }
-    if (command === 'accept' || (command === 'resume' && args.confirm) ||
+    if (command === 'accept' || (command === 'resume' && (args.confirm || args.takeover)) ||
         command === 'handoff confirm' || command === 'handoff cancel') {
       rememberSession(worker ? run.dispatches.find(item => item.id === worker) : run)
     }
@@ -408,6 +423,7 @@ export function originalTask(command, project, run, args, rules) {
   check(run.root === project.root, 'WRONG_ROOT', run.root)
   verifyScope(project, run)
   const task = run.task
+  if (task.publication) return {task}
   if (task.github && ((command === 'resume' && !args.binding) ||
       ['dispatch', 'revise', 'reassign', 'handoff confirm'].includes(command))) {
     check(args.refresh, 'REFRESH_REQUIRED', '派工或接管 GitHub 任务需要 --refresh')

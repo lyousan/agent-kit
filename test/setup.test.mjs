@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { skillHeader } from '../skills/jsk-swarm/scripts/skill-files.mjs'
 
+process.env.JSK_SESSION_ID = 'setup-test'
 const kit = fileURLToPath(new URL('..', import.meta.url))
 const cli = join(kit, 'skills/jsk-swarm/jsk.mjs')
 const apply = ['init', '--offline', '--workflow', '--yes']
@@ -225,15 +226,15 @@ test('free text and multiple remotes require evidence, changed material requires
     '--source', '用户', '--stop', '交还', '--verified', tracker + ' 值班表允许本地任务')
   assert.match(accepted.run.verified, /值班表/)
   assert.ok(accepted.run.materials[path(tracker)])
-  const bound = ['--binding', accepted.binding]
+  const bound = []
   put(tracker, '有变更，先核实。')
   assert.ok(preview().rules.pending.some(item => item.code === 'RULE_CHANGED'))
   assert.equal(run('progress', ...bound, '--message', '旧依据').error, 'RECOVERY_REQUIRED')
   const resumed = run('resume', ...bound, '--through', '1')
   put(tracker, '再次变更。')
-  assert.equal(run('resume', ...bound, '--confirm', resumed.confirm).error, 'STALE_CONFIRMATION')
+  assert.equal(run('resume', ...bound, '--confirm', String(resumed.run.round)).error, 'STALE_CONFIRMATION')
   const latest = run('resume', ...bound, '--through', '2')
-  assert.equal(run('resume', ...bound, '--confirm', latest.confirm).run.recovering, false)
+  assert.equal(run('resume', ...bound, '--confirm', String(latest.run.round)).run.recovering, false)
   assert.equal(run('progress', ...bound, '--message', '已核实', '--source', tracker,
     '--decision', '按新约定继续').run.decisions[0].source, tracker)
   rmSync(path(tracker))

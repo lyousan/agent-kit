@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
-const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../test-support/engine.mjs', import.meta.url))
 const repo = 'lyousan/bodapi'
 const other = 'lyousan/prismitm'
 

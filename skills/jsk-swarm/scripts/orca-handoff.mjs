@@ -76,7 +76,6 @@ export function verifyHost(run, command, args, host) {
     check(bound && generation === prior.generation, 'ORCA_MISMATCH', '仅原宿主协调者可撤回')
     return
   }
-  check(run.state === 'active', 'PAUSED', '请先核对暂停和用户授权')
   check(args.sequence === String(sequence), 'ORCA_CURSOR', '请用 handoff inspect 核对最新 sequence')
   if (command === 'handoff claim') {
     check(idle && generation === prior.generation, 'ORCA_BUSY', '请核对原协调代次并使用空闲会话')
@@ -93,7 +92,7 @@ export function useRun(run, args, latest) {
   const host = inspectHandoff(run)
   verifyHost(run, 'handoff claim', args, host)
   const current = latest()
-  check(current.revision === run.revision && current.handoff?.id === run.handoff.id && current.state === 'active',
+  check(current.revision === run.revision && current.handoff?.id === run.handoff.id && current.state === run.state,
     'STALE_VIEW', '接手后现场已变化，保持冻结并回查')
   const reply = invoke(['orchestration', 'run-use', '--id', host.runId, '--full'])
   return {requestId: reply.result?.mutation?.requestId || reply.error?.requestId, next: 'handoff inspect'}

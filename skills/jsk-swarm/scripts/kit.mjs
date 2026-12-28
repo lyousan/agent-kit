@@ -2,10 +2,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { check, digest } from './project.mjs'
+import { skillVersion } from '../locate.mjs'
 import { rulesAt } from './rules.mjs'
 
 export const kit = fileURLToPath(new URL('../../..', import.meta.url))
-export const cliVersion = '0.3.0-rc.3'
+export const cliVersion = '0.3.0'
 const scripts = [
   'kit.mjs', 'runtime.mjs', 'project.mjs', 'frontier.mjs', 'claims.mjs', 'dispatch.mjs',
   'coordination.mjs', 'handoff.mjs', 'insighter.mjs', 'orca.mjs', 'worker.mjs', 'github.mjs',
@@ -14,7 +15,9 @@ const scripts = [
   'pr.mjs', 'publication.mjs', 'spec.mjs', 'session.mjs', 'orca-handoff.mjs',
   'preview.mjs', 'install.mjs', 'skill-files.mjs', 'catalog.mjs', 'matt.json', 'hooks.mjs',
 ].map(name => 'skills/jsk-swarm/scripts/' + name)
-const companions = ['jsk-review', 'jsk-spec', 'jsk-pr'].map(name => 'skills/' + name + '/SKILL.md')
+const companionNames = ['jsk-review', 'jsk-spec', 'jsk-pr']
+export const entries = ['jsk-swarm', 'jsk-setup', ...companionNames]
+const companions = companionNames.map(name => 'skills/' + name + '/SKILL.md')
 const distribution = ['package.json', 'package-lock.json', 'bin/jsk.mjs']
 const core = [
   ...scripts, 'skills/jsk-swarm/SKILL.md', 'skills/jsk-swarm/jsk.mjs',
@@ -22,6 +25,18 @@ const core = [
 ]
 
 export const files = [...distribution, ...core, ...companions]
+
+export function checkVersions() {
+  const mismatches = []
+  for (const name of entries) {
+    const path = join(kit, 'skills', name, 'SKILL.md')
+    if (!existsSync(path) && name !== 'jsk-swarm') continue
+    const required = existsSync(path) && skillVersion(readFileSync(path, 'utf8'))
+    if (required !== cliVersion) mismatches.push({name, path, required})
+  }
+  check(!mismatches.length, 'CLI_VERSION', '请用 doctor --offline 核对版本，保留修改后按原来源续装或按锁恢复',
+    {actual: cliVersion, mismatches})
+}
 
 export function materials(project, rules = rulesAt(project.root)) {
   // A skills add installation may contain only jsk-swarm.

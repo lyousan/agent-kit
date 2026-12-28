@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
-const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../test-support/engine.mjs', import.meta.url))
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
@@ -333,7 +333,8 @@ test('workers accept from an identical skill in their own tree and reject differ
     cpSync(new URL('../skills/jsk-swarm/', import.meta.url), join(root, folder), {recursive: true})
   }
   function run(cwd, ...args) {
-    const result = spawnSync(process.execPath, [join(folder, 'jsk.mjs'), ...args, '--json'], {cwd, encoding: 'utf8'})
+    const env = {...process.env, CODEX_THREAD_ID: cwd}
+    const result = spawnSync(process.execPath, [join(folder, 'jsk.mjs'), ...args, '--json'], {cwd, env, encoding: 'utf8'})
     assert.ok(result.stdout, result.stderr)
     return JSON.parse(result.stdout)
   }
@@ -341,13 +342,13 @@ test('workers accept from an identical skill in their own tree and reject differ
   const {task} = run(main, 'context', ...options)
   const lead = run(main, 'accept', ...options, '--version', task.version, '--owner', 'A',
     '--stop', '交还', '--source', '同库工作树')
-  const invite = run(main, 'dispatch', '--binding', lead.binding, '--through', '1', '--step', 'one',
+  const invite = run(main, 'dispatch', '--recipient', run(peer, 'status').session, '--through', '1', '--step', 'one',
     '--worker', 'W', '--tree', peer, '--write', 'src', '--goal', '验证接手')
-  const worker = run(peer, ...joinArgs(invite, 'worker-1'))
+  const worker = run(peer, 'accept', '--run', lead.run.id, '--dispatch', invite.receipt.dispatch, '--owner', 'W')
   assert.equal(worker.run.state, 'active')
   const guide = join(peer, folder, 'scripts/session.mjs')
   writeFileSync(guide, readFileSync(guide, 'utf8') + '\n')
-  assert.equal(run(peer, 'progress', '--binding', worker.binding, '--message', '变化').error, 'MATERIAL_MISMATCH')
+  assert.equal(run(peer, 'progress', '--message', '变化').error, 'MATERIAL_MISMATCH')
 })
 
 function workerTeam(t) {
@@ -502,7 +503,7 @@ if(cmd==='installed') result={agents:[{id:'codex'}]}
 if(cmd==='show') result={worktree:{id:'tree',path:root,identity:{key:'wt'},hostId:'local'}}
 if(cmd==='worker-start'){
   const spec = readFileSync(0, 'utf8')
-  if (!spec.includes('--invite')) process.exit(2)
+  if (spec.includes('--invite') || !spec.includes('--dispatch')) process.exit(2)
   writeFileSync(log + '.spec', spec)
   if(existsSync(log+'.crash')) process.kill(process.ppid, 'SIGKILL')
   if(existsSync(log+'.lost')) process.exit(1)
@@ -751,7 +752,7 @@ test('handoff: concurrent claim, worker pause, changed cursor, replay and fencin
   assert.equal(invoke(main, ...reserve('x', peer, 'x', 7)).error, 'HANDOFF_FROZEN')
   ok(other, 'control', 'pause', ...run, ...source)
   const confirm = ['handoff','confirm',...run,...handoff,'--claim',claimed.claim,'--through']
-  assert.equal(invoke(main, ...confirm, '8').error, 'PAUSED')
+  assert.equal(invoke(main, ...confirm, '7').error, 'STALE_VIEW')
   ok(other, 'progress', ...b, '--message', '已停', '--stopped')
   ok(peer, 'progress', ...a, '--message', '已停', '--stopped')
   ok(main, 'control', 'resume', ...run, '--pause', '1', '--source', '允许继续')
@@ -1033,9 +1034,12 @@ test('Orca handoff recovers once after SIGKILL with a lost coordinator, interrup
   setSession(t, 'ORCA_AGENT_SESSION_ID', 'receiver')
   const first = ok(main, ...start)
   const packageArgs = JSON.parse(readFileSync(log + '.spec', 'utf8').split('\n').find(line => line.startsWith('[')))
-  const joined = ok(peer, ...packageArgs.slice(1, -1).map(value => value === 'SESSION_REQUEST' ? 'worker1' : value))
-  const w1 = ['--binding', joined.binding]
-  ok(peer, 'progress', ...w1, '--candidate', 'saved', '--message', '留下候选后中断')
+  assert.ok(!packageArgs.includes('--invite'))
+  setSession(t, 'ORCA_AGENT_SESSION_ID', 'S')
+  const joined = sessionCli(peer, 'S')(...packageArgs.slice(1, -1))
+  process.env.ORCA_AGENT_SESSION_ID = 'receiver'
+  assert.equal(joined.run.state, 'active')
+  sessionCli(peer, 'S')('progress', '--candidate', 'saved', '--message', '留下候选后中断')
   const position = () => ['--through', String(ok(main, 'status').run.through)]
   const second = ok(main, ...reserve('UI', other, 'ui', position()[1]))
   const w2 = ['--binding', ok(other, ...joinArgs(second, 'worker2')).binding]
@@ -1066,7 +1070,7 @@ test('Orca handoff recovers once after SIGKILL with a lost coordinator, interrup
   assert.deepEqual(inspect.unread, ['M0'])
   const confirm = (sequence = '21') => ['handoff', 'confirm', ...handoff, ...position(),
     '--claim', recovered.claim, '--sequence', sequence]
-  assert.equal(invoke(main, ...confirm()).error, 'PAUSED')
+  assert.equal(invoke(main, ...confirm()).error, 'ORCA_UNREAD')
   assert.equal(ok(main, 'status').claims.length, 3)
   ok(other, 'progress', ...w2, '--stopped', '--message', '停写')
   ok(main, 'control', 'resume', ...run, '--pause', '1', '--source', '授权继续')
@@ -1097,7 +1101,7 @@ test('Orca handoff recovers once after SIGKILL with a lost coordinator, interrup
   const transfer = ok(main, ...replace)
   const replacement = ok(peer, ...joinArgs(transfer, 'replacement'))
   assert.equal(replacement.run.candidate, 'saved')
-  assert.equal(invoke(peer, 'progress', ...w1, '--message', '旧 Worker').error, 'STALE_BINDING')
+  assert.equal(sessionCli(peer, 'S')('progress', '--message', '旧 Worker'), 'STALE_BINDING')
   for (const [tree, worker, candidate] of [[peer, ['--binding', replacement.binding], 'saved'], [other, w2, 'ui']]) {
     const recovery = ok(tree, 'resume', ...worker, ...position())
     ok(tree, 'resume', ...worker, '--confirm', recovery.confirm)
@@ -1107,4 +1111,87 @@ test('Orca handoff recovers once after SIGKILL with a lost coordinator, interrup
   }
   ok(main, 'complete', ...coordinator, '--message', '完成', '--candidate', 'final', '--stopped', '--settled', '已核实')
   assert.deepEqual(ok(main, 'status').claims, [])
+})
+
+function sessionCli(cwd, id) {
+  const env = {...process.env, CODEX_THREAD_ID: id, ORCA_AGENT_SESSION_ID: id}
+  const entry = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+  return (...args) => {
+    const result = spawnSync(process.execPath, [entry, ...args, '--json'], {cwd, env, encoding: 'utf8'})
+    assert.doesNotMatch(result.stdout, /"(binding|claim|invite|confirm)":/)
+    const body = JSON.parse(result.stdout)
+    if (body.error) return body.error
+    assert.equal(result.status, 0, result.stderr)
+    return body
+  }
+}
+
+test('public CLI fences replaced workers, confirms the same round and hands off during pause', t => {
+  const {base, main, peer} = workspace(t)
+  const other = join(base, 'other')
+  git(main, 'worktree', 'add', '-q', '-b', 'other', other)
+  const a = sessionCli(main, 'lead')
+  const b = sessionCli(main, 'replacement')
+  const w1 = sessionCli(peer, 'worker')
+  const w2 = sessionCli(other, 'sibling')
+  const w3 = sessionCli(peer, 'substitute')
+  const options = ['--task', 'a.md', '--coordinate', '2']
+  const source = ['--source', '用户']
+  const accept = ['accept', ...options, '--version', a('context', ...options).task.version,
+    '--owner', 'A', '--stop', '核对后交还', ...source]
+  const {run} = a(...accept)
+  const ref = ['--run', run.id]
+  const pos = () => ['--through', String(a('status').run.through)]
+  assert.equal(a(...accept).execute, false)
+  assert.equal(b('progress', '--message', '猜测身份'), 'STALE_BINDING')
+  const reserve = (tree, worker, step) => {
+    const receipt = a('dispatch', '--recipient', worker('status').session, ...pos(), '--step', step,
+      '--tree', tree, '--worker', step, '--write', step, '--goal', step).receipt
+    return ['accept', ...ref, '--dispatch', receipt.dispatch, '--owner', step]
+  }
+  assert.equal(a('dispatch', '--recipient', a('status').session, ...pos(), '--step', 'one',
+    '--tree', peer, '--worker', 'alias', '--write', 'one', '--goal', 'one'), 'WRONG_RECIPIENT')
+  const first = reserve(peer, w1, 'one')
+  assert.equal(w3(...first), 'WRONG_RECIPIENT')
+  assert.equal(w1(...first).run.generation, 1)
+  const second = reserve(other, w2, 'two')
+  assert.equal(w2(...second).run.generation, 1)
+  w1('progress', '--message', '实现', '--candidate', 'one')
+  w1('progress', '--stopped', '--message', '停写')
+  const d = first[4]
+  const change = a('reassign', '--dispatch', d, '--worker', 'new', ...pos(), ...source,
+    '--recipient', w3('status').session, '--stopped', '--evidence', '已回读停写')
+  assert.equal(change.receipt.dispatch, d)
+  const next = w3('accept', ...ref, '--dispatch', d, '--owner', 'new')
+  assert.equal(next.run.generation, 2)
+  assert.equal(next.run.candidate, 'one')
+  assert.equal(w1('progress', '--message', '越权'), 'STALE_BINDING')
+  const read = w3('resume', ...pos())
+  assert.equal(w2('progress', '--message', '继续', '--candidate', 'two').run.candidate, 'two')
+  const confirm = ['resume', '--confirm', String(read.run.round)]
+  assert.equal(w3(...confirm).run.recovering, false)
+  const lead = a('resume', ...pos())
+  assert.equal(w2('control', 'pause', ...ref, ...source).run.state, 'paused')
+  assert.equal(a('resume', '--confirm', String(lead.run.round)), 'STALE_CONFIRMATION')
+  const h = b('handoff', 'prepare', ...ref, ...pos(), ...source, '--isolated', '--evidence', '原协调者已隔离')
+  const transfer = [...ref, ...source, '--handoff', h.run.handoff.id]
+  const claim = ['handoff', 'claim', ...transfer, ...pos(), '--owner', 'B', '--request', 'to-b']
+  assert.equal(a(...claim), 'WRONG_RECIPIENT')
+  assert.equal(b(...claim).run.handoff.state, 'claimed')
+  const confirmed = b('handoff', 'confirm', ...transfer, ...pos())
+  assert.equal(confirmed.run.state, 'paused')
+  assert.ok(confirmed.run.stopped)
+  assert.equal(b(...claim).execute, false)
+  const lift = ['control', 'resume', ...ref, ...source, '--pause']
+  assert.equal(a(...lift, '1'), 'STALE_BINDING')
+  assert.equal(b(...lift, '0'), 'STALE_CONTROL')
+  assert.equal(b(...lift, '1').run.state, 'active')
+  for (const worker of [w2, w3]) {
+    const restored = worker('resume', ...pos())
+    const {candidate, dispatch} = worker('resume', '--confirm', String(restored.run.round)).run
+    assert.equal(worker('complete', '--stopped', '--message', '交还', '--candidate', candidate,
+      '--evidence', '已核对', '--settled', '无在途').run.state, 'reported')
+    assert.ok(b('close', '--dispatch', dispatch, '--candidate', candidate, '--evidence', '采纳').receipt)
+  }
+  assert.equal(b('complete', '--message', '完成', '--stopped', '--settled', '无在途', '--candidate', 'final').run.held, false)
 })

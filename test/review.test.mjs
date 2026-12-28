@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
-const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../test-support/engine.mjs', import.meta.url))
 const blocker = {id: 'R1', severity: 'Must fix', issue: '重复提交', evidence: '入口重试', close: '相同请求仅执行一次'}
 const note = {id: 'R2', severity: 'Should fix', issue: '命名', evidence: '入口'}
 const axes = {spec: 'AC1', standards: '项目规约', ponytail: '重试与恢复'}

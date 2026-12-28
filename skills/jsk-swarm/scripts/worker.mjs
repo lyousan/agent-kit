@@ -1,3 +1,4 @@
+import { workerKey } from './session.mjs'
 import { join } from 'node:path'
 import { check, digest, projectAt } from './project.mjs'
 import { question, checkQuestions } from './coordination.mjs'
@@ -58,22 +59,23 @@ export function workerView(run, item) {
     needsRecovery: held && (item.recovering || item.seenControl !== run.controlRev || item.seenContext !== run.contextRev)}
 }
 
-function workerBinding(command, args, request) {
+function workerBinding(command, args, request, run, item) {
   if (command !== 'accept') return args.binding
+  if (args.actor) return workerKey(run, item, args.actor)
   requireFields(args, 'owner', 'invite', 'request', 'run', 'dispatch')
   return args.run + '.' + args.dispatch + '.' + digest(JSON.stringify([args.invite, request]))
 }
 
 export function workerResponse(run, project, args, receipt, request, replayed) {
   const item = member(run, receipt.worker, project)
-  const binding = workerBinding(receipt.command, args, request)
+  const binding = workerBinding(receipt.command, args, request, run, item)
   check(item.bindingHash === digest(binding), 'STALE_BINDING', '请核对接手会话')
   return response({...workerView(run, item), binding}, receipt, request, replayed)
 }
 
 export function updateWorker(run, project, command, args, request, id, inputs, report) {
   const item = member(run, id, project)
-  const binding = workerBinding(command, args, request)
+  const binding = workerBinding(command, args, request, run, item)
   check(run.held, 'STOPPED', '任务已结束')
   if (inputs) verifyInputs(run, item, inputs, command)
   if (command === 'accept') {
@@ -85,8 +87,11 @@ export function updateWorker(run, project, command, args, request, id, inputs, r
         !run.reviews.some(r => r.reviewer === item.owner), 'WRONG_RECIPIENT', '请核对协调和修复角色')
     }
     const expected = item.inviteHash ?? digest(invitation(run, item.id, item.generation))
-    check(args.owner === item.owner && digest(args.invite) === expected,
-      'WRONG_RECIPIENT', '请核对定向工作包与接收者')
+    const assigned = item.host
+      ? item.host.state === 'delivered' && item.host.sessionId && item.host.sessionId === process.env.ORCA_AGENT_SESSION_ID
+      : item.recipient === args.actor
+    check(args.owner === item.owner && (args.actor ? assigned && args.actor !== run.session?.actor : digest(args.invite) === expected),
+      'WRONG_RECIPIENT', '请核对接收会话指纹，Orca 启动未确认时先由协调者 reconcile')
     delete item.inviteHash
     if (!item.generation) {
       Object.assign(item, {generation: 1, round: 0, contextRev: 1, reports: [], decisions: [],
@@ -119,7 +124,7 @@ export function updateWorker(run, project, command, args, request, id, inputs, r
       } else report(worker, command, args)
       if (!worker.held) item.state = worker.state === 'cancelled' ? 'cancelled' : 'reported'
     }
-    for (const key of ['round', 'recovering', 'confirmed', 'contextRev', 'materials', 'stopped', 'pending',
+    for (const key of ['round', 'readView', 'recovering', 'confirmed', 'contextRev', 'materials', 'stopped', 'pending',
       'blocked', 'summary', 'todo', 'candidate']) item[key] = worker[key]
   }
   item.through = run.through + 1
