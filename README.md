@@ -44,10 +44,12 @@ skills/
 │   ├── SKILL.md                         # 基于 Orca 的执行流：角色机制、停止点、三轴/增量独审、恢复纪律
 │   ├── references/pre-design.md         # 派工前异常时序矩阵、注入命中断言、同根返修与并行对接
 │   ├── references/roles/                # Coordinator / Implementer / Reviewer / Fixer 通用指引
-│   └── scripts/hook.mjs                 # 零依赖无状态压缩/续接恢复 Hook（Codex / agy / Pi）
+│   └── scripts/
+│       ├── checkpoint.mjs               # 零依赖脚本：父票 9 行执行快照与 Wave 进度表安全单行更新
+│       └── hook.mjs                     # 零依赖脚本：会话票号绑定与 Codex / agy / Pi 压缩恢复 Hook
 └── jsk-pr/
     ├── SKILL.md                         # 基于 Matt pr 增强：变更分布、首败/重试证据、停止点与合并护栏
-    └── scripts/diff-summary.mjs         # 零依赖确定性脚本：按类型与目录汇总 git diff 变更分布
+    └── scripts/diff-summary.mjs         # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
 ```
 
 ## 安装与验证

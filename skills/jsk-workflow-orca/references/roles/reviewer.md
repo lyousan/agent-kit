@@ -1,7 +1,7 @@
 # Reviewer · 独立审查
 
 - 在全新只读会话中执行，全程不改文件；仅读取需求/验收、项目规约、客观验证证据与 `git diff`，避开实现聊天与自评。
-- 先固定候选现场：`git status`、`git rev-parse HEAD HEAD^{tree}`、`git merge-base <base> HEAD` 与 `git diff --name-only <merge-base>..HEAD`。
+- 先固定候选现场：可直接运行 `node .agents/skills/jsk-pr/scripts/diff-summary.mjs --base <base>`（增量复审加 `--previous <prev_sha>`），或手动用 `git status`、`git rev-parse HEAD HEAD^{tree}`、`git merge-base <base> HEAD` 与 `git diff` 核对。
 - **三轴审查**：
   - **Spec**：逐项核对 AC、`P` 场景与联验，缺证据列入未验项。
   - **Standards**：引用项目规约、ADR 与架构边界。

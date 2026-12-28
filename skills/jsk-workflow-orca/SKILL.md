@@ -38,25 +38,32 @@ disable-model-invocation: true
 - 同一根因进入第二次返修前，先按 [references/pre-design.md](references/pre-design.md#2-共享规则与同根二次返修) 核对业务规则正反例、全部消费入口与变化时点，合并反例交回原作者；仅在多次修复失败且跨票复杂时按需指派独立 Fixer。
 - **增量复审**：新只读会话对照上轮成立编号逐项核销关闭证据，并检查上审至当前差异及与主线改动的文件交集；若改动触及共享契约或大范围重写，切回全审。
 
-## 4. 上下文恢复机制（执行快照 + 无状态 Hook）
+## 4. 上下文恢复机制（执行快照 + 进度行脚本 + 恢复 Hook）
 
-- **父票短执行快照（长任务/GitHub 协作推荐）**：Coordinator 可在父票维护唯一一条 `<!-- <repo>-implement -->` 评论，仅在阶段、约束、派工、候选、裁决变化时更新以下 9 行短摘要，恢复时直接读它与当前波次行即可找回全貌：
+- **父票执行快照与 Wave 进度表脚本（[scripts/checkpoint.mjs](scripts/checkpoint.mjs)）**：零依赖通用脚本，自动识别当前仓库（可用 `--repo` 指定），兼容 `<!-- jsk-* -->` 与历史 `<!-- <repo>-* -->` 标记，自带 `revision` 乐观版本校验与写后回读，避免重写整条长评论或误覆盖人工编辑：
 
-```markdown
-<!-- <repo>-implement -->
-- 范围：计划链接、Wave、子票、阶段、停止点
-- 约束：用户有效指令、范围边界与来源
-- 派工：执行端、角色、在途任务/回执、分支与工作树
-- 候选：基线、上一审 SHA、当前 SHA/tree、PR
-- 验收：P/AC、已验与待验、预检与 CI 链接
-- 审查：轮次、模式、结论与报告摘要
-- 阻塞：稳定编号、证据、归属、关闭条件
-- 裁决：已关闭或后置事项与依据
-- 下一步：待执行或待确认动作
+```sh
+# 1) 只读脱敏恢复 9 行执行快照（省去重扫整条 Issue 历史评论）
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs summary 1238
+# 2) 按模板保存/增量更新字段（patch 默认只读预览，加 --apply 才写回）
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs save 1238 new draft.md
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs patch 1238 REVISION '下一步=交独立复审' --apply
+# 3) 仅更新 Wave 进度表目标单行（保护同号验收表与其余人工编辑）
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs row --issue 1238 --wave 1 --status '施工中'
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs row --issue 1238 --wave 1 --status '施工中' --revision REV --apply
+```
+
+执行快照 9 个固定字段（每行一项）：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
+
+- **会话绑定与压缩恢复 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：零依赖脚本，开工时可选绑定当前会话到具体票号（存在 `.git/jsk-sessions/<hash>` 的 1 行纯文本指针），收尾解绑；压缩或续接时自动在提醒中带上目标票号与分支（支持 Codex / agy / Pi，未绑定时自动退化为通用提醒，异常静默返回 `{}`）：
+
+```sh
+node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238'
+node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
 ```
 
 - **恢复检查清单**：触发压缩恢复 Hook 或换会话接手时，先核对三件事再改代码：① `AGENTS.md`、执行快照与当前 Wave 行；② 用户最新约束、暂停状态与停止点；③ `git status`、`git diff`、`gh pr list` 与 Orca 实际现场。
-- **可选压缩恢复 Hook**：随包提供零依赖无状态脚本 [scripts/hook.mjs](scripts/hook.mjs)（支持 Codex `SessionStart(compact|resume)`、agy `SessionStart`/`PreInvocation`、Pi `compact`/`resume`，出错静默返回 `{}`）。Codex 主工作区 `.codex/hooks.json` 示例：
+- Codex 主工作区 `.codex/hooks.json` 示例：
 
 ```json
 {

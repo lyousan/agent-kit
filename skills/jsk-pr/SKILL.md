@@ -15,6 +15,7 @@ disable-model-invocation: true
 
 ```sh
 node .agents/skills/jsk-pr/scripts/diff-summary.mjs --base origin/main
+# 增量复审或同步主线后可追加 --previous <上审SHA>，同时输出上审增量与主线交集文件
 ```
 
 - 运行项目原生测试与预检命令，记录实际命令、**首次失败记录**、重试结果与未验项，不隐藏或覆写首败；本地预检不替代远端 CI。
