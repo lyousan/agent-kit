@@ -28,7 +28,7 @@ function makeRepo(t) {
   return dir
 }
 
-test('summarizes directory churn, renames, binary files and empty diff', t => {
+test('summarizes file types, directory churn, renames, binary files and empty diff', t => {
   const repo = makeRepo(t)
 
   const empty = spawnSync(process.execPath, [script, '--root', repo, '--base', 'main'], { encoding: 'utf8' })
@@ -38,7 +38,9 @@ test('summarizes directory churn, renames, binary files and empty diff', t => {
   git(repo, 'checkout', '-b', 'feat/scope')
   writeFileSync(join(repo, 'README.md'), 'line1\nline2\n')
   mkdirSync(join(repo, 'docs'), { recursive: true })
+  mkdirSync(join(repo, 'test'), { recursive: true })
   writeFileSync(join(repo, 'docs/icon.bin'), Buffer.from([0, 1, 2, 3]))
+  writeFileSync(join(repo, 'test/a.test.js'), 'assert(1)\n')
   git(repo, 'mv', 'src/a.js', 'src/b.js')
   writeFileSync(join(repo, 'src/b.js'), 'a\nb\nc\nd\n')
   git(repo, 'add', '.')
@@ -46,8 +48,12 @@ test('summarizes directory churn, renames, binary files and empty diff', t => {
 
   const res = spawnSync(process.execPath, [script, '--root', repo, '--base', 'main'], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.stdout, /共 3 个文件，\+3 \/ -0（含 1 个二进制文件）/)
+  assert.match(res.stdout, /共 4 个文件，\+4 \/ -0（含 1 个二进制文件）/)
+  assert.match(res.stdout, /\| 源码 \| 1 \| \+2 \/ -0 \|/)
+  assert.match(res.stdout, /\| 测试 \| 1 \| \+1 \/ -0 \|/)
+  assert.match(res.stdout, /\| 文档 \| 2 \| \+1 \/ -0 \(1 bin\) \|/)
   assert.match(res.stdout, /\| `src\/` \| 1 \| \+2 \/ -0 \|/)
+  assert.match(res.stdout, /\| `test\/` \| 1 \| \+1 \/ -0 \|/)
   assert.match(res.stdout, /\| `\(root\)` \| 1 \| \+1 \/ -0 \|/)
   assert.match(res.stdout, /\| `docs\/` \| 1 \| \+0 \/ -0 \(1 bin\) \|/)
 })

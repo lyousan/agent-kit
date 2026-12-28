@@ -42,11 +42,12 @@ skills/
 │   └── SKILL.md                         # 基于 Matt to-spec/to-tickets 增强，补充 Wave 施工与进度表
 ├── jsk-workflow-orca/
 │   ├── SKILL.md                         # 基于 Orca 的执行流：角色机制、停止点、三轴/增量独审、恢复纪律
+│   ├── references/pre-design.md         # 派工前异常时序矩阵、注入命中断言、同根返修与并行对接
 │   ├── references/roles/                # Coordinator / Implementer / Reviewer / Fixer 通用指引
 │   └── scripts/hook.mjs                 # 零依赖无状态压缩/续接恢复 Hook（Codex / agy / Pi）
 └── jsk-pr/
-    ├── SKILL.md                         # 基于 Matt pr 增强：变更分布、首败/重试证据、停止点边界
-    └── scripts/diff-summary.mjs         # 零依赖确定性脚本：按目录汇总 git diff 变更分布
+    ├── SKILL.md                         # 基于 Matt pr 增强：变更分布、首败/重试证据、停止点与合并护栏
+    └── scripts/diff-summary.mjs         # 零依赖确定性脚本：按类型与目录汇总 git diff 变更分布
 ```
 
 ## 安装与验证

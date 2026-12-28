@@ -17,11 +17,39 @@ function defaultBase(cwd) {
   throw new Error('找不到默认基线分支，请通过 --base <ref> 指定')
 }
 
+const typeOrder = ['源码', '测试', '文档', 'CI与运维', '配置']
+
+function classifyType(file) {
+  if (/^(?:test|tests)\/|(?:^|\/)__tests__\/|\.(?:test|spec)\.[a-z0-9]+$/i.test(file)) return '测试'
+  if (/^docs\/|\.(?:md|mdx)$|(?:^|\/)(?:README|CHANGELOG|AGENTS|GLOSSARY|LICENSE)(?:\.[^/]+)?$/i.test(file)) return '文档'
+  if (/^(?:\.github|ops|scripts|compose|\.agents)\/|(?:^|\/)(?:justfile|Makefile|Dockerfile(?:\.[^/]+)?|\.dockerignore)$/i.test(file)) return 'CI与运维'
+  if (/(?:^|\/)(?:package(?:-lock)?\.json|pnpm-lock\.yaml|Cargo\.(?:toml|lock)|tsconfig(?:\.[^/]+)?\.json|\.(?:gitignore|gitattributes|env(?:\.[^/]+)?))|\.(?:jsonc?|ya?ml|toml)$/i.test(file)) return '配置'
+  return '源码'
+}
+
+function addTo(map, key, added, deleted, binary) {
+  const row = map.get(key) || { key, files: 0, added: 0, deleted: 0, binary: 0 }
+  row.files++
+  row.added += added
+  row.deleted += deleted
+  if (binary) row.binary++
+  map.set(key, row)
+}
+
+function formatTable(header, rows) {
+  return [
+    `| ${header} | 文件数 | 变更行 |`,
+    '| --- | ---: | ---: |',
+    ...rows.map(r => `| ${r.label} | ${r.files} | +${r.added} / -${r.deleted}${r.binary ? ` (${r.binary} bin)` : ''} |`)
+  ]
+}
+
 export function diffSummary(cwd = process.cwd(), base) {
   const target = base || defaultBase(cwd)
   const raw = git(cwd, 'diff', '--numstat', '-z', `${target}...HEAD`)
   const parts = raw.split('\0')
-  const groups = new Map()
+  const byDir = new Map()
+  const byType = new Map()
   let totalFiles = 0
   let totalAdded = 0
   let totalDeleted = 0
@@ -35,16 +63,12 @@ export function diffSummary(cwd = process.cwd(), base) {
     const file = inlinePath || (i += 2, parts[i])
     if (!file) continue
     const slash = file.indexOf('/')
-    const group = slash === -1 ? '(root)' : file.slice(0, slash + 1)
+    const dir = slash === -1 ? '(root)' : file.slice(0, slash + 1)
     const binary = a === '-' || d === '-'
     const added = binary ? 0 : Number(a)
     const deleted = binary ? 0 : Number(d)
-    const row = groups.get(group) || { group, files: 0, added: 0, deleted: 0, binary: 0 }
-    row.files++
-    row.added += added
-    row.deleted += deleted
-    if (binary) row.binary++
-    groups.set(group, row)
+    addTo(byDir, dir, added, deleted, binary)
+    addTo(byType, classifyType(file), added, deleted, binary)
     totalFiles++
     totalAdded += added
     totalDeleted += deleted
@@ -53,15 +77,18 @@ export function diffSummary(cwd = process.cwd(), base) {
 
   if (!totalFiles) return `基线 \`${target}\` → \`HEAD\`：无文件变更`
 
-  const sorted = [...groups.values()].sort((x, y) => (y.added + y.deleted) - (x.added + x.deleted) || x.group.localeCompare(y.group))
-  const lines = [
+  const typeRows = typeOrder.filter(t => byType.has(t)).map(t => ({ ...byType.get(t), label: t }))
+  const dirRows = [...byDir.values()]
+    .sort((x, y) => (y.added + y.deleted) - (x.added + x.deleted) || x.key.localeCompare(y.key))
+    .map(r => ({ ...r, label: `\`${r.key}\`` }))
+
+  return [
     `基线 \`${target}\` → \`HEAD\`：共 ${totalFiles} 个文件，+${totalAdded} / -${totalDeleted}` + (totalBinary ? `（含 ${totalBinary} 个二进制文件）` : ''),
     '',
-    '| 区域 | 文件数 | 变更行 |',
-    '| --- | ---: | ---: |',
-    ...sorted.map(r => `| \`${r.group}\` | ${r.files} | +${r.added} / -${r.deleted}${r.binary ? ` (${r.binary} bin)` : ''} |`)
-  ]
-  return lines.join('\n')
+    ...formatTable('类型', typeRows),
+    '',
+    ...formatTable('区域', dirRows)
+  ].join('\n')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
