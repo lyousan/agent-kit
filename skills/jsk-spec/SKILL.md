@@ -8,7 +8,7 @@ metadata:
 
 # /jsk-spec
 
-CLI 0.3.0-rc.2 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先读项目导航、任务约定、当前授权和 status。有在途 Run 先按 /jsk-swarm 恢复。
+CLI 0.3.0-rc.3 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先读项目导航、任务约定、当前授权和 status。有在途 Run 先按 /jsk-swarm 恢复。
 
 ## 草案
 

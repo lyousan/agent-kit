@@ -51,8 +51,8 @@ export function sessionHint(event) {
   if (!member || (event.hookEventName === 'PreInvocation' && !afterCompression(event, member.session))) return {}
   verifyScope(project, member)
   const banner = 'jsk · ' + member.state + ' · Run ' + member.id + (member.dispatch ? ' · 派工 ' + member.dispatch : '')
-  const text = '先用 /jsk-swarm 继续当前任务。重读 AGENTS.md、固定 Skill 和工作包，核对控制、未决、角色与停止点。确认恢复后再工作，解除暂停需另行授权。'
+  const text = '先用 /jsk-swarm 继续当前任务。重读 AGENTS.md、固定 Skill 和工作包，核对控制、未决、角色与停止点。以当前工作树最新 status 为准，确认恢复后再工作，解除暂停需另行授权。'
   if (agy) return {injectSteps: [{systemMessage: {systemMessage: banner + '\n' + text}}]}
   if (pi) return {issue: member.id, systemMessage: banner, additionalContext: text}
-  return {systemMessage: banner, hookSpecificOutput: {hookEventName: 'SessionStart', additionalContext: text}}
+  return {systemMessage: banner, hookSpecificOutput: {hookEventName: 'SessionStart', additionalContext: banner + '\n' + text}}
 }

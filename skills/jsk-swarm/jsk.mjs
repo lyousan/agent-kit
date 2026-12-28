@@ -8,7 +8,7 @@ import { showWave } from './scripts/wave.mjs'
 
 const report = ['binding', 'message', 'candidate', 'evidence', 'todo', 'source']
 const commands = {
-  init: ['preset', 'skill', 'source', 'offline', 'frozen-lockfile', 'refresh', 'dry-run', 'yes', 'version', 'workflow', 'tracker', 'repo', 'ignore'],
+  init: ['preset', 'skill', 'source', 'offline', 'frozen-lockfile', 'refresh', 'dry-run', 'yes', 'version', 'workflow', 'tracker', 'repo', 'ignore', 'hooks'],
   doctor: ['offline'],
   context: ['task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate'],
   pr: ['report', 'repo', 'pull', 'refresh', 'binding', 'source', 'version', 'authorize', 'yes'],

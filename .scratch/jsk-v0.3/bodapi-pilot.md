@@ -1,10 +1,10 @@
 # bodapi #1238 · 接入 jsk、试用与旧流程退役
 
-2026-12-28 · 试用候选 `0.3.0-rc.2` · [安装验收](issues/14-skills-add.md) · [两仓切回演练](issues/12-migration.md#两仓复现记录)
+2026-12-28 · 试用候选 `0.3.0-rc.3` · [Hook 验收](issues/17-hook-pilot.md) · [两仓切回演练](issues/12-migration.md#两仓复现记录)
 
 ## 1. 安装并开始试用
 
-在 Orca 中从最新 `origin/main` 创建 bodapi 工作树。在新工作树根运行下面一条命令，选择全部五个 jsk 技能。
+先确认 GitHub 安装来源已包含 RC3。用最新 `origin/main` 创建独立 bodapi clone，在 Orca 中打开。Codex 0.180.0 从主工作区加载项目 Hook，独立 clone 可以把试用限制在该组工作树。根目录运行以下命令，选择全部五个 jsk 技能。
 
 ```sh
 npx skills@latest add lyousan/agent-kit -a universal --no-lockfile
@@ -13,16 +13,16 @@ npx skills@latest add lyousan/agent-kit -a universal --no-lockfile
 在新会话中运行以下指令。
 
 ```text
-/jsk-setup 用 #1238 试用 jsk，沿用 bodapi 的项目约定和 Matt 技能，保留旧流程供切回。
+/jsk-setup 用 #1238 试用 jsk，沿用 bodapi 的项目约定和 Matt 技能，预览切换 Codex 恢复 Hook，保留旧流程供切回。
 ```
 
-Agent 只读核对通过后，用 `/jsk-spec #1238 复用原票，先给我看拆票和 Wave 计划` 开始规划。
+在独立 clone 的主工作区核对差异并确认切换。用 Codex `/hooks` 核准新定义，确认只有一套工作流恢复入口。用 `/jsk-spec #1238 复用原票，先给我看拆票和 Wave 计划` 开始规划。
 
 ## 2. Agent 负责的接入核对
 
 - 试用时用 `--no-lockfile` 将安装变更留在本地，记录来源提交和实际版本。已有同名定制先保留。试用目录由 Git 忽略，各工作树核对相同内容。正式接入时通过上游 CLI 安装并提交锁。
 - 核对 status、项目角色、主仓、多远端基线与写者。新工作树按项目原锁补齐已有依赖，缺项先核对来源和本地修改。每棵树的旧绑定在各自 Git 目录的 `bodapi-implement/`。旧写者先交还。#1238 的派工、审查记录、状态写回与交付只用 jsk，保留 bodapi 的业务规则与原生测试。新会话避开旧绑定，压缩后用 `/jsk-swarm 继续 #1238` 恢复。
-- 试用期间 `doctor` 会把锁外的本地技能标为 UNMANAGED。核对本次新增的五个目录、来源摘要和加载版本，保留原导航及 Hook。宿主实际发现与恢复提示在真实会话中核验。
+- 试用期间 `doctor` 会把锁外的本地技能标为 UNMANAGED。核对本次新增的五个目录、来源摘要和加载版本，保留原导航。单独记录 .codex/hooks.json 的试用改动，提交业务 PR 前核对暂存范围。每棵派工树恢复同版技能，核对 /hooks 来源。用真实会话触发压缩和重启，检查 Run、派工和最新 status。历史提醒可能保留原状态。
 - 在 `8d526353` 的独立 clone 中，用 skills 1.12.2 从本地源码安装，默认新增 5 项且保留原 48 项，Team 预览复用 14 项。使用试用参数后原锁逐字节一致、Git 干净，直接读取 #1238 成功。Git 来源的冻结恢复在本机镜像验证。
 
 ## 3. 以 #1238 验证交付
@@ -57,7 +57,7 @@ node .agents/skills/jsk-swarm/jsk.mjs context --task '#1238' --repo lyousan/boda
 
 1. 停止新派工，逐人确认停写或可靠隔离。保存工作树、分支、候选、未提交差异、未读消息、裁决和下一步。结果不明时保留占用，按原请求核实 Orca、评论、推送、PR、Heavy、合并和部署。暂停中的 Run 单独核实取消或继续授权。
 2. 核清后按原 Run 交还，回读每棵树的 status、相关 Run 和看板，检查 `held=false`、`pending=null`、相关占用与在途派工均已清零。用旧 `checkpoint.py summary 1238` 对照 jsk 刷新结果，核对计划行、执行评论、PR、候选、下一步和停止点。差异由协调者核实并补交接记录。
-3. 核对安装清单和摘要，只移出本次新增且内容未变的试用目录。保留原有技能、锁、Git 历史、指针和 Runtime 数据。重跑 `node --test tests/workspace/quality/bodapi-checkpoint.test.js`，验证旧入口可读。若需要继续旧流程，经授权后从新会话重新绑定。业务部署回退由项目按环境单独处理。
+3. 在试用 clone 主工作区用 `/jsk-setup 切回原来的 Codex Hook`，核对文件与切换前逐字节一致、/hooks 来源及信任。遇到人工修改先保留现场，核实差异。核对安装清单和摘要，只移出本次新增且内容未变的试用目录。保留原有技能、锁、Git 历史、指针和 Runtime 数据。重跑 `node --test tests/workspace/quality/bodapi-checkpoint.test.js`，验证旧入口可读。若需要继续旧流程，经授权后从新会话重新绑定。业务部署回退由项目按环境单独处理。
 
 ## 5. #1238 完成后，分两个 PR 退役
 

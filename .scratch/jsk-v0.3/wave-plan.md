@@ -46,7 +46,11 @@
 
 两仓干净候选各经独立首审与复审，本地切换和回退均获 APPROVE。原仓保留旧入口。RC 在 Node 22.20.0、24.15.0 和 26.15.0 各通过 176 项。安装、锁和项目预检使用实际副本，远端仅回读。正式发布还需分别选定获授权的真实业务 Wave，验证独审、PR 写回、CI、核销与切回。下一版从另行授权的首票接续。
 
-2026-12-28 · [14 上游直接安装](issues/14-skills-add.md#comments) 已用 0.3.0-rc.1 自举完成，候选 0.3.0-rc.2 在本地通过安装、恢复和切回。GitHub 分发待发布验证。
+2026-12-28 · [14 上游直接安装](issues/14-skills-add.md#comments) 已用 0.3.0-rc.1 自举完成。0.3.0-rc.2 已发布，GitHub 安装及冻结恢复通过。
+
+### RC3 恢复 Hook
+
+2026-12-28 · RC2 接手 [15 发现](issues/15-hook-discovery.md)，15 的固定候选接手 [16 安装与切回](issues/16-hook-switch.md)，16 的固定候选接手 [17 两仓与宿主验证](issues/17-hook-pilot.md)。三票已交还。RC3 已本地固定，分发版本见 [GitHub 预发布](https://github.com/lyousan/agent-kit/releases/tag/v0.3.0-rc.3)。试用按 [#1238 计划](bodapi-pilot.md)选择独立 clone。
 
 [bodapi 实际迁移与首波试用计划](bodapi-pilot.md)记录业务选票、工作树接入、授权范围、真实交付与旧入口切回条件。
 

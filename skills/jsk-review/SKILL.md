@@ -8,7 +8,7 @@ metadata:
 
 # /jsk-review
 
-CLI 0.3.0-rc.2 · 使用同版 jsk-swarm 目录下的 jsk.mjs。已有候选可以直接独审，需记录在 Run 时由持权人按[审查流程](../jsk-swarm/references/commands.md#review)准备。
+CLI 0.3.0-rc.3 · 使用同版 jsk-swarm 目录下的 jsk.mjs。已有候选可以直接独审，需记录在 Run 时由持权人按[审查流程](../jsk-swarm/references/commands.md#review)准备。
 
 每轮使用全新、未参与实施、修复、冲突改写或协调的会话，全程只读。缺少独立环境时标记待审。发现暂停立即停止并通知主持人。
 

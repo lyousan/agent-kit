@@ -286,6 +286,10 @@ jsk revise --binding B --through N --dispatch D --candidate VERSION --evidence R
 
 ### 可选会话提示
 
+由 /jsk-setup 引导，单独预览 `jsk init --hooks codex --dry-run --json` 或 `jsk init --hooks remove-codex --dry-run --json`。经确认将 --dry-run 换为 --yes --version HASH。当前支持 POSIX Git 工作树的 .codex/hooks.json。实际入口须与运行版相同。核对 doctor 的 hooks、预览 change 和 Codex /hooks 的有效来源。自动替换只识别两仓约定的完整定义。
+
+主工作区的 Git 目录下 jsk-codex-hook.json 保存切换前的原文，切回成功后清理。中断后从同树重新预览。HOOK_CHANGED 时保留双方内容并核实人工改动。其他克隆没有本地原文时 remove 只移除匹配的 jsk 项，需要还原旧实现时按项目版本控制记录处理。HOOK_MAIN_WORKTREE 表示关联树需要检查主工作区配置。单树试用选独立 clone，整组切换先核实各树的旧任务与授权。每棵树先按锁恢复技能，缺少入口时 Hook 静默。信任与自动触发须在宿主内核实。
+
 默认关闭。项目可在宿主的 Hook 配置中用 Node 调用固定副本的 jsk.mjs hook，事件从 stdin 输入。Codex 的 SessionStart 选 compact 和 resume，agy 选 SessionStart 和 PreInvocation。Pi 扩展传 client=pi、source=compact 或 resume、session_id 和 cwd。使用同一个 PI_SESSION_ID 接手，回传的 issue 是用于提示去重的 Run ID。接手或确认恢复时，从当前进程的 CODEX_SESSION_ID、CODEX_THREAD_ID、ANTIGRAVITY_CONVERSATION_ID 或 PI_SESSION_ID 保存会话摘要。事件须匹配持权工作树与会话。agy 调用前只对晚于绑定或上次恢复确认的 CHECKPOINT 提示重读。空结果、漏报或关闭 Hook 时沿用手工恢复。
 
 <a id="handoff"></a>

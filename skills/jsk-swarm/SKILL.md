@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jsk-swarm
 
-CLI 0.3.0-rc.2 · Node ≥ 22.20.0 · 每棵工作树一位写者，关闭 Hooks 即可运行。
+CLI 0.3.0-rc.3 · Node ≥ 22.20.0 · 每棵工作树一位写者，关闭 Hooks 即可运行。
 
 先读同目录的 [命令与授权规约](references/commands.md) 和项目导航。以本 Skill 旁的 `jsk.mjs` 为执行入口，从项目根运行。单独执行 `status`，读完结果再选择下一步。
 

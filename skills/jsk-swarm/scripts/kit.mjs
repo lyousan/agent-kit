@@ -5,14 +5,14 @@ import { check, digest } from './project.mjs'
 import { rulesAt } from './rules.mjs'
 
 export const kit = fileURLToPath(new URL('../../..', import.meta.url))
-export const cliVersion = '0.3.0-rc.2'
+export const cliVersion = '0.3.0-rc.3'
 const scripts = [
   'kit.mjs', 'runtime.mjs', 'project.mjs', 'frontier.mjs', 'claims.mjs', 'dispatch.mjs',
   'coordination.mjs', 'handoff.mjs', 'insighter.mjs', 'orca.mjs', 'worker.mjs', 'github.mjs',
   'store.mjs', 'recovery.mjs', 'checkpoint.mjs', 'comment.mjs', 'github-comment.mjs',
   'rules.mjs', 'setup.mjs', 'wave.mjs', 'candidate.mjs', 'findings.mjs', 'review.mjs',
   'pr.mjs', 'publication.mjs', 'spec.mjs', 'session.mjs', 'orca-handoff.mjs',
-  'preview.mjs', 'install.mjs', 'skill-files.mjs', 'catalog.mjs', 'matt.json',
+  'preview.mjs', 'install.mjs', 'skill-files.mjs', 'catalog.mjs', 'matt.json', 'hooks.mjs',
 ].map(name => 'skills/jsk-swarm/scripts/' + name)
 const companions = ['jsk-review', 'jsk-spec', 'jsk-pr'].map(name => 'skills/' + name + '/SKILL.md')
 const distribution = ['package.json', 'package-lock.json', 'bin/jsk.mjs']

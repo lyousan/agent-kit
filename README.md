@@ -12,13 +12,28 @@ npx skills@latest add lyousan/agent-kit
 
 在 Agent 中运行一次 `/jsk-setup`。Agent 会读取已有约定和 Matt 技能，展示需要补齐的内容。随后用 `/jsk-swarm` 接手任务。自选安装至少选 `jsk-setup` 和 `jsk-swarm`。运行脚本随 jsk-swarm 分发。
 
-项目共享 Git 来源的 `skills-lock.json`。新克隆或工作树用 `npx skills@latest install --frozen-lockfile` 恢复。升级前先交还在途任务并核对本地修改。
-
 本地源码也可以直接安装，例如 `npx skills@latest add ../agent-kit`。本地来源写入的相对路径需要在恢复时可访问。
+
+### Codex 压缩恢复（从 RC3 开始）
+
+在 macOS 或 Linux 的 Git 主工作区里说 `/jsk-setup 启用 Codex 恢复 Hook`。确认变更后，在可信项目中用 `/hooks` 核实并信任新定义。压缩或续接原会话时，匹配的 Agent 会收到 Run、状态与重读提示。新会话或关闭 Hook 时，直接用 `/jsk-swarm 继续当前任务`。
+
+关联工作树请先检查主工作区的配置和各树的技能版本。只在一个项目副本试用时选择独立 clone。结束后先交还任务，再用 `/jsk-setup 切回原来的 Codex Hook`。同一主工作区使用 Git 目录中保存的原文恢复。遇到人工编辑先核对差异。最后检查 `/hooks` 的实际加载项。
+
+## 更新
+
+项目通过 GitHub 安装并记录了 `skills-lock.json` 时，在项目根目录先检查更新。交还在途任务并核对本地修改后，按来源更新已安装的 jsk 技能。
+
+```sh
+npx skills@latest check -p --source lyousan/agent-kit
+npx skills@latest update -p --source lyousan/agent-kit
+```
+
+检查并提交更新后的 `skills-lock.json`。其他工作树同步该锁后，用 `npx skills@latest install --frozen-lockfile` 恢复。新开 Agent 会话，用 `/jsk-setup` 核对加载版本。使用 `--no-lockfile` 临时试用时，按原安装命令重新安装。
 
 ## 当前进度
 
-当前候选为 `0.3.0-rc.2`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
+当前源码候选为 `0.3.0-rc.3`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
 
 ## 从源码验证
 

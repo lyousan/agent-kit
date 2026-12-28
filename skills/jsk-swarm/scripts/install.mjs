@@ -10,8 +10,9 @@ import { pathToFileURL } from 'node:url'
 import { kit } from './kit.mjs'
 import { folderSnapshot, skillHeader } from './skill-files.mjs'
 import { dependencies } from './catalog.mjs'
-import { check, digest } from './project.mjs'
+import { check, digest, projectAt } from './project.mjs'
 import { publishSetup } from './setup.mjs'
+import { discoverHooks, publishHook } from './hooks.mjs'
 
 // Only publish new directories. Existing project skills never enter the installer.
 function checkParent(root, path) {
@@ -169,11 +170,11 @@ export async function apply(plan, inspect) {
   const additions = plan.skills.filter(row => row.action === 'add')
   const configure = plan.workflow?.files.some(file => file.add)
   const reuse = {...plan, mode: 'apply', installed: []}
-  if (!additions.length && !configure) return reuse
+  if (plan.change?.action === 'reuse' || (!plan.change && !additions.length && !configure)) return reuse
   const {root} = plan
-  const guard = join(root, '.jsk/init.lock')
-  for (const path of [guard, plan.lock.path]) {
-    checkParent(root, path)
+  const guard = plan.change ? join(projectAt(root).gitDir, 'jsk-hooks.lock') : join(root, '.jsk/init.lock')
+  for (const path of plan.change ? [guard] : [guard, plan.lock.path]) {
+    if (!plan.change) checkParent(root, path)
     const stat = lstatSync(path, {throwIfNoEntry: false})
     check(!stat || stat.isFile(), 'UNSAFE_TARGET', path)
   }
@@ -193,6 +194,7 @@ export async function apply(plan, inspect) {
       throw error
     }
     await recheck(plan, inspect)
+    if (plan.change) return {...reuse, written: publishHook(plan), hooks: discoverHooks(root)}
     const scratch = statSync(tmpdir()).dev === statSync(root).dev ? tmpdir() : dirname(guard)
     stage = mkdtempSync(join(scratch, 'jsk-stage-'))
     const result = additions.length ? await install(plan, additions, inspect, stage) : reuse

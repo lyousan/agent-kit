@@ -1003,6 +1003,8 @@ test('session hook locates a bound Codex, Pi or agy session without granting or 
   assert.deepEqual(hook({...pi, source: 'startup'}), {})
   const paused = ok(main, 'control', 'pause', '--run', run.id, '--source', '暂停')
   assert.match(hook({...codex, source: 'resume'}).systemMessage, /paused/)
+  const reminder = hook({...codex, source: 'resume'}).hookSpecificOutput.additionalContext
+  assert.ok(reminder.includes(run.id) && reminder.includes('paused') && !reminder.includes(binding))
   assert.match(hook({...pi, source: 'resume'}).systemMessage, /paused/)
   const agy = {cwd: main, hookEventName: 'SessionStart', conversationId: 'agy'}
   assert.match(JSON.stringify(hook(agy).injectSteps), /paused/)

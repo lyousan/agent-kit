@@ -8,6 +8,7 @@ import { cliVersion as cli } from './kit.mjs'
 import { check, digest } from './project.mjs'
 import { locate } from '../locate.mjs'
 import { setup } from './setup.mjs'
+import { discoverHooks, hookPlan, showHooks } from './hooks.mjs'
 import { repository } from './rules.mjs'
 
 const labels = {reuse: '复用', add: '新增', missing: '缺失', conflict: '冲突', unknown: '待核实'}
@@ -210,6 +211,7 @@ function inventory(root, lock, problems, frozen) {
 }
 
 async function inspect(root, args, doctor, terminal) {
+  if (args.hooks) return hookPlan(root, args.hooks, cli)
   const problems = []
   const frozen = Boolean(args['frozen-lockfile'])
   const lock = readLock(root, problems, frozen)
@@ -259,10 +261,11 @@ async function inspect(root, args, doctor, terminal) {
     }
   }
   const workflow = args.workflow ? setup(root, args, skills, problems) : undefined
+  const hooks = doctor ? discoverHooks(root) : undefined
   const blocked = problems.length > 0 || skills.some(s => s.issues.length)
   const version = digest(JSON.stringify([root, cli, lock.hash, skills, workflow, frozen, Boolean(args.offline)]))
   return {root, cli, mode: doctor ? 'doctor' : 'preview', offline: Boolean(args.offline), frozen, version,
-    lock: {path: lock.path, version: lock.version, hash: lock.hash}, skills, workflow, problems, blocked}
+    lock: {path: lock.path, version: lock.version, hash: lock.hash}, skills, workflow, hooks, problems, blocked}
 }
 
 function describe(problem) {
@@ -271,6 +274,11 @@ function describe(problem) {
 }
 
 export function showPreview(plan) {
+  if (plan.change) {
+    return [showHooks(plan.hooks), plan.change.action + ' · ' + plan.change.path,
+      plan.change.command, ...plan.problems.map(describe), plan.mode === 'apply' ? '处理完成，请复核 /hooks' : plan.version]
+      .filter(Boolean).join('\n')
+  }
   if (plan.mode === 'apply') return '安装完成 · 新增 ' + plan.installed.length + ' · 复用 ' +
     (plan.skills.length - plan.installed.length) + ' · ' + plan.lock.path +
     (plan.written?.length ? '\n写入 ' + plan.written.join(', ') : '')
@@ -306,6 +314,7 @@ export function showPreview(plan) {
     }
     for (const item of plan.workflow.current.pending) lines.push('待确认 ' + JSON.stringify(item))
   }
+  if (plan.hooks) lines.push(showHooks(plan.hooks))
   lines.push(...plan.problems.map(describe), '客户端实际加载版本未知')
   if (plan.blocked) lines.push('请先核对缺项和冲突，保留本地修改后重新预览')
   return lines.join('\n')
@@ -313,6 +322,12 @@ export function showPreview(plan) {
 
 export async function preview(root, command, args) {
   const doctor = command === 'doctor'
+  if (args.hooks) {
+    check(['codex', 'remove-codex'].includes(args.hooks) &&
+      Object.keys(args).every(key => ['hooks', 'root', 'json', 'yes', 'dry-run', 'version', 'offline'].includes(key)),
+      'USAGE', '请单独使用 init --hooks codex 或 remove-codex')
+    check(!args.yes || args['dry-run'] || args.version, 'MISSING_VERSION', '请先预览 Hook，再提供 --version')
+  }
   if (args['frozen-lockfile']) {
     check((args.offline || args.refresh) && !args.workflow && !args.preset && !args.skill && !args.source,
       'USAGE', '按锁恢复请单独使用 init --frozen-lockfile，选择 --offline 或 --refresh')
