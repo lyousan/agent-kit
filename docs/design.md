@@ -1,6 +1,6 @@
 # Json Skills（jsk）设计与交付计划
 
-2026-12-27 · 设计基线 v2 · `lyousan/agent-kit` · [实施进度](../.scratch/jsk-v0.1/wave-plan.md)
+2026-12-27 · 设计基线 v2 · `lyousan/agent-kit` · [实施进度](../.scratch/jsk-v0.2/wave-plan.md)
 
 **Json Skills（jsk）是一套由 Skills、脚本和可选 Hooks 组成的 Agent 流程约束套件。** 它让参与同一任务的 Agent 在并行工作、上下文压缩、中断和交接后，仍能查清用户授权了什么、谁在做什么、哪些结论已经确认、还有什么待核实、下一步允许做什么。
 
@@ -261,8 +261,10 @@ Runtime 是脚本按需调用的本地库。一个项目共用一份 SQLite，�
 | 开始或继续 | `accept`、`status`、`resume` | 首次接手、只读查询、恢复原 Run |
 | 留下结论 | `progress`、`block`、`complete` | 重要发现、无法推进或交付工作报告 |
 | 用户控制 | `control pause / resume / cancel` | 有来源的暂停、明确继续或取消 |
-| 多人协作 | `dispatch`、`propose`、`decide`、`handoff` | 派工、变更、裁决与转移协调权 |
-| 审查材料 | `review package` | 根据角色汇集固定候选与获准材料 |
+| 同票分工 | `board`、`dispatch`、`withdraw`、`close` | 看现场、预留、撤回、核对交回的候选 |
+| 多人协作 | `ask`、`answer`、`wait`、`revise` | 找到待答者、等候采纳、发起返修 |
+| 宿主与恢复 | `hosts`、`inspect`、`reconcile`、`reassign`、`handoff` | 定位宿主、核实原启动、换绑和交接 |
+| v0.3 审查材料 | `review package` | 根据角色汇集固定候选与获准材料 |
 
 `checkpoint summary / inspect` 用于只读调查，`checkpoint reconcile` 凭核实依据补原回执。会话绑定、底层步骤、版本比较、等待登记和收件项随上表操作完成。工作报告按需附候选和材料引用。常规路径由 Skill 直接引导，Agent 按需查看差异。
 
@@ -272,9 +274,13 @@ Runtime 是脚本按需调用的本地库。一个项目共用一份 SQLite，�
 
 ### 5.1 Agent 管理与 Orca 首期适配
 
-v0.2 首期以 Orca 为正式派工的运行环境。Coordinator 选择执行者，jsk 记录派工、授权和恢复依据，Orca 管理实际 Worker。抽象围绕启动、只读查询、投递、请求停止和回查原操作展开。具体命令、外部标识和结果解释属于适配器。手工传递工作包仍可用于无集成时的接手与恢复。详见[派工和修改权](runtime.md#dispatch)。
+v0.2 首期以 Orca 为正式派工的运行环境。Coordinator 选择执行者，jsk 记录派工、授权和恢复依据，Orca 管理实际 Worker。首期提供本机启动、工作包投递、只读查询和原请求核实。停写由参与者执行并回报。具体命令、外部标识和结果解释属于适配器。手工传递工作包仍可用于无集成时的接手与恢复。详见[派工和修改权](runtime.md#dispatch)。
 
-**Swarm Board 提案，待验证。** 复用 Insighter for Orca 的 Flow 和会话关联，在同一 Run 中展示成员、协作记录、待处理事项及恢复现场。Agent 通过 jsk 查询同一批获准记录，面板关闭后仍可工作。先验证只读视图和会话定位，再决定是否开放提问、裁决或控制。需要主 Agent 主动配合的交互，按具体环境的能力验证。
+**同一份派工现场提供两种交互。** 人通过 `/jsk-swarm board` 或 `jsk board` 先看控制状态、谁还需要停写、哪些候选需要核对，再看各步骤和修改路径。Agent 用 `board --json` 定位 Run、派工、版本、待停写成员及下一步，再从本工作树的 `status --json` 读取完整工作包。看板查询始终只读，接手凭据经指定渠道交付。见[执行规约](../skills/jsk-swarm/references/commands.md#dispatch)。
+
+**Insighter 对照。** 用 `jsk board --insighter FILE` 读取现有 CLI 导出的完整树。先核对派工，再看会话依据与观察时间。见[只读协议](../skills/jsk-swarm/references/commands.md#insighter-只读对照)。
+
+**图形看板提案。** 复用 Insighter for Orca 的 Flow 和会话关联，在同一 Run 中展示成员、协作记录、待处理事项及恢复现场。Agent 通过 jsk 查询同一批获准记录，面板关闭后仍可工作。先验证只读视图和会话定位，再决定是否开放提问、裁决或控制。需要主 Agent 主动配合的交互，按具体环境的能力验证。
 
 <a id="self-hosting"></a>
 
@@ -317,7 +323,7 @@ v0.2 首期以 Orca 为正式派工的运行环境。Coordinator 选择执行者
 
 ### 7.1 v0.1 实施顺序
 
-开工时从 [v0.1 开发计划与本地票据](../.scratch/jsk-v0.1/wave-plan.md) 选票。首轮自举、换版条件和各波次验收见该计划。
+当前从 [v0.2 开发计划](../.scratch/jsk-v0.2/wave-plan.md) 选票。首版从 [v0.1 开发计划与本地票据](../.scratch/jsk-v0.1/wave-plan.md) 选票。首轮自举、换版条件和各波次验收见该计划。
 
 1. 按第 6.1 节完成首次自举。用 Node ESM、内置 SQLite 和 `node --test` 验证单票认领、进展、阻塞、报告、暂停与恢复，允许无验收编号的单文件输入。
 2. 用固定版本的 `/jsk-swarm` 逐票开发剩余能力。直接接手 Matt `/to-spec`、`/to-tickets` 的产物，用本地票据和两仓脱敏 GitHub 资料验证任务图、前沿与歧义。

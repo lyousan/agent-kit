@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
-import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { readFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -241,4 +241,677 @@ test('a legacy insert cannot bypass an active scope and an older unscoped writer
   const busy = plan(main, 'a.md', 'docs').preview.busy
   assert.equal(busy.run, legacy.id)
   assert.equal(busy.occupied, '.')
+})
+
+function team(t, limit = 2) {
+  const {base, main, peer} = workspace(t)
+  const other = join(base, 'second')
+  git(main, 'worktree', 'add', '-q', '-b', 'second', other)
+  const options = ['--task', 'a.md', '--coordinate', String(limit)]
+  const {task} = ok(main, 'context', ...options)
+  const coordinator = ok(main, 'accept', ...options, '--version', task.version,
+    '--owner', 'A', '--stop', '等用户确认', '--source', '团队测试')
+  const bound = ['--binding', coordinator.binding]
+  function reserve(step = 'API', tree = peer, path = 'src', through = 1) {
+    return ['dispatch', ...bound, '--through', String(through), '--step', step, '--worker', 'W-' + step,
+      '--tree', tree, '--write', path, '--goal', '完成 ' + step]
+  }
+  return {base, main, peer, other, coordinator, bound, reserve, run: ['--run', coordinator.run.id]}
+}
+
+test('coordinator reserves one step, board is read-only and omits credentials and materials', async t => {
+  const {main, peer, other, coordinator, bound, reserve, run} = team(t)
+  assert.equal(coordinator.run.role, 'Coordinator')
+  assert.deepEqual(coordinator.run.write.targets, [])
+  assert.equal(invoke(main, 'checkpoint', 'comment', ...bound, '--source', 'test', '--message', 'x').error, 'COORDINATOR_ONLY')
+  const results = await race(...[1, 2].map(() => ({cwd: main, args: reserve()})))
+  const first = results.find(r => r.receipt && r.execute !== false)
+  const replay = results.find(r => r.execute === false)
+  assert.ok(first.receipt.dispatch)
+  assert.equal(first.receipt.dispatch, replay.receipt.dispatch)
+  const board = ok(peer, 'board')
+  assert.deepEqual(board, ok(other, 'board', ...run))
+  const [view] = board.runs
+  assert.equal(view.next, 'await_accept')
+  assert.equal(view.steps[0].state, 'reserved')
+  assert.equal(view.through, 2)
+  assert.doesNotMatch(JSON.stringify(board), /binding|materials|reports|团队测试/)
+  const text = execFileSync(process.execPath, [cli, 'board'], {cwd: peer, encoding: 'utf8'})
+  for (const word of ['W-API', '完成 API', '等用户确认', '尚未接手', 'src']) assert.ok(text.includes(word))
+  assert.equal(ok(peer, 'status').reservation.dispatch, first.receipt.dispatch)
+  assert.equal(plan(other, 'b.md', 'src/data').preview.busy.resource, 'path')
+  assert.equal(invoke(main, 'complete', ...bound, '--message', 'done', '--candidate', 'v1',
+    '--stopped', '--settled', 'ok').error, 'OPEN_DISPATCH')
+  ok(main, 'withdraw', ...bound, '--dispatch', first.receipt.dispatch, '--source', '撤回')
+  assert.equal(ok(main, ...reserve()).run.dispatches[0].state, 'cancelled')
+  assert.equal(ok(main, 'status').claims.length, 1)
+  assert.ok(ok(peer, ...plan(peer, 'b.md', 'src').args).binding)
+})
+
+test('dispatch rejects wrong project, stale views, step and scope conflicts, full capacity and pause', t => {
+  const {base, main, peer, other, reserve, run} = team(t)
+  assert.equal(invoke(main, ...reserve('x', base)).error, 'WRONG_PROJECT')
+  assert.equal(invoke(main, ...reserve('x', peer, 'a.md')).error, 'OCCUPIED')
+  ok(main, ...reserve())
+  assert.equal(invoke(main, ...reserve('B', other)).error, 'STALE_VIEW')
+  assert.equal(invoke(main, ...reserve('API', other, 'spec', 2)).error, 'STEP_BUSY')
+  assert.equal(invoke(main, ...reserve('B', other, 'SRC/sub', 2)).error, 'OCCUPIED')
+  assert.equal(invoke(main, ...reserve('C', peer, 'spec', 2)).error, 'OCCUPIED')
+  assert.equal(ok(main, 'status').claims.length, 2)
+  ok(main, ...reserve('B', other, 'spec', 2))
+  assert.equal(invoke(main, ...reserve('C', peer, 'test', 3)).error, 'LIMIT_REACHED')
+  ok(main, 'control', 'pause', ...run, '--source', '暂停')
+  assert.equal(invoke(main, ...reserve('C', peer, 'test', 4)).error, 'PAUSED')
+  assert.equal(ok(peer, 'board').runs[0].next, 'paused')
+  assert.equal(ok(main, 'status').claims.length, 3)
+})
+
+test('recovery retains reservations and cancellation releases only after settlement', t => {
+  const {main, peer, bound, reserve, run} = team(t)
+  ok(main, ...reserve())
+  const {confirm} = ok(main, 'resume', ...bound, '--through', '2')
+  assert.equal(invoke(main, ...reserve('B', peer, 'test', 3)).error, 'RECOVERY_REQUIRED')
+  ok(main, 'resume', ...bound, '--confirm', confirm)
+  ok(main, 'control', 'cancel', ...run, '--source', '取消')
+  assert.equal(ok(peer, 'status').claims.length, 2)
+  ok(main, 'progress', ...bound, '--message', '停写', '--stopped', '--settled', '已核对')
+  assert.deepEqual(ok(peer, 'board').runs, [])
+  assert.equal(ok(peer, 'board', ...run).runs[0].steps[0].state, 'cancelled')
+  assert.deepEqual(ok(main, 'status').claims, [])
+})
+
+function joinArgs(result, request) {
+  const step = result.run.dispatches.find(d => d.id === result.receipt.dispatch)
+  return ['accept', '--run', result.run.id, '--dispatch', step.id, '--invite', result.invite,
+    '--owner', step.owner, '--request', request]
+}
+
+function workerTeam(t) {
+  const group = team(t)
+  const {main, peer, other, reserve} = group
+  const first = ok(main, ...reserve())
+  const second = ok(main, ...reserve('UI', other, 'ui', 2))
+  const a = ok(peer, ...joinArgs(first, 'session1'))
+  const b = ok(other, ...joinArgs(second, 'session2'))
+  return {...group, first, second, a: ['--binding', a.binding], b: ['--binding', b.binding]}
+}
+
+test('worker invitation is directed, single-use, scoped to the correct tree and replayable by original request', async t => {
+  const {main, peer, other, reserve, bound} = team(t)
+  const first = ok(main, ...reserve())
+  const join = joinArgs(first, 'session1')
+  assert.equal(invoke(other, ...join).error, 'WRONG_ROOT')
+  assert.equal(invoke(peer, ...join.map(x => x === first.invite ? 'fake' : x)).error, 'WRONG_RECIPIENT')
+  assert.equal(invoke(peer, ...join.map(x => x === 'W-API' ? 'W-UI' : x)).error, 'WRONG_RECIPIENT')
+  const calls = [join, joinArgs(first, 'session2')].map(args => ({cwd: peer, args}))
+  const results = await race(...calls)
+  assert.equal(results.filter(r => r.error === 'NOT_RESERVED').length, 1)
+  const index = results.findIndex(r => r.binding)
+  const accepted = results[index]
+  const retry = ok(peer, ...calls[index].args)
+  assert.equal(retry.binding, accepted.binding)
+  assert.equal(retry.execute, false)
+  assert.equal(retry.run.role, 'Worker')
+  assert.equal(retry.run.stop, '等用户确认')
+  assert.equal(retry.run.scope, 'src')
+  assert.equal(ok(peer, 'status').run.dispatch, first.receipt.dispatch)
+  assert.equal(ok(main, ...reserve()).invite, undefined)
+  assert.equal(invoke(main, 'withdraw', ...bound, '--dispatch', first.receipt.dispatch, '--source', '迟到').error, 'NOT_RESERVED')
+  for (const view of [ok(main, 'status'), ok(peer, 'status'), ok(other, 'board')]) {
+    for (const secret of [accepted.binding, first.binding, first.invite]) assert.ok(!JSON.stringify(view).includes(secret))
+  }
+  git(peer, 'switch', '-qc', 'changed')
+  assert.equal(invoke(peer, 'progress', '--binding', accepted.binding, '--message', 'changed').error, 'CLAIM_CHANGED')
+})
+
+test('unrelated worker progress permits confirmation, pause from worker revokes it, resume needs fresh acknowledgement', t => {
+  const {main, peer, other, run, a, b} = workerTeam(t)
+  const {confirm} = ok(peer, 'resume', ...a, '--through', '5')
+  ok(other, 'progress', ...b, '--message', 'UI进展')
+  ok(peer, 'resume', ...a, '--confirm', confirm)
+  const second = ok(peer, 'resume', ...a, '--through', '8')
+  ok(other, 'control', 'pause', ...run, '--source', '用户指令')
+  assert.equal(invoke(peer, 'resume', ...a, '--confirm', second.confirm).error, 'STALE_CONFIRMATION')
+  assert.equal(invoke(other, 'progress', ...b, '--message', '暂停后').error, 'RECOVERY_REQUIRED')
+  ok(other, 'progress', ...b, '--message', '已停', '--stopped')
+  const [view] = ok(main, 'board').runs
+  assert.deepEqual(view.steps.map(d => d.next), ['stop', 'stopped'])
+  assert.deepEqual(view.awaitingStop, [view.steps[0].id])
+  assert.equal(view.steps[1].summary, '已停')
+  const text = execFileSync(process.execPath, [cli, 'board'], {cwd: main, encoding: 'utf8'})
+  assert.match(text, /已暂停.*核实停写/)
+  assert.match(text, /待确认停写 W-API/)
+  assert.doesNotMatch(text, /UI进展/)
+  ok(main, 'control', 'resume', ...run, '--source', '授权', '--pause', '1')
+  assert.equal(invoke(other, 'progress', ...b, '--message', '直接继续').error, 'RECOVERY_REQUIRED')
+  const retry = ok(other, 'resume', ...b, '--through', '12')
+  ok(other, 'resume', ...b, '--confirm', retry.confirm)
+  assert.equal(ok(other, 'progress', ...b, '--message', '重新继续').run.needsRecovery, false)
+})
+
+test('worker returns candidate once, coordinator checks it before releasing the original scope', t => {
+  const {main, peer, other, first, second, a, b, bound} = workerTeam(t)
+  for (const [cwd, worker, assigned] of [[peer, a, first], [other, b, second]]) {
+    const args = ['complete', ...worker, '--candidate', 'v1', '--stopped', '--settled', 'done',
+      '--message', '交回', '--evidence', '验证通过']
+    const reported = ok(cwd, ...args)
+    assert.equal(reported.binding, undefined)
+    assert.equal(reported.run.phase, 'reported')
+    assert.equal(ok(main, 'board').runs[0].next, 'review')
+    assert.equal(invoke(cwd, 'progress', ...worker, '--message', '迟到').error, 'STALE_BINDING')
+    const close = ['close', ...bound, '--dispatch', assigned.receipt.dispatch, '--evidence', '已核对', '--candidate']
+    assert.equal(invoke(main, ...close, 'old').error, 'VERIFY_RESULT')
+    ok(main, ...close, 'v1')
+    const replay = ok(cwd, ...args)
+    assert.equal(replay.execute, false)
+    assert.equal(replay.binding, undefined)
+    assert.equal(replay.run.phase, 'closed')
+  }
+  ok(main, 'complete', ...bound, '--candidate', 'both', '--message', '完成', '--settled', 'ok', '--stopped')
+  assert.deepEqual(ok(peer, 'status').claims, [])
+})
+
+test('withdrawn invitation stays invalid, cancellation keeps live workers until each settles', t => {
+  const {main, peer, bound, run, reserve} = team(t)
+  const first = ok(main, ...reserve())
+  ok(main, 'withdraw', ...bound, '--dispatch', first.receipt.dispatch, '--source', '换人')
+  assert.equal(invoke(peer, ...joinArgs(first, 'old')).error, 'NOT_RESERVED')
+  const next = ok(main, ...reserve('API', peer, 'src', 3))
+  const worker = ok(peer, ...joinArgs(next, 'new'))
+  ok(peer, 'control', 'cancel', ...run, '--source', '取消')
+  const stop = ['progress', ...bound, '--message', '确认', '--stopped', '--settled', '核清']
+  assert.equal(invoke(main, ...stop).error, 'OPEN_DISPATCH')
+  assert.equal(ok(main, 'status').claims.length, 2)
+  ok(peer, 'progress', '--binding', worker.binding, '--message', '取消', '--stopped', '--settled', '核清')
+  ok(main, ...stop)
+  assert.deepEqual(ok(main, 'status').claims, [])
+})
+
+test('coordinator reads while workers progress, common decisions invalidate only affected confirmation', t => {
+  const {main, peer, other, bound, a, b} = workerTeam(t)
+  const first = ok(main, 'resume', ...bound, '--through', '5')
+  ok(other, 'progress', ...b, '--message', '独立开发')
+  ok(main, 'resume', ...bound, '--confirm', first.confirm)
+  const current = ok(peer, 'resume', ...a, '--through', '5')
+  ok(main, 'progress', ...bound, '--constraint', '范围收窄', '--source', '用户', '--message', '更新约束')
+  assert.equal(invoke(peer, 'resume', ...a, '--confirm', current.confirm).error, 'STALE_CONFIRMATION')
+  assert.equal(invoke(other, 'progress', ...b, '--message', '继续').error, 'RECOVERY_REQUIRED')
+  const retry = ok(peer, 'resume', ...a, '--through', '9')
+  assert.equal(retry.run.sharedDecisions.at(-1).constraint, '范围收窄')
+  ok(peer, 'resume', ...a, '--confirm', retry.confirm)
+  assert.equal(ok(peer, 'progress', ...a, '--message', '已读').run.needsRecovery, false)
+})
+
+test('legacy release cannot drop live dispatches even during cancellation', t => {
+  const {main, coordinator, run} = workerTeam(t)
+  ok(main, 'control', 'cancel', ...run, '--source', '用户')
+  const db = new DatabaseSync(coordinator.database)
+  try {
+    assert.throws(() => db.prepare('UPDATE runs SET held=0 WHERE id=?').run(coordinator.run.id), /OPEN_DISPATCH/)
+  } finally {
+    db.close()
+  }
+  assert.equal(ok(main, 'status').claims.length, 3)
+})
+
+function orcaFixture(t) {
+  const group = team(t)
+  const {base, peer} = group
+  const script = join(base, 'host.mjs')
+  const log = join(base, 'calls')
+  const previous = process.env.ORCA_CLI_COMMAND
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = previous
+  })
+  process.env.ORCA_CLI_COMMAND = script
+  writeFileSync(script, `#!/usr/bin/env node
+import {appendFileSync,readFileSync,existsSync} from 'node:fs'
+const args = process.argv.slice(2)
+const cmd = args[1]
+if (!args.includes('local')) process.exit(2)
+const log = ${JSON.stringify(log)}
+appendFileSync(log,cmd+'\\n')
+const root = ${JSON.stringify(peer)}
+let result
+if(cmd==='installed') result={agents:[{id:'codex'}]}
+if(cmd==='show') result={worktree:{id:'tree',path:root,identity:{key:'wt'},hostId:'local'}}
+if(cmd==='worker-start'){
+  if(!readFileSync(0,'utf8').includes('--invite')) process.exit(2)
+  if(existsSync(log+'.crash')) process.kill(process.ppid, 'SIGKILL')
+  if(existsSync(log+'.lost')) process.exit(1)
+  if(existsSync(log+'.timeout')){console.log(JSON.stringify({ok:false,error:{requestId:'Q'}}));process.exit(0)}
+  result={runId:'R',taskId:'T',dispatchId:'D',mutation:{requestId:'Q'},effects:[
+    {kind:'worktree',id:'tree'},{kind:'terminal',role:'agent',action:'created',sessionId:'S'},
+    {kind:'dispatch_input',state:'accepted'}]}
+}
+if(cmd==='request-show'){
+  const state=readFileSync(log+'.state','utf8')
+  const receipt={runId:'R',taskId:'T',dispatchId:'D',mutation:{requestId:'Q'},effects:[
+    {kind:'worktree',id:'tree'},{kind:'terminal',role:'agent',action:'created',sessionId:'S'},
+    {kind:'dispatch_input',state:'accepted'}]}
+  result={state,requestId:'Q',method:'orchestration.workerStart',receipt}
+}
+if(cmd==='worker-show') result={dispatch:{id:'D',taskId:'T',runId:'R'},worker:{worktreeId:'tree',state:'ready'}}
+console.log(JSON.stringify({ok:true,_meta:{runtimeId:'host'},result}))
+`,{mode:0o755})
+  return {...group, log, start: [...group.reserve(), '--orca', 'codex']}
+}
+
+test('Orca separates native start, delivery, local acceptance and read-only inspection', async t => {
+  const {main, peer, start, log, run} = orcaFixture(t)
+  const calls = await race(...[0, 1].map(() => ({cwd: main, args: start})))
+  const fresh = calls.find(row => row.execute !== false)
+  assert.ok(fresh.receipt)
+  assert.equal(calls.filter(row => row.execute === false).length, 1)
+  const {steps: [step]} = ok(main, 'board').runs[0]
+  assert.equal(step.state, 'reserved')
+  assert.equal(step.host.delivered, true)
+  assert.equal(step.host.launched, true)
+  assert.equal(step.host.requestId, 'Q')
+  assert.equal(step.host.sessionId, 'S')
+  assert.equal(ok(peer, 'inspect', ...run, '--dispatch', step.id).exact, true)
+  assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /send/)
+})
+
+test('unknown external effect retains reservation across replay and cancellation', t => {
+  const {main, start, log, run, bound} = orcaFixture(t)
+  writeFileSync(log + '.lost', '')
+  const result = ok(main, ...start)
+  assert.equal(result.run.dispatches[0].host.state, 'uncertain')
+  assert.equal(ok(main, ...start).execute, false)
+  assert.equal(invoke(main, 'withdraw', ...bound, '--dispatch', result.receipt.dispatch, '--source', 'x').error, 'OPERATION_PENDING')
+  ok(main, 'control', 'cancel', ...run, '--source', '撤回')
+  assert.equal(invoke(main, 'progress', ...bound, '--stopped', '--message', 'test', '--settled', 'done').error, 'OPERATION_PENDING')
+  assert.equal(ok(main, 'status').claims.length, 2)
+  assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+})
+
+test('lost response: pending and absent retain the claim, exact receipt is restored without any relaunch', t => {
+  const {main, start, log, bound, run} = orcaFixture(t)
+  writeFileSync(log + '.timeout', '')
+  const d = ok(main, ...start).receipt.dispatch
+  const op = ['--dispatch', d]
+  assert.equal(ok(main, 'board').runs[0].next, 'verify_launch')
+  for (const state of ['pending', 'absent']) {
+    writeFileSync(log + '.state', state)
+    assert.equal(ok(main, 'inspect', ...run, ...op).state, state)
+    assert.equal(invoke(main, 'reconcile', ...bound, ...op).error, 'OPERATION_PENDING')
+    assert.equal(ok(main, 'status').claims.length, 2)
+  }
+  writeFileSync(log + '.state', 'completed')
+  assert.equal(ok(main, 'reconcile', ...bound, ...op).run.dispatches[0].host.dispatchId, 'D')
+  assert.equal(ok(main, 'reconcile', ...bound, ...op).execute, false)
+  assert.equal(ok(main, ...start).execute, false)
+  assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+})
+
+test('missing request id requires explicit stop evidence before withdrawal', t => {
+  const {main, start, log, bound, run} = orcaFixture(t)
+  writeFileSync(log + '.lost', '')
+  const op = ['--dispatch', ok(main, ...start).receipt.dispatch]
+  assert.equal(ok(main, 'inspect', ...run, ...op).state, 'missing')
+  assert.equal(invoke(main, 'reconcile', ...bound, ...op, '--stopped').error, 'OPERATION_PENDING')
+  ok(main, 'reconcile', ...bound, ...op, '--stopped', '--evidence', '已确认替身退出，无工作进程')
+  ok(main, 'withdraw', ...bound, ...op, '--source', '已核实')
+  assert.equal(ok(main, 'status').claims.length, 1)
+})
+
+test('Orca mutation reached host before coordinator SIGKILL, two retries never create a second worker', t => {
+  const {main, start, log} = orcaFixture(t)
+  writeFileSync(log + '.crash', '')
+  const launcher = spawnSync(process.execPath, [cli, ...start, '--json'], {cwd: main})
+  assert.equal(launcher.signal, 'SIGKILL')
+  rmSync(log + '.crash')
+  for (let retry = 0; retry < 2; retry++) {
+    const replay = ok(main, ...start)
+    assert.equal(replay.execute, false)
+    assert.equal(replay.run.dispatches[0].host.state, 'uncertain')
+    assert.equal(ok(main, 'board').runs[0].steps.length, 1)
+  }
+  assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+})
+
+test('isolated worker is replaced in place, old grant cannot advance, receiver must recover', t => {
+  const {main, peer, other, bound, first, a, b} = workerTeam(t)
+  const args = ['reassign', ...bound, '--dispatch', first.receipt.dispatch, '--worker', 'new',
+    '--source', '授权', '--evidence', '旧进程隔离']
+  const old = joinArgs(first, 'session1')
+  ok(peer, 'progress', ...a, '--message', '已完成接口', '--todo', '补验', '--pending', '写入待核实')
+  assert.equal(invoke(main, ...args, '--through', '6').error, 'WRITER_UNKNOWN')
+  assert.equal(invoke(main, ...args, '--through', '6', '--isolated').error, 'OPERATION_PENDING')
+  ok(peer, 'progress', ...a, '--message', '核清', '--settled', '已核实', '--stopped')
+  const reissue = [...args, '--through', '7', '--isolated']
+  const changed = ok(main, ...reissue)
+  assert.ok(changed.invite && changed.invite !== first.invite)
+  assert.equal(ok(main, ...reissue).execute, false)
+  assert.equal(invoke(peer, ...old).error, 'STALE_BINDING')
+  assert.equal(invoke(peer, 'progress', ...a, '--message', '迟到').error, 'STALE_BINDING')
+  const next = ok(peer, ...joinArgs(changed, 'session3'))
+  assert.equal(next.run.todo, '补验')
+  assert.equal(next.run.generation, 2)
+  assert.ok(next.run.needsRecovery)
+  const receiver = ['--binding', next.binding]
+  assert.equal(invoke(peer, 'progress', ...receiver, '--message', '跳步').error, 'RECOVERY_REQUIRED')
+  const {confirm} = ok(peer, 'resume', ...receiver, '--through', '9')
+  ok(other, 'progress', ...b, '--message', '无关消息')
+  ok(peer, 'resume', ...receiver, '--confirm', confirm)
+  ok(peer, 'progress', ...receiver, '--message', '继续')
+  const delta = ok(peer, 'status', '--since', '10')
+  assert.deepEqual(delta.reports.map(r => r.message), ['继续'])
+  assert.equal(delta.through, 13)
+  assert.equal(ok(main, 'status').claims.length, 3)
+})
+
+test('direct questions assign responsibility, other workers and board omit the text', t => {
+  const {main, peer, other, a, b, bound} = workerTeam(t)
+  const asked = ok(peer, 'ask', ...a, '--message', '采用哪个接口？')
+  const q = asked.run.questions[0]
+  assert.equal(ok(main, 'board').runs[0].next, 'answer')
+  assert.doesNotMatch(JSON.stringify(ok(main, 'board')), /采用哪个/)
+  assert.deepEqual(ok(other, 'status').run.questions, [])
+  assert.equal(invoke(other, 'answer', ...b, '--reply', q.id, '--message', 'x').error, 'WRONG_RECIPIENT')
+  assert.equal(invoke(peer, 'complete', ...a, '--message', '假定已答', '--stopped', '--settled', 'x',
+    '--evidence', 'x', '--candidate', 'v1').error, 'ANSWER_PENDING')
+  const args = ['answer', ...bound, '--reply', q.id, '--message', '沿用原接口']
+  ok(main, ...args)
+  assert.equal(ok(main, ...args).execute, false)
+  assert.equal(ok(peer, 'status', '--since', '6').questions[0].answer, '沿用原接口')
+  assert.equal(ok(main, 'status').run.contextRev, 1)
+})
+
+test('waits handle early delivery, revision, stale results, cycles and single consumption', t => {
+  const {main, peer, other, bound, reserve, first, second, a, b} = workerTeam(t)
+  const wait = (step, after, n) => ['wait', ...bound, '--step', step, '--after', after, '--through', String(n)]
+  function deliver(cwd, binding, version) {
+    return ok(cwd, 'complete', ...binding, '--message', '提交', '--candidate', version,
+      '--stopped', '--settled', 'ok', '--evidence', version)
+  }
+  function close(item, version) {
+    return ['close', ...bound, '--dispatch', item.receipt.dispatch, '--candidate', version, '--evidence', version]
+  }
+  deliver(other, b, 'ui')
+  ok(main, ...close(second, 'ui'))
+  const waiting = ok(main, ...wait('merge', 'API,UI', 7))
+  assert.deepEqual(waiting.run.waits[0].missing, ['API'])
+  assert.equal(invoke(main, ...wait('cycle', 'cycle', 8)).error, 'CYCLE')
+  assert.equal(invoke(main, ...reserve('merge', other, 'merge', 8)).error, 'WAITING')
+  deliver(peer, a, 'old')
+  const revision = ok(main, 'revise', ...bound, '--through', '9', '--dispatch', first.receipt.dispatch,
+    '--candidate', 'old', '--evidence', '缺回归')
+  assert.equal(invoke(main, ...close(first, 'old')).error, 'VERIFY_RESULT')
+  const revised = ok(peer, ...joinArgs(revision, 'new-round'))
+  assert.equal(revised.run.feedback, '缺回归')
+  deliver(peer, ['--binding', revised.binding], 'fixed')
+  const accepted = ok(main, ...close(revision, 'fixed'))
+  assert.equal(accepted.run.waits[0].readyAt, 13)
+  assert.deepEqual(accepted.run.waits[0].results.map(r => r.candidate), ['fixed', 'ui'])
+  assert.equal(ok(main, ...close(revision, 'fixed')).execute, false)
+  const args = reserve('merge', other, 'merge', 13)
+  const selected = ok(main, ...args)
+  assert.equal(selected.run.waits[0].consumedBy, selected.receipt.dispatch)
+  assert.equal(ok(main, ...args).execute, false)
+  assert.equal(selected.run.dispatches.length, 4)
+})
+
+test('cross-ticket dispatch checks scope, current frontier, ticket ownership and source version', t => {
+  const {main, peer} = workspace(t)
+  mkdirSync(join(main, 'issues'))
+  writeFileSync(join(main, 'spec.md'), '# 图')
+  for (const id of ['01','02','03','04']) {
+    const deps = id === '03' ? '01, 02' : 'None'
+    writeFileSync(join(main, 'issues', id + '.md'), '# ' + id + ': 实施\nWhat to build: 工作\nStatus: ready-for-agent\nBlocked by: ' + deps + '\n- [ ] 完成')
+  }
+  const common = ['--only', '01,02,03', '--coordinate', '2']
+  const target = id => ['--task', 'issues/' + id + '.md']
+  const preview = id => ok(main, 'context', ...target(id), ...common).task.version
+  const teamRun = ok(main, 'accept', ...target('01'), ...common, '--version', preview('01'),
+    '--owner', 'A', '--source', '授权', '--stop', '结束')
+  const dispatch = id => ['dispatch', '--binding', teamRun.binding, '--step', 'work', '--tree', peer,
+    '--worker', 'W', '--write', 'src', '--goal', '实现', '--through', '1', ...target(id), '--version', preview(id)]
+  for (const id of ['03', '04']) assert.equal(invoke(main, ...dispatch(id)).error, 'NOT_READY')
+  const selected = ok(main, ...dispatch('02'))
+  assert.equal(ok(main, 'context', ...target('02'), ...common).tickets[0].reasons[0].resource, 'ticket')
+  const joined = ok(peer, ...joinArgs(selected, 'worker'))
+  assert.equal(joined.run.task.file, 'issues/02.md')
+  writeFileSync(join(main, 'issues/02.md'), '# 变化')
+  assert.equal(invoke(peer, 'progress', '--binding', joined.binding, '--message', 'test').error, 'TASK_CHANGED')
+})
+
+test('handoff: concurrent claim, worker pause, changed cursor, replay and fencing of former coordinator', async t => {
+  const {main, peer, other, bound, run, a, b, reserve} = workerTeam(t)
+  const source = ['--source', '交接演练']
+  const prepared = ok(main, 'handoff', 'prepare', ...bound, '--through', '5', ...source)
+  const handoff = ['--handoff', prepared.run.handoff.id, ...source]
+  const attempts = ['B','C'].map(owner => ({cwd: main, args: ['handoff','claim',...run,...handoff,
+    '--through','6','--owner',owner,'--request','unique-' + owner]}))
+  const results = await race(...attempts)
+  const claimed = results.find(r => r.claim)
+  assert.equal(results.filter(r => r.claim).length, 1)
+  assert.ok(!claimed.binding)
+  assert.ok(!JSON.stringify(ok(main, 'board')).includes(claimed.claim))
+  assert.equal(invoke(main, ...reserve('x', peer, 'x', 7)).error, 'HANDOFF_FROZEN')
+  ok(other, 'control', 'pause', ...run, ...source)
+  const confirm = ['handoff','confirm',...run,...handoff,'--claim',claimed.claim,'--through']
+  assert.equal(invoke(main, ...confirm, '8').error, 'PAUSED')
+  ok(other, 'progress', ...b, '--message', '已停', '--stopped')
+  ok(peer, 'progress', ...a, '--message', '已停', '--stopped')
+  ok(main, 'control', 'resume', ...run, '--pause', '1', '--source', '允许继续')
+  assert.equal(invoke(main, ...confirm, '7').error, 'STALE_VIEW')
+  const next = ok(main, ...confirm, '11')
+  assert.equal(next.run.generation, 2)
+  assert.equal(next.run.owner, claimed.run.handoff.owner)
+  assert.deepEqual(next.run.dispatches.map(d => d.generation), [1,1])
+  assert.equal(ok(main, ...confirm, '11').execute, false)
+  assert.equal(invoke(main, 'progress', ...bound, '--message', '旧协调者').error, 'STALE_BINDING')
+  assert.ok(ok(peer, 'resume', ...a, '--through', '12').confirm)
+})
+
+test('handoff recovery requires exit evidence, replacement of lost claimant stays frozen', t => {
+  const {main, run, bound} = team(t)
+  const prepare = ['handoff', 'prepare', ...run, '--source', '恢复', '--through', '1']
+  assert.equal(invoke(main, ...prepare, '--evidence', '未知').error, 'WRITER_UNKNOWN')
+  const first = ok(main, ...prepare, '--stopped', '--evidence', '原进程退出')
+  const id = ['--handoff', first.run.handoff.id]
+  const claim = ok(main, 'handoff', 'claim', ...id, ...run, '--through', '2', '--owner', 'B',
+    '--request', 'claim-b', '--source', '授权')
+  const replaced = ok(main, 'handoff', 'prepare', ...run, ...id, '--through', '3', '--source', '接替',
+    '--isolated', '--evidence', '已隔离 B')
+  assert.notEqual(replaced.run.handoff.id, first.run.handoff.id)
+  assert.equal(invoke(main, 'handoff', 'confirm', ...id, ...run, '--through', '4', '--source', '迟到',
+    '--claim', claim.claim).error, 'STALE_HANDOFF')
+  assert.equal(invoke(main, 'complete', ...bound, '--message', '旧交还', '--candidate', 'v1').error, 'HANDOFF_FROZEN')
+})
+
+test('handoff cancel rotates binding, unclaimed preparation retains pause', t => {
+  const {main, run, bound} = team(t)
+  const prepared = ok(main, 'handoff', 'prepare', ...bound, '--through', '1', '--source', '交接')
+  ok(main, 'control', 'pause', ...run, '--source', '暂停')
+  const next = ok(main, 'handoff', 'cancel', ...bound, '--through', '3', '--source', '撤销',
+    '--handoff', prepared.run.handoff.id)
+  assert.equal(next.run.state, 'paused')
+  assert.equal(next.run.generation, 2)
+  assert.notEqual(next.binding, bound[1])
+})
+
+test('handoff after coordinator exit during recovery can reconcile a missing launch receipt under pause', t => {
+  const {main, start, log, bound, run} = orcaFixture(t)
+  writeFileSync(log + '.lost', '')
+  const launched = ok(main, ...start)
+  const dispatch = ['--dispatch', launched.receipt.dispatch]
+  const source = ['--source', '恢复演练']
+  const recovery = ok(main, 'resume', ...bound, '--through', String(launched.run.through))
+  ok(main, 'control', 'pause', ...run, ...source)
+  const prepare = ok(main, 'handoff', 'prepare', ...run, '--through', String(recovery.run.through + 1),
+    ...source, '--stopped', '--evidence', '原进程已退出')
+  const handoff = [...run, ...source, '--handoff', prepare.run.handoff.id]
+  const claim = ok(main, 'handoff', 'claim', ...handoff, '--owner', 'B', '--request', 'B',
+    '--through', String(prepare.run.through))
+  const clear = ['reconcile', ...run, ...dispatch, '--stopped', '--evidence', '核实替身无在途', '--claim']
+  assert.equal(invoke(main, ...clear, 'wrong').error, 'STALE_BINDING')
+  const cleared = ok(main, ...clear, claim.claim)
+  assert.ok(!cleared.binding)
+  assert.equal(cleared.run.state, 'paused')
+  const active = ok(main, 'control', 'resume', ...run, '--pause', '1', ...source)
+  const next = ok(main, 'handoff', 'confirm', ...handoff, '--claim', claim.claim, '--through', String(active.run.through))
+  assert.equal(next.run.owner, 'B')
+  ok(main, 'withdraw', '--binding', next.binding, ...dispatch, ...source)
+})
+
+test('Insighter board reopens offline, separates session inference from dispatch identity and never wakes', t => {
+  const {main, peer, start, log, run} = orcaFixture(t)
+  ok(main, ...start)
+  const original = ok(main, 'board')
+  const before = readFileSync(log, 'utf8')
+  const node = {kind: 'dispatch', children: [], workspacePath: peer, sessionId: 'provider', tokens: 321,
+    title: 'private-title', confidence: 'inferred', linkEvidence: {
+      runRecord: {runId: 'R', taskId: 'T', dispatchId: 'D', assigneeOrcaSessionId: 'S'},
+      identityEvidence: {status: 'inferred', confidence: 'inferred'}
+    }}
+  const graph = {generatedAt: 12345, run: {source: 'orca', runId: 'R'}, tree: {kind: 'run', children: [node]}}
+  const args = ['board', ...run, '--insighter', 'export.json']
+  const compare = () => {
+    writeFileSync(join(peer, 'export.json'), JSON.stringify(graph))
+    const board = ok(peer, ...args)
+    assert.equal(board.boardVersion, 1)
+    assert.equal(board.instance, original.instance)
+    assert.doesNotMatch(JSON.stringify(board), /private-title|binding|invite|selector/)
+    return board.runs[0].steps[0].insighter
+  }
+  assert.deepEqual(compare(), {at: 12345, dispatch: 'exact', session: 'inferred', providerSessionId: 'provider'})
+  assert.match(execFileSync(process.execPath, [cli, ...args], {cwd: peer, encoding: 'utf8'}), /推测会话/)
+  node.confidence = 'exact'
+  node.linkEvidence.identityEvidence = {status: 'bound_exact', confidence: 'exact'}
+  assert.equal(compare().tokens, 321)
+  node.linkEvidence.runRecord.assigneeOrcaSessionId = 'other'
+  assert.equal(compare().dispatch, 'conflict')
+  node.linkEvidence.runRecord.assigneeOrcaSessionId = 'S'
+  graph.tree.children.push(node)
+  assert.equal(compare().dispatch, 'conflict')
+  graph.run.runId = 'other'
+  assert.equal(compare().dispatch, 'unlinked')
+  writeFileSync(join(peer, 'export.json'), '{')
+  assert.equal(invoke(peer, ...args).error, 'INVALID_GRAPH')
+  assert.deepEqual(ok(peer, 'board'), original)
+  assert.equal(readFileSync(log, 'utf8'), before)
+})
+
+test('R07 coordinator and first writer die, pause fences both grants until takeover and one integration', t => {
+  const {main, peer, other, run, bound, a, b, first, second} = workerTeam(t)
+  const source = ['--source', 'R07 演练']
+  function dieAfter(root, args) {
+    const script = `
+      import {execFileSync} from 'node:child_process'
+      execFileSync(process.execPath, process.argv.slice(1))
+      process.kill(process.pid, 'SIGKILL')
+    `
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, cli, ...args, '--json'], {cwd: root})
+    assert.equal(result.signal, 'SIGKILL', result.stderr.toString())
+  }
+  const cursor = () => ['--through', String(ok(main, 'status').run.through)]
+  dieAfter(main, ['wait', ...bound, '--step', '03', '--after', 'API,UI', ...cursor()])
+  dieAfter(peer, ['progress', ...a, '--candidate', 'C1', '--message', '原始候选'])
+  const prepared = ok(main, 'handoff', 'prepare', ...run, ...source, ...cursor(), '--stopped', '--evidence', 'A 已退出')
+  const h = [...run, '--handoff', prepared.run.handoff.id, ...source]
+  const receiver = ok(main, 'handoff', 'claim', ...h, '--owner', 'B', '--request', 'R7-B', ...cursor())
+  ok(other, 'control', 'pause', ...run, ...source)
+  ok(other, 'progress', ...b, '--stopped', '--message', 'W2 暂停')
+  assert.equal(ok(main, 'status').claims.length, 3)
+  const paused = ok(main, 'board').runs[0]
+  assert.deepEqual(paused.awaitingStop, [first.receipt.dispatch])
+  assert.deepEqual(paused.waits[0].missing, ['API', 'UI'])
+  ok(main, 'control', 'resume', ...run, '--pause', '1', ...source)
+  const confirm = ['handoff', 'confirm', ...h, '--claim', receiver.claim, ...cursor()]
+  const next = ['--binding', ok(main, ...confirm).binding]
+  assert.equal(ok(main, ...confirm).execute, false)
+  assert.equal(invoke(main, 'progress', ...bound, '--message', 'A').error, 'STALE_BINDING')
+  const replacement = ok(main, 'reassign', ...next, ...cursor(), ...source, '--dispatch', first.receipt.dispatch,
+    '--stopped', '--worker', 'W1-next', '--evidence', 'SIGKILL 已确认')
+  const accepted = ok(peer, ...joinArgs(replacement, 'new-writer'))
+  assert.equal(accepted.run.candidate, 'C1')
+  assert.equal(invoke(peer, 'progress', ...a, '--message', '迟到').error, 'STALE_BINDING')
+  for (const [root, worker, candidate, dispatch] of [
+    [peer, ['--binding', accepted.binding], 'C1', first.receipt.dispatch],
+    [other, b, 'C2', second.receipt.dispatch]
+  ]) {
+    const resume = ok(root, 'resume', ...worker, ...cursor())
+    const ack = ['resume', ...worker, '--confirm', resume.confirm]
+    ok(root, ...ack)
+    assert.equal(ok(root, ...ack).execute, false)
+    ok(root, 'complete', ...worker, '--message', '完成', '--settled', '核清', '--stopped',
+      '--evidence', '核实', '--candidate', candidate)
+    const close = ['close', ...next, '--dispatch', dispatch, '--candidate', candidate, '--evidence', '通过']
+    const closed = ok(main, ...close)
+    assert.equal(ok(main, ...close).execute, false)
+    if (candidate === 'C1') {
+      assert.deepEqual(closed.run.waits[0].missing, ['UI'])
+      const text = execFileSync(process.execPath, [cli, 'board'], {cwd: main, encoding: 'utf8'})
+      assert.match(text, /03 · 等待 UI · 已采纳 API/)
+    }
+  }
+  const integrate = ['dispatch', ...next, ...cursor(), '--step', '03', '--worker', 'merge', '--tree', peer,
+    '--write', 'output', '--goal', '核对结果']
+  const result = ok(main, ...integrate)
+  assert.equal(result.run.waits[0].consumedBy, result.receipt.dispatch)
+  assert.deepEqual(result.run.dispatches.map(s => s.generation), [2, 1, undefined])
+  assert.equal(ok(main, ...integrate).execute, false)
+  assert.equal(ok(main, 'board').runs[0].steps.length, 3)
+})
+
+test('R14 missing worker tree preserves the report and blocks adoption until restored', t => {
+  const {main, peer, first, bound, a} = workerTeam(t)
+  ok(peer, 'complete', ...a, '--candidate', 'C1', '--evidence', '核对', '--message', '完成', '--stopped', '--settled', '核清')
+  rmSync(peer, {recursive: true})
+  const close = ['close', ...bound, '--dispatch', first.receipt.dispatch, '--candidate', 'C1', '--evidence', '核对']
+  assert.equal(invoke(main, ...close).error, 'WORKTREE_MISSING')
+  const snapshot = ok(main, 'status')
+  assert.equal(snapshot.claims.length, 3)
+  assert.equal(snapshot.run.dispatches[0].candidate, 'C1')
+  assert.equal(snapshot.run.dispatches[0].state, 'reported')
+})
+
+test('R16 two observers of the same lost receipt can record the effect only once', async t => {
+  const {main, start, log, bound} = orcaFixture(t)
+  writeFileSync(log + '.timeout', '')
+  writeFileSync(log + '.state', 'completed')
+  const reservation = ok(main, ...start)
+  const args = ['reconcile', ...bound, '--dispatch', reservation.receipt.dispatch]
+  const result = await race(...['one', 'two'].map(id => ({cwd: main, args: [...args, '--request', id]})))
+  assert.equal(result.filter(r => r.receipt).length, 1)
+  assert.equal(result.find(r => r.error).error, 'STALE_VIEW')
+  assert.equal(ok(main, 'status').run.through, reservation.run.through + 1)
+  assert.equal(readFileSync(log, 'utf8').split('worker-start').length, 2)
+})
+
+test('handoff preserves exactly the directed package already in transit', t => {
+  const {main, peer, run, bound, reserve} = team(t)
+  const delivery = ok(main, ...reserve())
+  const source = ['--source', '交接']
+  const prepared = ok(main, 'handoff', 'prepare', ...bound, ...source, '--through', '2')
+  const h = [...run, ...source, '--handoff', prepared.run.handoff.id]
+  const claim = ok(main, 'handoff', 'claim', ...h, '--through', '3', '--owner', 'B', '--request', 'B')
+  ok(main, 'handoff', 'confirm', ...h, '--through', '4', '--claim', claim.claim)
+  const worker = ok(peer, ...joinArgs(delivery, 'in-flight'))
+  assert.equal(worker.run.phase, 'active')
+  assert.equal(invoke(peer, ...joinArgs(delivery, 'duplicate')).error, 'NOT_RESERVED')
+})
+
+test('R12 a cancelled run retains a missing writer until explicit exit evidence and settlement', t => {
+  const {main, peer, other, a, b, first, bound, run} = workerTeam(t)
+  const source = ['--source', '取消演练']
+  const withdraw = ['withdraw', ...bound, ...source, '--dispatch', first.receipt.dispatch, '--evidence', '进程退出']
+  assert.equal(invoke(main, ...withdraw, '--stopped', '--through', '5').error, 'NOT_RESERVED')
+  ok(peer, 'progress', ...a, '--message', '待核实', '--pending', '写入')
+  ok(other, 'control', 'cancel', ...run, ...source)
+  assert.equal(invoke(main, ...withdraw, '--through', '7').error, 'WRITER_UNKNOWN')
+  assert.equal(invoke(main, ...withdraw, '--through', '7', '--isolated').error, 'OPERATION_PENDING')
+  ok(peer, 'progress', ...a, '--message', '已清', '--stopped', '--settled', '回执确认')
+  const second = ok(main, 'status').run.dispatches[1]
+  const exit = ['withdraw', ...bound, ...source, '--dispatch', second.id, '--evidence', '进程退出', '--through', '8']
+  assert.equal(ok(main, 'status').claims.length, 2)
+  ok(main, ...exit, '--stopped')
+  assert.equal(invoke(other, 'progress', ...b, '--stopped', '--message', '旧绑定').error, 'STALE_BINDING')
+  ok(main, 'progress', ...bound, '--stopped', '--message', '结束', '--settled', '两位已退出')
+  assert.deepEqual(ok(main, 'status').claims, [])
 })

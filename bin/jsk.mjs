@@ -8,9 +8,25 @@ const report = ['binding', 'message', 'candidate', 'evidence', 'todo', 'source']
 const commands = {
   init: ['preset', 'skill', 'source', 'offline', 'frozen-lockfile', 'refresh', 'dry-run', 'yes', 'version', 'workflow', 'tracker', 'repo', 'ignore'],
   doctor: ['offline'],
-  context: ['task', 'only', 'repo', 'refresh', 'write'],
-  accept: ['task', 'only', 'repo', 'refresh', 'write', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
-  status: ['run'],
+  context: ['task', 'only', 'repo', 'refresh', 'write', 'coordinate'],
+  accept: ['run', 'dispatch', 'invite', 'task', 'only', 'repo', 'refresh', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
+  status: ['run', 'since'],
+  board: ['run', 'insighter'],
+  hosts: [],
+  inspect: ['run', 'dispatch'],
+  reconcile: ['binding', 'run', 'claim', 'dispatch', 'stopped', 'evidence'],
+  dispatch: ['binding', 'step', 'tree', 'worker', 'write', 'goal', 'through', 'orca', 'task', 'version'],
+  'handoff prepare': ['run', 'binding', 'through', 'to', 'source', 'evidence', 'stopped', 'isolated', 'handoff'],
+  'handoff claim': ['run', 'handoff', 'through', 'owner', 'source'],
+  'handoff confirm': ['run', 'handoff', 'through', 'claim', 'source'],
+  'handoff cancel': ['binding', 'handoff', 'through', 'source'],
+  ask: ['binding', 'to', 'message'],
+  answer: ['binding', 'reply', 'message'],
+  wait: ['binding', 'step', 'after', 'through'],
+  revise: ['binding', 'dispatch', 'candidate', 'evidence', 'through'],
+  reassign: ['binding', 'dispatch', 'worker', 'through', 'source', 'evidence', 'stopped', 'isolated'],
+  close: ['binding', 'dispatch', 'candidate', 'evidence'],
+  withdraw: ['binding', 'dispatch', 'source', 'through', 'stopped', 'isolated', 'evidence'],
   'checkpoint comment': ['binding', 'source', 'message'],
   'checkpoint summary': ['run'],
   'checkpoint inspect': ['run', 'operation'],
@@ -35,7 +51,7 @@ if (process.argv.includes('--help') || process.argv.length === 2) {
 
 function parse() {
   const [verb, ...args] = process.argv.slice(2)
-  const command = ['control', 'checkpoint'].includes(verb) ? verb + ' ' + args.shift() : verb
+  const command = ['control', 'checkpoint', 'handoff'].includes(verb) ? verb + ' ' + args.shift() : verb
   check(Object.hasOwn(commands, command), 'USAGE', 'jsk ' + Object.keys(commands).join(' | '))
   const options = { json: { type: 'boolean' } }
   const request = !['init', 'doctor', 'checkpoint'].includes(verb) || command === 'checkpoint comment'
@@ -70,6 +86,7 @@ function explain(reason) {
 
 function showWrite(write) {
   if (!write) return ''
+  if (write.limit) return '仅协调 · 并发上限 ' + write.limit
   const paths = write.targets.map(({path, target}) => path === target ? path : path + ' → ' + target)
   return [write.branch, '修改路径 ' + paths.join(', ')].filter(Boolean).join(' · ')
 }
@@ -100,9 +117,9 @@ function showTask({root, task, spec, tickets, frontier, snapshot, busy, write}) 
   ].filter(Boolean).join('\n')
 }
 
-function showRun({run, database, binding, confirm, receipt, execute, operations, operation, observation, next, claims = []}) {
+function showRun({run, database, binding, confirm, receipt, invite, claim, execute, operations, operation, observation, next, claims = []}) {
   const others = claims.filter(row => row.id !== run?.id).map(row =>
-    ['占用', row.id, row.root, row.file, row.state, showWrite(row.write) || '全仓'].join(' · '))
+    ['占用', row.phase === 'reserved' ? '预留待接手' : row.owner, row.id, row.root, row.file, row.state, showWrite(row.write) || '全仓'].join(' · '))
   if (!run) return ['当前工作树无在途任务 · ' + database, ...others].join('\n')
   const lines = [
     [run.id, run.state, run.recovering && '待确认', run.blocked && '受阻',
@@ -113,6 +130,11 @@ function showRun({run, database, binding, confirm, receipt, execute, operations,
     (run.state === 'paused' || run.recovering) && '只核对恢复材料，待恢复确认且 active 后再读取业务输入',
     run.pending && '在途 ' + run.pending, run.summary, run.todo && '待办 ' + run.todo
   ]
+  if (run.dispatch) {
+    lines.push('派工 ' + run.dispatch + ' · ' + run.step, '原票目录 ' + run.taskRoot,
+      ...run.sharedDecisions.map(d => JSON.stringify(d)))
+    if (run.needsRecovery) lines.push('先恢复并确认本轮控制和共同约束')
+  }
   if (operations || operation) {
     for (const op of operations || [operation]) lines.push(JSON.stringify(op))
     if (observation) lines.push('现场 ' + JSON.stringify(observation))
@@ -133,6 +155,15 @@ function showRun({run, database, binding, confirm, receipt, execute, operations,
     if (run.blocked) lines.push('解除条件 ' + run.blocked.until + ' · ' + run.blocked.responsible)
   }
   if (execute === false) lines.push('重复请求，原回执位置 ' + receipt.through)
+  if (receipt?.dispatch) lines.push('派工 ' + receipt.dispatch)
+  if (receipt?.dispatch) {
+    const host = run.dispatches.find(item => item.id === receipt.dispatch)?.host
+    if (host) lines.push({delivered: 'Orca 已投递，查看 board 核对接手', cleared: '已核清原启动，允许撤回',
+      uncertain: '启动待核实，请保留占用'}[host.state])
+  }
+  if (invite) lines.push('invite ' + invite)
+  if (run.handoff) lines.push('交接 ' + run.handoff.id + ' · ' + run.handoff.state)
+  if (claim) lines.push('claim ' + claim)
   if (binding) lines.push('binding ' + binding)
   if (confirm) lines.push('confirm ' + confirm)
   return lines.filter(Boolean).join('\n')
@@ -153,7 +184,9 @@ try {
     render = data => [data.task && showTask(data), showRules(data.rules)].filter(Boolean).join('\n')
   } else {
     result = (await import('../src/runtime.mjs')).runtime(command, project, values)
-    render = showRun
+    if (command === 'hosts') render = host => host.available ? 'Orca 本机 · ' + host.agents.join('、') : '可用手工工作包'
+    else if (command === 'inspect') render = view => 'Orca · ' + view.state + (view.exact ? ' · 精确关联' : ' · 待核实')
+    else render = command === 'board' ? (await import('../src/dispatch.mjs')).showBoard : showRun
   }
   if (values.json) console.log(JSON.stringify({ schemaVersion: 1, ...result }))
   else if (result.confirmed === false) console.log('已取消')

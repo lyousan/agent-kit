@@ -7,7 +7,7 @@ import { rulesAt } from './rules.mjs'
 export const kit = fileURLToPath(new URL('..', import.meta.url))
 export const files = [
   'package.json', 'package-lock.json', 'bin/jsk.mjs', 'src/kit.mjs', 'src/runtime.mjs',
-  'src/project.mjs', 'src/frontier.mjs', 'src/claims.mjs', 'src/github.mjs', 'src/store.mjs', 'src/recovery.mjs',
+  'src/project.mjs', 'src/frontier.mjs', 'src/claims.mjs', 'src/dispatch.mjs', 'src/coordination.mjs', 'src/handoff.mjs', 'src/insighter.mjs', 'src/orca.mjs', 'src/worker.mjs', 'src/github.mjs', 'src/store.mjs', 'src/recovery.mjs',
   'src/checkpoint.mjs', 'src/comment.mjs', 'src/rules.mjs', 'src/setup.mjs',
   'src/preview.mjs', 'src/install.mjs', 'src/skill-files.mjs', 'src/catalog.mjs', 'src/matt.json',
   'skills/jsk-swarm/SKILL.md', 'skills/jsk-swarm/jsk.mjs',

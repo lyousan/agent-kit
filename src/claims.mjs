@@ -47,7 +47,12 @@ function targetAt(root, path) {
   }
 }
 
-export function writeScope(project, paths) {
+export function writeScope(project, paths, coordinate) {
+  if (coordinate) {
+    check(project.gitDir && !paths && /^[1-9]\d*$/.test(coordinate) && Number.isSafeInteger(Number(coordinate)),
+      'INVALID_COORDINATOR', '请在 Git 工作树指定 --coordinate 正整数并发上限，协调者单独申请修改权')
+    return {gitDir: project.gitDir, targets: [], limit: Number(coordinate)}
+  }
   if (!project.gitDir && !paths) return
   const branch = project.gitDir ? branchAt(project.root) : null
   const targets = (paths || ['.']).map(path => ({path, target: targetAt(project.root, path)}))
@@ -56,23 +61,33 @@ export function writeScope(project, paths) {
 
 export function verifyScope(project, run, observed) {
   if (!run.write) return
-  const current = observed ?? writeScope(project, run.write.targets.map(item => item.path))
+  const current = observed ?? writeScope(project, run.write.limit ? undefined : run.write.targets.map(item => item.path), run.write.limit)
   check(JSON.stringify(current) === JSON.stringify(run.write), 'CLAIM_CHANGED',
     '工作树、分支或修改目标已变化，保留原占用，请停写核对', {expected: run.write, current})
 }
 
 export function claims(db) {
-  return db.prepare(`SELECT id, root, json_extract(state, '$.task.file') AS file,
+  const rows = db.prepare(`SELECT id, root, json_extract(state, '$.task.file') AS file,
     json_extract(state, '$.task.github') AS github, json_extract(state, '$.owner') AS owner,
-    json_extract(state, '$.state') AS state, json_extract(state, '$.write') AS scope
-    FROM runs WHERE held=1 ORDER BY id`).all().map(({scope, ...row}) => ({...row, write: JSON.parse(scope)}))
+    json_extract(state, '$.state') AS state, json_extract(state, '$.write') AS scope,
+    json_extract(state, '$.dispatches') AS dispatches
+    FROM runs WHERE held=1 ORDER BY id`).all()
+  return rows.flatMap(({scope, dispatches, ...row}) => {
+    const claims = [{...row, write: JSON.parse(scope)}]
+    for (const item of JSON.parse(dispatches) || []) {
+      if (['cancelled', 'closed'].includes(item.state)) continue
+      claims.push({...row, file: item.ticket?.file || row.file, root: item.root, owner: item.owner, dispatch: item.id,
+        step: item.step, phase: item.state, write: item.write})
+    }
+    return claims
+  })
 }
 
 function pathsFor(root, file, github, write) {
   // Unscoped and pre-v0.2 writers reserve the whole repository.
   if (!write) return ['.']
   const paths = new Set()
-  if (!github) paths.add(file) // The ticket itself can receive a checkpoint comment.
+  if (!github && file) paths.add(file) // The ticket itself can receive a checkpoint comment.
   for (const {path, target} of write.targets) {
     paths.add(relative(root, resolve(root, path)) || '.')
     paths.add(target)
@@ -91,7 +106,7 @@ export function occupancy(project, file, held, github, write) {
     const code = row.state === 'paused' ? 'PAUSED' : 'OCCUPIED'
     return {code, run: row.id, resource, ...details}
   }
-  const ticket = held.find(row => Boolean(row.github) === Boolean(github) && key(row.file) === key(file))
+  const ticket = file && held.find(row => Boolean(row.github) === Boolean(github) && key(row.file) === key(file))
   if (ticket) return busy(ticket, 'ticket')
   const tree = held.find(row => row.root === project.root || (project.gitDir && row.write?.gitDir === project.gitDir))
   if (tree) return busy(tree, 'worktree')

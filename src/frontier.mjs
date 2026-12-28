@@ -159,7 +159,7 @@ function inspectClaims(project, rules, graph) {
     state = withStore(project, 'status', db => {
       const held = claims(db)
       const active = held.find(row => row.root === project.root)
-      return {held, active: active && findRun(db, active.id)}
+      return {held, active: active && !active.dispatch && findRun(db, active.id)}
     })
   } catch (error) {
     if (graph) throw error
@@ -185,11 +185,11 @@ export function context(project, file, only, options = {}) {
   const raw = rulesAt(project.root)
   const rules = describeRules(project.root, raw)
   if (!file) {
-    check(!only && !options.repo && !options.refresh && !options.write, 'MISSING_TASK', '请指定 --task')
+    check(!only && !options.repo && !options.refresh && !options.write && !options.coordinate, 'MISSING_TASK', '请指定 --task')
     inspectClaims(project, rules, false)
     return {root: project.root, rules}
   }
-  const write = writeScope(project, options.write)
+  const write = writeScope(project, options.write, options.coordinate)
   const result = loadTasks(project, file, only, {...options, rules: raw})
   const held = inspectClaims(project, rules, Boolean(result.tickets))
   result.task.version = claimVersion(result.task.version, rules, write)

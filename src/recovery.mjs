@@ -27,8 +27,18 @@ export function changes(run, versions) {
 }
 
 function confirmation(run) {
-  return digest(JSON.stringify([run.id, run.binding, run.round, run.contextRev, run.materials,
-    run.through, run.controlRev]))
+  const fields = [run.id, run.binding, run.round, run.contextRev, run.materials,
+    run.revision ?? run.through, run.controlRev]
+  if (run.sharedContextRev) fields.push(run.sharedContextRev)
+  return digest(JSON.stringify(fields))
+}
+
+export function checkPosition(run, through) {
+  // A sibling's ordinary progress advances the stream without invalidating this role's view.
+  const position = Number(through)
+  const minimum = run.revision ?? run.through
+  check(Number.isSafeInteger(position) && String(position) === through && position >= minimum &&
+    position <= run.through, 'STALE_VIEW', '请先用 status 核对最新现场')
 }
 
 export function resume(run, args, versions) {
@@ -42,7 +52,7 @@ export function resume(run, args, versions) {
     return
   }
   requireFields(args, 'through')
-  check(args.through === String(run.through), 'STALE_VIEW', '请先用 status 核对最新现场')
+  checkPosition(run, args.through)
   if (args.binding) {
     check(args.binding === run.binding, 'STALE_BINDING', '原绑定已失效')
   } else {
@@ -65,13 +75,25 @@ export function resume(run, args, versions) {
 
 export function response(run, receipt, request, replayed) {
   const { binding, ...visible } = run
-  const result = { run: visible, receipt, request }
+  const {claim, ...record} = receipt
+  const result = {run: visible, receipt: record, request}
+  if (claim && run.handoff?.claimHash === digest(claim)) result.claim = claim
   if (replayed) result.execute = false
-  if (run.held && receipt.generation === run.generation && receipt.issued) {
+  if (run.held && !run.handoff && receipt.generation === run.generation && receipt.issued) {
     result.binding = binding
-    if (receipt.command === 'resume' && run.recovering && run.through === receipt.through) {
+    if (receipt.command === 'resume' && run.recovering && (run.revision ?? run.through) === (receipt.revision ?? receipt.through)) {
       result.confirm = confirmation(run)
     }
   }
+  if (['dispatch', 'reassign', 'revise'].includes(receipt.command) && result.binding && run.state === 'active' && !run.recovering &&
+      run.dispatches.some(item => item.id === receipt.dispatch && item.state === 'reserved' && item.generation === receipt.grant && !item.host)) {
+    result.invite = invitation(run, receipt.dispatch, receipt.grant)
+  }
   return result
+}
+
+export function invitation(run, dispatch, grant) {
+  const parts = [run.binding, dispatch]
+  if (grant) parts.push(grant)
+  return digest(JSON.stringify(parts))
 }

@@ -1,0 +1,121 @@
+import { join } from 'node:path'
+import { check, digest, projectAt } from './project.mjs'
+import { question, checkQuestions } from './coordination.mjs'
+import { verifyScope } from './claims.mjs'
+import { materials } from './kit.mjs'
+import { loadTasks } from './frontier.mjs'
+import { changes, invitation, requireFields, response, resume } from './recovery.mjs'
+
+function member(run, id, project) {
+  const item = run.dispatches?.find(d => d.id === id)
+  check(item && item.root === project.root, 'WRONG_ROOT', '请核对派工和目标工作树')
+  return item
+}
+
+export function workerInputs(project, run, id, rules) {
+  const item = member(run, id, project)
+  verifyScope(project, item)
+  const origin = projectAt(run.root)
+  check(origin.project === project.project && origin.root === run.root, 'WRONG_PROJECT', '请核对原协调工作树')
+  const shared = materials(origin)
+  const ticket = item.ticket || run.task
+  const task = loadTasks(origin, ticket.file, ticket.only).task
+  return {shared, task, versions: materials(project, rules),
+    documents: rules.documents.map(doc => join(project.root, doc.path))}
+}
+
+function verifyInputs(run, item, inputs, command) {
+  const ticket = item.ticket || run.task
+  check(inputs.task.ref === ticket.ref && inputs.task.version === ticket.version,
+    'TASK_CHANGED', '请核对协调工作树原票')
+  check(!changes(run, inputs.shared).length, 'MATERIAL_MISMATCH', '请核对固定版与协调工作树规约')
+  if (item.materials) {
+    const changed = changes(item, inputs.versions)
+    check(changed.every(path => inputs.documents.includes(path) && inputs.versions[path]),
+      'MATERIAL_MISMATCH', '请找回缺失材料', {changed})
+    check(!changed.length || command === 'resume', 'RECOVERY_REQUIRED', '请重读工作树规约', {changed})
+  }
+}
+
+// Return only this step's history plus the common instructions needed to recover it.
+export function workerView(run, item) {
+  const {bindingHash, ...step} = item
+  const held = item.state === 'active'
+  return {...step, id: run.id, dispatch: item.id, role: 'Worker', phase: item.state,
+    state: held ? run.state : item.state, held, task: item.ticket || run.task, taskRoot: run.root,
+    through: run.through, scope: item.write.targets.map(t => t.path).join(', '),
+    skill: run.skill, cli: run.cli, source: run.source, stop: run.stop, constraint: run.constraint,
+    questions: run.questions?.filter(q => q.to === item.id || q.from === item.id),
+    sharedContextRev: run.contextRev, sharedDecisions: run.decisions,
+    controlRev: run.controlRev, controls: run.controls,
+    needsRecovery: held && (item.recovering || item.seenControl !== run.controlRev || item.seenContext !== run.contextRev)}
+}
+
+function workerBinding(command, args, request) {
+  if (command !== 'accept') return args.binding
+  requireFields(args, 'owner', 'invite', 'request', 'run', 'dispatch')
+  return args.run + '.' + args.dispatch + '.' + digest(JSON.stringify([args.invite, request]))
+}
+
+export function workerResponse(run, project, args, receipt, request, replayed) {
+  const item = member(run, receipt.worker, project)
+  const binding = workerBinding(receipt.command, args, request)
+  check(item.bindingHash === digest(binding), 'STALE_BINDING', '请核对接手会话')
+  return response({...workerView(run, item), binding}, receipt, request, replayed)
+}
+
+export function updateWorker(run, project, command, args, request, id, inputs, report) {
+  const item = member(run, id, project)
+  const binding = workerBinding(command, args, request)
+  check(run.held, 'STOPPED', '任务已结束')
+  if (inputs) verifyInputs(run, item, inputs, command)
+  if (command === 'accept') {
+    check(run.state === 'active' && !run.recovering && !run.stopped && !run.blocked && !run.pending,
+      'NOT_READY', '请核对协调者和控制状态')
+    check(item.state === 'reserved' && item.host?.state !== 'cleared', 'NOT_RESERVED', '请核对是否已接手或撤回')
+    const expected = item.inviteHash ?? digest(invitation(run, item.id, item.generation))
+    check(args.owner === item.owner && digest(args.invite) === expected,
+      'WRONG_RECIPIENT', '请核对定向工作包与接收者')
+    delete item.inviteHash
+    if (!item.generation) {
+      Object.assign(item, {generation: 1, round: 0, contextRev: 1, reports: [], decisions: [],
+        stopped: false, pending: null, seenControl: run.controlRev, seenContext: run.contextRev})
+    } else {
+      item.recovering = true
+    }
+    Object.assign(item, {state: 'active', bindingHash: digest(binding), materials: inputs.versions})
+  } else {
+    check(item.bindingHash === digest(binding) && item.state === 'active', 'STALE_BINDING', '请核对当前派工绑定')
+    const worker = {...workerView(run, item), binding}
+    if (command === 'resume') {
+      resume(worker, args, inputs.versions)
+      if (args.confirm) {
+        if (run.state === 'active') worker.stopped = false
+        item.seenControl = run.controlRev
+        item.seenContext = run.contextRev
+      }
+    } else {
+      check(['progress', 'block', 'complete', 'ask', 'answer'].includes(command), 'WORKER_ONLY', 'Worker 仅可推进自己的步骤')
+      if (inputs) check(!worker.needsRecovery, 'RECOVERY_REQUIRED', '控制或共同约束变化，请恢复')
+      if (command === 'complete') {
+        checkQuestions(run, item.id)
+        requireFields(args, 'settled', 'evidence')
+        check(args.stopped, 'WRITER_UNKNOWN', '交回候选需确认已停写')
+      }
+      if (command === 'ask' || command === 'answer') {
+        check(run.state === 'active', 'NOT_READY', '请先核对控制状态')
+        question(run, item.id, args, command)
+      } else report(worker, command, args)
+      if (!worker.held) item.state = worker.state === 'cancelled' ? 'cancelled' : 'reported'
+    }
+    for (const key of ['round', 'recovering', 'confirmed', 'contextRev', 'materials', 'stopped', 'pending',
+      'blocked', 'summary', 'todo', 'candidate']) item[key] = worker[key]
+  }
+  item.through = run.through + 1
+  item.revision = item.through
+  if (command !== 'progress' || args.stopped || args.pending || args.settled || args.resolved) {
+    run.revision = item.through
+  }
+  return {command, worker: id, through: item.through, revision: item.revision,
+    generation: item.generation, issued: item.state === 'active' && !args.fact}
+}

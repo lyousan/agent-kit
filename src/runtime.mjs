@@ -2,13 +2,19 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { kit, materials } from './kit.mjs'
-import { check, digest } from './project.mjs'
+import { check, digest, projectAt } from './project.mjs'
 import { claimVersion, loadTasks } from './frontier.mjs'
 import { claims, occupancy, verifyScope, writeScope } from './claims.mjs'
 import { describeRules, rulesAt } from './rules.mjs'
 import { checkSnapshot } from './github.mjs'
 import { findRun, saveRun, withStore } from './store.mjs'
-import { changes, control, requireFields, response, resume } from './recovery.mjs'
+import { invitation, changes, control, requireFields, response, resume } from './recovery.mjs'
+import { updateWorker, workerInputs, workerResponse, workerView } from './worker.mjs'
+import { capabilities, inspect, launch, observe, reconcile } from './orca.mjs'
+import { annotate } from './insighter.mjs'
+import { handoff } from './handoff.mjs'
+import { relatedTicket, refreshWaits } from './coordination.mjs'
+import { board, checkRelease, dispatch, prepareDispatch } from './dispatch.mjs'
 import { checkpoint, unresolved } from './checkpoint.mjs'
 
 function accept(db, project, args, selection, versions, cli) {
@@ -29,6 +35,7 @@ function accept(db, project, args, selection, versions, cli) {
     check((known && !task.pending.length) || args.verified?.trim(), 'VERIFY_TASK',
       '请核实状态、缺失字段和直接阻塞，用 --verified 记录依据', {task})
   }
+  check(!write?.limit || !task.github, 'LOCAL_ONLY', '多人协调目前使用本地票')
   const busy = occupancy(project, task.file, claims(db), task.github, write)
   if (busy) check(false, busy.code, '已占用 ' + busy.resource + ' ' + (busy.occupied || busy.target || '') +
     '，请查 status --run ' + busy.run, {id: busy.run, resource: busy.resource, target: busy.target, occupied: busy.occupied})
@@ -39,8 +46,9 @@ function accept(db, project, args, selection, versions, cli) {
     id, root: project.root, task, goal, write, verified: args.verified, claimVersion: args.version,
     rules: selection.rules.documents.map(({path, source, hash}) => ({path, source, hash})),
     source: args.source, stop: args.stop, scope: args.scope || task.file,
-    constraint: args.constraint, role: 'Implementer', skill: 'jsk-swarm',
-    cli, phase: 'implementation', round: 0, recovering: false,
+    constraint: args.constraint, role: write?.limit ? 'Coordinator' : 'Implementer', skill: 'jsk-swarm',
+    claimFormat: 2, ...(write?.limit && {dispatches: []}),
+    cli, phase: write?.limit ? 'coordination' : 'implementation', round: 0, recovering: false,
     controlRev: 0, controls: [], transfers: [],
     materials: versions, owner: args.owner, binding: id + '.' + randomUUID(), generation: 1,
     decisions: [], reports: [], pending: null, stopped: false,
@@ -75,6 +83,7 @@ function report(run, command, args) {
     run.stopped = true
     run.reports.push(entry)
     if (run.state === 'stopping' && args.settled && !args.pending) {
+      checkRelease(run)
       run.state = 'cancelled'
       run.held = false
     }
@@ -106,6 +115,7 @@ function report(run, command, args) {
   if (command === 'complete') {
     requireFields(args, 'candidate')
     if (run.stopped && args.settled && !run.pending) {
+      checkRelease(run)
       run.held = false
       run.state = 'succeeded'
     }
@@ -118,17 +128,55 @@ function view(run) {
 }
 
 function status(db, project, args) {
-  if (args.run) return view(findRun(db, args.run))
+  if (args.run) {
+    const run = findRun(db, args.run)
+    if (run.questions && project.root !== run.root) {
+      const local = run.dispatches.findLast(step => step.root === project.root && step.state === 'active')
+      run.questions = local ? run.questions.filter(q => q.from === local.id || q.to === local.id) : []
+    }
+    return view(run)
+  }
   const held = claims(db)
   const local = held.find(row => row.root === project.root)
-  const current = local ? view(findRun(db, local.id)) : {candidates: []}
-  return {...current, claims: held}
+  if (!local) return {candidates: [], claims: held}
+  const run = findRun(db, local.id)
+  if (!local.dispatch) return {...view(run), claims: held}
+  if (local.phase === 'reserved') return {reservation: local, candidates: [], claims: held}
+  return {run: workerView(run, run.dispatches.find(item => item.id === local.dispatch)), claims: held}
 }
 
 export function runtime(command, project, args) {
+  if (command === 'hosts') return capabilities()
+  if (command === 'inspect') {
+    requireFields(args, 'run', 'dispatch')
+    const {run} = runtime('status', project, {run: args.run})
+    const item = run.dispatches?.find(step => step.id === args.dispatch)
+    return item?.host?.dispatchId ? inspect(item.host) : observe(item?.host)
+  }
+  if (command === 'board') {
+    const result = withStore(project, 'status', db => board(db, args.run))
+    check(!args.run || result.runs, 'STORE_MISSING', result.database)
+    const runs = result.runs || []
+    if (args.insighter) annotate(runs, args.insighter)
+    return {boardVersion: 1, instance: result.instance, runs}
+  }
   if (command === 'status') {
     const result = withStore(project, command, db => status(db, project, args))
     check(!args.run || result.run, 'STORE_MISSING', result.database)
+    if (args.since !== undefined) {
+      const {run} = result
+      const position = Number(args.since)
+      check(args.json && !args.run && run && Number.isSafeInteger(position) && position >= 0 && position <= run.through,
+        'INVALID_CURSOR', '请从本工作树使用 status --since N --json 核对有效位置')
+      const newer = event => event.through > position
+      return {id: run.id, role: run.role, dispatch: run.dispatch, through: run.through, state: run.state,
+        held: run.held, stopped: run.stopped, pending: run.pending, stop: run.stop, controlRev: run.controlRev,
+        needsRecovery: Boolean(run.needsRecovery || run.recovering), blocked: run.blocked,
+        questions: run.questions?.filter(q => !q.answer || q.answeredAt > position), waits: run.waits,
+        controls: run.controls.filter(newer), reports: run.reports.filter(newer),
+        decisions: [...(run.sharedDecisions || []), ...run.decisions].filter(newer),
+        steps: run.dispatches?.filter(newer).map(({id, owner, state, through}) => ({id, owner, state, through}))}
+    }
     return args.run ? result : {claims: [], ...result}
   }
   const checkpointCommand = command.startsWith('checkpoint ')
@@ -141,7 +189,21 @@ export function runtime(command, project, args) {
   const request = args.request || payload
   try {
     if (checkpointCommand) return checkpoint(command, project, args, request, payload)
-    return update(command, project, args, request, payload)
+    const result = update(command, project, args, request, payload)
+    if (!args.orca) return result
+    if (result.execute === false) return result
+    const step = result.run.dispatches.find(item => item.id === result.receipt.dispatch)
+    // The reservation and unique launch claim have committed. Never replay the external call.
+    const outcome = launch(result.run, step, invitation({...result.run, binding: result.binding}, step.id))
+    return withStore(project, 'receipt', db => {
+      const run = findRun(db, result.run.id)
+      const current = run.dispatches.find(item => item.id === step.id)
+      const host = current.host || current.transfers?.find(t => t.host)?.host
+      if (host?.state === 'uncertain') Object.assign(host, outcome)
+      run.revision = ++run.through
+      saveRun(db, run)
+      return {...view(run), receipt: result.receipt, request}
+    })
   } catch (error) {
     error.details = {...error.details, request, execute: false}
     if (command === 'control pause' || command === 'control cancel') {
@@ -154,33 +216,67 @@ export function runtime(command, project, args) {
 
 function update(command, project, args, request, payload) {
   const isControl = command.startsWith('control ')
-  const id = args.run || args.binding?.split('.')[0]
+  const [boundRun, step, token] = args.binding?.split('.') || []
+  const id = args.run || boundRun
+  const joining = command === 'accept' && args.dispatch
+  const worker = joining || (token && step)
+  if (command === 'accept' && (args.dispatch || args.run || args.invite)) {
+    check(joining && !args.task && !args.write && !args.coordinate && !args.only && !args.repo && !args.refresh,
+      'CONFLICT', '请按工作包指定 --run、--dispatch、--invite、--owner 和 --request')
+  }
   const safety = command === 'control pause' || command === 'control cancel' || args.fact || (command === 'progress' && args.stopped)
   const rules = safety ? null : rulesAt(project.root)
-  const selection = command === 'accept' ? loadTasks(project, args.task, args.only, {...args, rules}) : undefined
+  const selection = command === 'accept' && !worker ? loadTasks(project, args.task, args.only, {...args, rules}) : undefined
   if (selection) {
     selection.rules = describeRules(project.root, rules)
-    selection.write = writeScope(project, args.write)
+    selection.write = writeScope(project, args.write, args.coordinate)
   }
   check(!selection?.snapshot || args.refresh, 'REFRESH_REQUIRED', '认领 GitHub 任务需要 --refresh')
-  const versions = safety ? null : materials(project, rules)
+  const versions = safety || worker ? null : materials(project, rules)
   const cli = selection ? JSON.parse(readFileSync(join(kit, 'package.json'))).version : null
+  let prepared
+  if (command === 'dispatch') {
+    if (args.orca) {
+      const previous = withStore(project, 'status', db => {
+        const prior = db.prepare('SELECT * FROM requests WHERE key=?').get(request)
+        if (!prior) return {}
+        check(prior.payload === payload, 'REQUEST_CONFLICT', '同一请求键的内容不同')
+        return {...view(findRun(db, prior.run)), receipt: JSON.parse(prior.receipt), request, execute: false}
+      })
+      if (previous.receipt) return previous
+    }
+    prepared = prepareDispatch(project, args)
+  }
   let original
   if (!selection) {
     check(id, 'MISSING_FIELD', '请指定 --binding 或 --run')
     if (!safety) {
       const observed = withStore(project, 'status', db => status(db, project, {run: id}))
       check(observed.run, 'STORE_MISSING', observed.database)
-      check(observed.run.root === project.root, 'WRONG_ROOT', observed.run.root)
-      verifyScope(project, observed.run)
-      const task = observed.run.task
-      if (task.github && command === 'resume' && !args.binding) {
-        check(args.refresh, 'REFRESH_REQUIRED', '接管 GitHub 任务需要 --refresh')
+      if (command === 'reconcile') {
+        check((args.binding || args.claim) && !worker, 'STALE_BINDING', '请核对协调权')
+        const item = observed.run.dispatches?.find(d => d.id === args.dispatch)
+        prepared = observe(item?.host)
       }
-      // A landed comment can change the ticket before its receipt. Allow recovery
-      // of the binding for reconciliation while keeping ordinary work frozen.
-      if (command === 'resume' && unresolved(observed.run)) original = {pendingAt: observed.run.through}
-      else original = loadTasks(project, task.file, task.only, {refresh: args.refresh, rules})
+      if (worker) original = workerInputs(project, observed.run, worker, rules)
+      else {
+        original = originalTask(command, project, observed.run, args, rules)
+        if (command === 'dispatch') prepared.ticket = relatedTicket(project, observed.run, args, rules)
+        if (['close', 'revise', 'reassign'].includes(command)) {
+          const step = observed.run.dispatches?.find(d => d.id === args.dispatch)
+          if (step && ['active', 'reported'].includes(step.state)) {
+            let tree
+            try {
+              tree = projectAt(step.root)
+            } catch {
+              check(false, 'WORKTREE_MISSING', '请找回原工作树并核实候选和占用 ' + step.root)
+            }
+            check(tree.root === step.root && tree.project === project.project, 'WRONG_PROJECT', step.root)
+            verifyScope(tree, step)
+          }
+          relatedTicket(project, observed.run, args, rules)
+        }
+      }
     }
   }
   return withStore(project, command, db => {
@@ -189,39 +285,73 @@ function update(command, project, args, request, payload) {
       check(prior.payload === payload, 'REQUEST_CONFLICT', '同一请求键的内容不同')
       const run = findRun(db, prior.run)
       const receipt = JSON.parse(prior.receipt)
+      if (receipt.worker) return workerResponse(run, project, args, receipt, request, true)
       if (selection && run.held && run.generation === receipt.generation) verifyScope(project, run, selection.write)
       return response(run, receipt, request, true)
     }
-    let run
+    const run = selection ? accept(db, project, args, selection, versions, cli) : findRun(db, id)
     checkSnapshot(db, (selection || original)?.snapshot?.revision)
-    if (command === 'accept') {
-      run = accept(db, project, args, selection, versions, cli)
+    let receipt
+    if (worker) {
+      receipt = updateWorker(run, project, command, args, request, worker, original, report)
     } else {
-      run = findRun(db, id)
-      check(run.root === project.root, 'WRONG_ROOT', run.root)
-      if (!safety) {
-        const pendingRecovery = original.pendingAt === run.through && unresolved(run)
-        check(pendingRecovery || (original.task?.ref === run.task.ref && original.task.version === run.task.version),
-          'TASK_CHANGED', '任务来源变化，请核实原票及授权', original.snapshot ? {
-            previous: {version: run.task.version, directives: run.task.directives, source: run.source, stop: run.stop},
-            current: {version: original.task.version, directives: original.task.directives},
-            changes: original.snapshot.changes
-          } : {})
-        const changed = changes(run, versions)
-        const paths = rules.documents.map(doc => join(project.root, doc.path))
-        check(changed.every(path => paths.includes(path) && versions[path]),
-          'MATERIAL_MISMATCH', '请恢复原版工具和缺失规约 ' + changed.join(', '), {changed})
-        check(!changed.length || command === 'resume', 'RECOVERY_REQUIRED', '规约已更新，请恢复', {changed})
+      let dispatchId
+      let claim
+      if (!selection) {
+        const memberStop = isControl && safety && run.dispatches?.some(item =>
+          item.root === project.root && item.state === 'active')
+        check(run.root === project.root || memberStop, 'WRONG_ROOT', run.root)
+        if (!safety) verifyOriginal(run, original, versions, rules, project, command)
+        const transfer = command.startsWith('handoff ')
+        const cancelling = run.state === 'stopping' && command === 'progress' && args.stopped
+        check(!run.handoff || transfer || isControl || cancelling || args.fact || command === 'reconcile',
+          'HANDOFF_FROZEN', '交接期间暂停协调操作')
+        check(command !== 'resume' || !run.dispatches || args.binding, 'HANDOFF_REQUIRED', '协调者换人请使用 handoff')
+        if (transfer) claim = handoff(run, command, args)
+        else if (isControl) control(run, command, args)
+        else if (command === 'reconcile') dispatchId = reconcile(run, args, prepared)
+        else if (command === 'resume') resume(run, args, versions)
+        else if (['dispatch', 'withdraw', 'close', 'reassign', 'ask', 'answer', 'wait', 'revise'].includes(command)) {
+          dispatchId = dispatch(db, run, args, prepared, command)
+        } else report(run, command, args)
       }
-      if (isControl) control(run, command, args)
-      else if (command === 'resume') resume(run, args, versions)
-      else report(run, command, args)
+      if (run.dispatches && !args.fact) run.revision = run.through + 1
+      receipt = {command, claim, dispatch: dispatchId, grant: run.dispatches?.find(d => d.id === dispatchId)?.generation, through: run.through + 1, revision: run.revision,
+        generation: run.generation, issued: !isControl && !args.fact && !run.handoff && run.held}
     }
+    refreshWaits(run)
     run.through++
     saveRun(db, run)
-    const receipt = { command, through: run.through, generation: run.generation,
-      issued: !isControl && !args.fact && run.held }
     db.prepare('INSERT INTO requests VALUES (?, ?, ?, ?)').run(request, payload, run.id, JSON.stringify(receipt))
+    if (worker) return workerResponse(run, project, args, receipt, request, false)
     return response(run, receipt, request, false)
   })
+}
+
+function originalTask(command, project, run, args, rules) {
+  check(run.root === project.root, 'WRONG_ROOT', run.root)
+  verifyScope(project, run)
+  const task = run.task
+  if (task.github && command === 'resume' && !args.binding) {
+    check(args.refresh, 'REFRESH_REQUIRED', '接管 GitHub 任务需要 --refresh')
+  }
+  // A landed comment can change the ticket before its receipt. Allow recovery
+  // of the binding for reconciliation while keeping ordinary work frozen.
+  if (command === 'resume' && unresolved(run)) return {pendingAt: run.through}
+  return loadTasks(project, task.file, task.only, {refresh: args.refresh, rules})
+}
+
+function verifyOriginal(run, original, versions, rules, project, command) {
+  const pendingRecovery = original.pendingAt === run.through && unresolved(run)
+  check(pendingRecovery || (original.task?.ref === run.task.ref && original.task.version === run.task.version),
+    'TASK_CHANGED', '任务来源变化，请核实原票及授权', original.snapshot ? {
+      previous: {version: run.task.version, directives: run.task.directives, source: run.source, stop: run.stop},
+      current: {version: original.task.version, directives: original.task.directives},
+      changes: original.snapshot.changes
+    } : {})
+  const changed = changes(run, versions)
+  const paths = rules.documents.map(doc => join(project.root, doc.path))
+  check(changed.every(path => paths.includes(path) && versions[path]),
+    'MATERIAL_MISMATCH', '请恢复原版工具和缺失规约 ' + changed.join(', '), {changed})
+  check(!changed.length || command === 'resume', 'RECOVERY_REQUIRED', '规约已更新，请恢复', {changed})
 }

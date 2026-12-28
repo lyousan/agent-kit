@@ -75,6 +75,21 @@ export function withStore(project, command, action) {
     // A v0.1 CLI can still open this store but cannot compare write scopes.
     // Guard new legacy claims only. Existing runs must be able to stop and release.
     if (command === 'accept' && project.gitDir) {
+      // A legacy cancellation must not drop a live worker's scope.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS guard_dispatch_release BEFORE UPDATE OF held ON runs
+        WHEN NEW.held=0 AND EXISTS (
+          SELECT 1 FROM json_each(NEW.state, '$.dispatches')
+          WHERE json_extract(value, '$.state') NOT IN ('closed','cancelled'))
+        BEGIN
+          SELECT RAISE(ABORT, 'OPEN_DISPATCH: verify all workers before release');
+        END`)
+      // Older clients cannot see reserved steps inside a coordinator Run.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS guard_dispatch_claim AFTER INSERT ON runs
+        WHEN NEW.held=1 AND json_extract(NEW.state, '$.claimFormat') IS NULL
+          AND EXISTS (SELECT 1 FROM runs WHERE held=1 AND json_type(state, '$.dispatches')='array')
+        BEGIN
+          SELECT RAISE(ABORT, 'OCCUPIED: use a dispatch-aware jsk version');
+        END`)
       db.exec(`CREATE TRIGGER IF NOT EXISTS guard_legacy_claim AFTER INSERT ON runs
         WHEN NEW.held=1 AND json_extract(NEW.state, '$.write') IS NULL
           AND EXISTS (SELECT 1 FROM runs WHERE held=1 AND json_extract(state, '$.write') IS NOT NULL)

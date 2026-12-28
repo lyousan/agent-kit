@@ -52,6 +52,7 @@ function writer(run, binding) {
 
 function permit(run, binding) {
   writer(run, binding)
+  check(!run.dispatches, 'COORDINATOR_ONLY', '协调席没有票据修改权')
   check(run.state === 'active', run.state.toUpperCase(), '请核对当前控制状态')
   check(!run.recovering, 'RECOVERY_REQUIRED', '请确认恢复轮次')
   check(!run.stopped && !run.blocked && (!run.pending || unresolved(run)),

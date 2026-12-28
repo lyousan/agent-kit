@@ -1,16 +1,22 @@
 ---
 name: jsk-swarm
-description: 从本地 Markdown 或 GitHub Issue 选票或接手单票，在会话切换、压缩或中断后继续原任务。
+description: 选票、接手、在同库工作树分工或只读查看派工看板，在会话切换、压缩或中断后继续原任务。
 disable-model-invocation: true
 ---
 
 # /jsk-swarm
 
-CLI 0.2.0-wave.0.1 · Node ≥ 22.20.0 · 每棵工作树一位写者，关闭 Hooks 即可运行。
+CLI 0.2.0 · Node ≥ 22.20.0 · 每棵工作树一位写者，关闭 Hooks 即可运行。
 
 先读同目录的 [命令与授权规约](references/commands.md) 和项目导航。以本 Skill 旁的 `jsk.mjs` 为执行入口，从项目根运行。单独执行 `status`，读完结果再选择下一步。
 
 **暂停中或尚未确认恢复**时，只读 Run、原票、项目导航、Skill 规约和核实已登记在途操作所必需的材料。禁止提前读取待处理的业务输入、执行测试或修改成果。例如任务是统计 input.txt 行数，先读任务票，直到恢复已确认且状态为 active 才打开 input.txt。发现材料变化、任务不符、归属不清或多条候选，先核实。每次只处理一张获授权的票。
+
+## 查看现场和分工
+
+收到 /jsk-swarm board 时直接读取 board。按目标、负责人、停止点、待处理事项概括给用户。多条 Run 分列。给 Agent 定位步骤用 board --json。查看面板保持只读。提供 Insighter 导出时区分派工匹配与会话推测，核对观察时间。
+
+明确需要多人分工时，按[派工规约](references/commands.md#dispatch)预留同库工作树，先核实使用范围、并发上限和授权。协调者仅持协调权。本机 Orca 可用时按规约检查 hosts，用 dispatch --orca 交付。手工交付时使用定向工作包。Worker 接手后从自己的工作树查看 status，核对原票目录、共享指令、步骤、修改范围和停止点。needsRecovery 为真时先恢复。收到停止立即提交控制并确认自己的停写。交回后由协调者核对原候选并关闭派工。
 
 ## 接手
 
