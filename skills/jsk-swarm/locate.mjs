@@ -2,8 +2,11 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-export function locate(directory, text) {
+export function locate(directory, text, source = directory) {
   const required = text.match(/\bCLI\s+(\d+\.\d+\.\d+[\w.+-]*)/)?.[1]
+  if (existsSync(join(source, 'scripts/kit.mjs')) && existsSync(join(source, 'jsk.mjs'))) {
+    return {entry: join(directory, 'jsk.mjs'), required}
+  }
   const root = resolve(existsSync(directory) ? realpathSync(directory) : directory, '../..')
   const locations = [root, resolve(root, '../node_modules/jsk'), join(homedir(), '.local/share/jsk', required || '')]
   for (const location of locations) {

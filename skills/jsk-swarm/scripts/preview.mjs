@@ -4,13 +4,12 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { catalog, presets, dependencies, expand, releaseSkill } from './catalog.mjs'
 import { folderName, folderSnapshot, inside, skillHeader } from './skill-files.mjs'
-import { kit } from './kit.mjs'
+import { cliVersion as cli } from './kit.mjs'
 import { check, digest } from './project.mjs'
-import { locate } from '../skills/jsk-swarm/locate.mjs'
+import { locate } from '../locate.mjs'
 import { setup } from './setup.mjs'
 import { repository } from './rules.mjs'
 
-const cli = JSON.parse(readFileSync(join(kit, 'package.json'))).version
 const labels = {reuse: '复用', add: '新增', missing: '缺失', conflict: '冲突', unknown: '待核实'}
 
 function readLock(root, problems, frozen) {
@@ -44,12 +43,12 @@ function globalCopies(folder, target) {
 }
 
 function inspectSwarm(directory, text, issues, target = directory) {
-  const {required, entry} = locate(target, text)
+  const {required, entry} = locate(target, text, directory)
   for (const file of ['references/commands.md', 'jsk.mjs', 'locate.mjs']) {
     if (!existsSync(join(directory, file))) issues.push({code: 'MISSING_MATERIAL', path: join(directory, file)})
   }
   if (!entry) issues.push({code: 'MISSING_CLI', path: target,
-    options: ['核对项目 node_modules/jsk 或 ~/.local/share/jsk/' + required]})
+    options: ['按原锁恢复完整 jsk-swarm 目录']})
   if (!required || required !== cli) issues.push({code: 'CLI_VERSION', required, actual: cli, path: directory})
   return {required, actual: cli, entry, compatible: Boolean(entry && required === cli &&
     !issues.some(issue => issue.code === 'MISSING_MATERIAL'))}
@@ -108,7 +107,10 @@ function installed(root, lock, sources, skill, {doctor, offline, frozen}) {
         issues.push({code: 'SOURCE_CONFLICT', path: lock.path, options: ['核对 GitHub 来源、技能路径和固定提交']})
       }
     }
-    if (entry.sourceType === 'local') {
+    // The upstream CLI can lock a sibling checkout. Validate the installed
+    // bytes against that lock without scanning or staging files outside root.
+    const externalCopy = present && !inside(root, resolve(root, entry.source))
+    if (entry.sourceType === 'local' && !externalCopy) {
       const source = resolve(root, entry.source)
       const matches = sources.get(name)?.filter(s => s.sourceType === 'local' && resolve(root, s.source) === source) || []
       if (matches.length !== 1) issues.push({code: 'LOCAL_SOURCE', path: source, matches: matches.map(s => s.skillPath)})

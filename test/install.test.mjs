@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installSkills } from 'skills'
-import { folderSnapshot } from '../src/skill-files.mjs'
-import { digest } from '../src/project.mjs'
+import { folderSnapshot } from '../skills/jsk-swarm/scripts/skill-files.mjs'
+import { digest } from '../skills/jsk-swarm/scripts/project.mjs'
 
 const kit = fileURLToPath(new URL('..', import.meta.url))
 const cli = join(kit, 'bin/jsk.mjs')
@@ -327,10 +327,8 @@ test('a v1 lock stays intact while the official installer rehearses migration on
   assert.deepEqual(snapshot(f.cwd), before)
 })
 
-test('standalone jsk-swarm finds its reference and matching project CLI from the installed entry', t => {
+test('standalone jsk-swarm carries the CLI without a machine or project package', t => {
   const f = fixture(t)
-  mkdirSync(join(f.cwd, 'node_modules'))
-  symlinkSync(kit, join(f.cwd, 'node_modules/jsk'))
   const args = ['init', '--skill', 'jsk-swarm', '--offline', '--yes']
   const result = f.run(...args)
   assert.deepEqual(result.installed, ['jsk-swarm'])
@@ -346,12 +344,13 @@ test('standalone jsk-swarm finds its reference and matching project CLI from the
   assert.equal(f.run('doctor').blocked, false)
 })
 
-function mirror(t, version) {
+function mirror(t, version, collection) {
   const f = fixture(t)
   const git = (...args) => execFileSync('git', args, {cwd: f.base, env: f.env, encoding: 'utf8'}).trim()
   const repo = join(f.base, 'mirror')
   mkdirSync(repo)
-  cpSync(f.source('a'), join(repo, 'skills/a'), {recursive: true})
+  if (collection) cpSync(collection, join(repo, 'skills'), {recursive: true})
+  else cpSync(f.source('a'), join(repo, 'skills/a'), {recursive: true})
   git('init', '-q', repo)
   git('-C', repo, 'add', '.')
   git('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'fixture')
@@ -378,12 +377,49 @@ function mirror(t, version) {
   const log = join(f.base, 'requests')
   Object.assign(f.env, {PATH: f.base + ':' + f.env.PATH, MIRROR: repo, LOG: log, REAL_GIT: executable,
     NODE_OPTIONS: '--import=' + guard})
+  if (collection) return {...f, log, commit}
   const entry = {sourceType: 'github', source: 'example/mirror', skillPath: 'skills/a/SKILL.md',
     computedHash: folderSnapshot(f.source('a'), version).computedHash}
   if (version === 2) entry.commit = commit
   writeFileSync(f.lock, JSON.stringify({version, skills: {a: entry}}, null, 2))
   return {...f, log}
 }
+
+test('skills add and frozen restore deliver a runnable workflow without a separate CLI', t => {
+  const f = mirror(t, 2, join(kit, 'skills'))
+  const skills = (...args) => execFileSync(process.execPath, [join(kit, 'node_modules/skills/bin/cli.mjs'),
+    ...args, '--agent', 'universal', '--no-config', '--no-telemetry'], {cwd: f.cwd, env: f.env})
+  skills('add', 'example/mirror', '--yes', '--no-gitignore')
+  const lock = readFileSync(f.lock)
+  const entries = JSON.parse(lock).skills
+  assert.deepEqual(Object.keys(entries).sort(), ['jsk-pr', 'jsk-review', 'jsk-setup', 'jsk-spec', 'jsk-swarm'])
+  assert.ok(Object.values(entries).every(row => row.commit === f.commit))
+  const run = (...args) => f.invoke(join(f.target('jsk-swarm'), 'jsk.mjs'), ...args)
+  const setup = ['init', '--workflow', '--offline']
+  const plan = run(...setup, '--dry-run')
+  assert.equal(plan.blocked, false)
+  assert.equal(plan.skills[0].action, 'reuse')
+  assert.deepEqual(run(...setup, '--yes', '--version', plan.version).installed, [])
+  assert.ok(run(...setup, '--yes').workflow.files.every(file => !file.add))
+  assert.equal(existsSync(f.source('skills')), false)
+  assert.equal(existsSync(join(f.cwd, 'node_modules')), false)
+  rmSync(join(f.cwd, '.agents'), {recursive: true})
+  skills('install', '--frozen-lockfile')
+  assert.deepEqual(readFileSync(f.lock), lock)
+  assert.equal(run('doctor', '--offline').blocked, false)
+  writeFileSync(join(f.cwd, 'task.md'), '# 接手\nStatus: ready-for-agent\nBlocked by: None\nWhat to build: 测试\n- [ ] 通过\n')
+  const task = run('context', '--task', 'task.md').task
+  const accepted = run('accept', '--task', 'task.md', '--version', task.version, '--owner', 'A',
+    '--source', '用户', '--stop', '交还')
+  assert.equal(accepted.run.cli, JSON.parse(readFileSync(join(kit, 'package.json'))).version)
+  const done = run('complete', '--binding', accepted.binding, '--stopped', '--message', '完成',
+    '--candidate', f.commit, '--settled', '已核清')
+  assert.equal(done.run.held, false)
+  const guide = join(f.target('jsk-swarm'), 'references/commands.md')
+  writeFileSync(guide, '本地改动')
+  assert.equal(run(...setup, '--yes').blocked, true)
+  assert.equal(readFileSync(guide, 'utf8'), '本地改动')
+})
 
 for (const version of [1, 2]) {
   test('frozen GitHub v' + version + ' uses upstream only after confirmation and preserves the original lock', t => {

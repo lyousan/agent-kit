@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { digest } from '../src/project.mjs'
+import { digest } from '../skills/jsk-swarm/scripts/project.mjs'
 
 const cli = fileURLToPath(new URL('../bin/jsk.mjs', import.meta.url))
 const commit = '49dd158d1076134a641b33efb035946536778336'

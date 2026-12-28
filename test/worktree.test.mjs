@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, readFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -325,6 +325,30 @@ function joinArgs(result, request) {
   return ['accept', '--run', result.run.id, '--dispatch', step.id, '--invite', result.invite,
     '--owner', step.owner, '--request', request]
 }
+
+test('workers accept from an identical skill in their own tree and reject different scripts', t => {
+  const {main, peer} = workspace(t)
+  const folder = '.agents/skills/jsk-swarm'
+  for (const root of [main, peer]) {
+    cpSync(new URL('../skills/jsk-swarm/', import.meta.url), join(root, folder), {recursive: true})
+  }
+  function run(cwd, ...args) {
+    const result = spawnSync(process.execPath, [join(folder, 'jsk.mjs'), ...args, '--json'], {cwd, encoding: 'utf8'})
+    assert.ok(result.stdout, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  const options = ['--task', 'a.md', '--coordinate', '1']
+  const {task} = run(main, 'context', ...options)
+  const lead = run(main, 'accept', ...options, '--version', task.version, '--owner', 'A',
+    '--stop', '交还', '--source', '同库工作树')
+  const invite = run(main, 'dispatch', '--binding', lead.binding, '--through', '1', '--step', 'one',
+    '--worker', 'W', '--tree', peer, '--write', 'src', '--goal', '验证接手')
+  const worker = run(peer, ...joinArgs(invite, 'worker-1'))
+  assert.equal(worker.run.state, 'active')
+  const guide = join(peer, folder, 'scripts/session.mjs')
+  writeFileSync(guide, readFileSync(guide, 'utf8') + '\n')
+  assert.equal(run(peer, 'progress', '--binding', worker.binding, '--message', '变化').error, 'MATERIAL_MISMATCH')
+})
 
 function workerTeam(t) {
   const group = team(t)

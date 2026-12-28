@@ -86,7 +86,7 @@ Agent 从项目规约找到原生入口，直接准备环境、运行测试或�
 
 用户可以用一句话说明目的，例如“接入 jsk，沿用现有 Matt 技能”或“只给这个项目装 tdd”。Agent 负责了解项目、提出建议和解释取舍，CLI 负责计算差异、复核并应用。已有明确约定时，用户只需确认一次实际改动。预览为空时直接报告已就绪。
 
-[工作流引导](../skills/jsk-setup/SKILL.md)随固定工具包分发。将工具包放在 `~/.local/share/jsk/<版本>/`，把其中的 `skills/jsk-setup` 链接或复制到宿主的用户级技能目录（例如 `~/.agents/skills/jsk-setup`）。用户可在空项目显式调用 `/jsk-setup 沿用现有约定`。宿主尚未发现入口时，也可明确指定工具包内的 SKILL.md 让 Agent 按原文引导。完成后由用户另行发起 `/jsk-swarm`。
+用户通过上游 `npx skills@latest add lyousan/agent-kit` 安装项目技能，随后调用一次 [`/jsk-setup`](../skills/jsk-setup/SKILL.md)。本地源码可直接用目录作为来源。jsk-swarm 自带运行脚本，其余入口使用同版 jsk-swarm。上游维护项目锁和恢复，固定工具包用于开发自举和离线分发。接入后由用户另行发起 `/jsk-swarm`。
 
 | 阶段 | Agent 的动作 | 用户看到什么 |
 |---|---|---|
@@ -107,7 +107,7 @@ Agent 从项目规约找到原生入口，直接准备环境、运行测试或�
 
 > 用户：帮我给这个项目接上 jsk。
 >
-> Agent：项目用 lyousan/bodapi 的 GitHub Issues，任务和领域文档都已齐全。建议保留现有 Matt 版本，只在项目里安装 jsk-swarm，记录本地来源和锁条目，并在 AGENTS.md 增加一行恢复说明。拟新增的内容是“会话中断或压缩后，先用 /jsk-swarm 继续当前任务，核对原 Run、授权与停止点。”按这个方案应用吗？
+> Agent：项目使用 lyousan/bodapi 的 GitHub Issues，任务和领域文档都已齐全。五个 jsk 入口已就绪，可以沿用现有 Matt 版本。建议在 AGENTS.md 补一行“会话中断或压缩后，先用 /jsk-swarm 继续当前任务，核对原 Run、授权与停止点。”按这个方案应用吗？
 
 ### 3.1.1 Agent 和自动化使用的 CLI
 

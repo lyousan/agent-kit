@@ -2,9 +2,23 @@
 
 jsk 通过 Skill 和本地脚本帮助 Agent 接手任务、保存约束、核对修改权，在压缩或中断后找回原任务。项目自行定义并执行测试、构建和验收。
 
+## 安装
+
+需要 Node.js 22.20.0 或更高版本。在目标项目根目录运行，选择项目级安装和全部五个 jsk 技能。
+
+```sh
+npx skills@latest add lyousan/agent-kit
+```
+
+在 Agent 中运行一次 `/jsk-setup`。Agent 会读取已有约定和 Matt 技能，展示需要补齐的内容。随后用 `/jsk-swarm` 接手任务。自选安装至少选 `jsk-setup` 和 `jsk-swarm`。运行脚本随 jsk-swarm 分发。
+
+项目共享 Git 来源的 `skills-lock.json`。新克隆或工作树用 `npx skills@latest install --frozen-lockfile` 恢复。升级前先交还在途任务并核对本地修改。
+
+本地源码也可以直接安装，例如 `npx skills@latest add ../agent-kit`。本地来源写入的相对路径需要在恢复时可访问。
+
 ## 当前进度
 
-当前候选为 `0.3.0-rc.1`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
+当前候选为 `0.3.0-rc.2`。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
 
 ## 从源码验证
 

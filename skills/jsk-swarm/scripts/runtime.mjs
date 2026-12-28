@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { kit, materials } from './kit.mjs'
+import { cliVersion, materials } from './kit.mjs'
 import { check, digest, projectAt } from './project.mjs'
 import { claimVersion, loadTasks } from './frontier.mjs'
 import { claims, occupancy, verifyScope, writeScope } from './claims.mjs'
@@ -284,7 +283,7 @@ function update(command, project, args, request, payload) {
   }
   check(!selection?.snapshot || args.refresh, 'REFRESH_REQUIRED', '认领 GitHub 任务需要 --refresh')
   const versions = safety || worker ? null : materials(project, rules)
-  const cli = selection ? JSON.parse(readFileSync(join(kit, 'package.json'))).version : null
+  const cli = selection ? cliVersion : null
   let prepared
   const reviewing = command.startsWith('review ')
   const transfer = command.startsWith('handoff ')

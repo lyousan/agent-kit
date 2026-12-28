@@ -26,7 +26,7 @@ jsk doctor --offline --json
 
 交互终端先选择，再一次确认整份差异。`--dry-run` 只读，优先于 `--yes`。自动化和 JSON 模式用 `--yes` 才应用，缺少选择返回 `MISSING_SELECTION` 和可选名称。分开预览与应用时，将预览的 `version` 作为 HASH 传回，保持选择和来源一致。按 `--skill` 自选，逗号分隔或重复传参。单目录或单文件可直接选中，集合需指定选择。以 `./` 明确本地路径。仓外目录导入项目的 `vendor/skills/`。
 
-固定副本包含安装器。源码开发先按包锁运行 `npm ci`。单独安装 jsk-swarm 时需要相同版本的 CLI，入口会核对项目的 `node_modules/jsk` 和 `~/.local/share/jsk/<版本>`。在安装项目中通过 `node .agents/skills/jsk-swarm/jsk.mjs status --json` 核对实际库。
+从仓库用 `skills add` 安装后，jsk-swarm 自带 CLI 与运行脚本。用 `node .agents/skills/jsk-swarm/jsk.mjs status --json` 核对实际库。项目按原锁恢复使用 `npx skills install --frozen-lockfile`。已安装的入口和项目导航配置可直接用 Node 运行。需要通过 init 追加技能时，固定包内置上游安装器，独立 Skill 在临时目录用 npm 准备 skills@1.11.0，离线仅使用缓存。源码开发按包锁运行 `npm ci`。
 
 安装通过 `skills@1.11.0` 准备项目级 universal 副本。工作树互斥文件为 `.jsk/init.lock`，进程退出后自动释放锁。遇到 `INIT_BUSY` 等当前安装结束，重新预览。预览变化或本地修改时先核对冲突。中断后运行 `doctor`，再用原选择重新预览并确认。准备期间中断需重新准备，官方锁已发布时只补缺失目录。旧的预览版本只适用于原现场。
 

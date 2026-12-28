@@ -1,8 +1,8 @@
 import { copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { files, kit } from '../src/kit.mjs'
-import { check, digest } from '../src/project.mjs'
-import { discover, folderSnapshot, inside } from '../src/skill-files.mjs'
+import { files, kit } from '../skills/jsk-swarm/scripts/kit.mjs'
+import { check, digest } from '../skills/jsk-swarm/scripts/project.mjs'
+import { discover, folderSnapshot, inside } from '../skills/jsk-swarm/scripts/skill-files.mjs'
 
 check([3, 4].includes(process.argv.length), 'USAGE', 'node scripts/pin.mjs <新目录> [已选技能集合目录]')
 const target = resolve(process.argv[2])

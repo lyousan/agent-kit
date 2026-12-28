@@ -1,87 +1,75 @@
-# bodapi 实际迁移与首波试用计划
+# bodapi #1238 · 接入 jsk、试用与旧流程退役
 
-2026-12-28 · 待选定业务范围 · jsk `0.3.0-rc.1`（`11bb408`） · [固定版清单](issues/13-release.md#comments) · [两仓演练](issues/12-migration.md#两仓复现记录)
+2026-12-28 · 试用候选 `0.3.0-rc.2` · [安装验收](issues/14-skills-add.md) · [两仓切回演练](issues/12-migration.md#两仓复现记录)
 
-先在独立工作树用固定版交付一波真实业务，业务 PR 只带业务变更。通过后再用独立的接入 PR 改项目默认入口。旧脚本的退役单独验收。第一波结束时，维护者应能从父票找到当前候选、验证结果和继续位置，并能在需要时交回旧流程。
+## 1. 安装并开始试用
 
-## 1. 选票和授权
-
-**首选 #246 的嵌套参数展示。** 现有票的两条补充评论已经缩小范围。参数表和 Try-It 已共用数据源，`bodapi-app/src/lib/endpoint-parameter-docs.ts` 的普通参数仍只遍历顶层 properties。#1217、#1226 明确将 #246 单列。核过相关搜索结果，#1003 和 #1234 均已合入 main。选票当天仍要按 `docs/agents/issue-tracker.md` 重查票、分支、评论、关联 PR 全状态及主线差异。
-
-| 当前事实 | 对试用的影响 |
-|---|---|
-| GitHub 主仓 `lyousan/bodapi`，main 与本地 origin/main 同为 `8d526353`，本地 github/main 为 `41105573` | 从刷新后的 origin/main 建工作树，记录完整 SHA。逐个核实推送目标，排除镜像 |
-| 查询时全仓开放 PR 为 0，#246 为 open、ready-for-agent，无原生父子关系或阻塞。RC 只读刷新识别 3 项验收，frontier 含 #246 | 目前可按单票读取。完整 Wave 交付需要同仓原生父子关系和计划行 |
-| #1208 讨论拆票、重规划和协调者接管。#1238 涉及双环境真实业务冒烟及生产配置 | #1208 用作恢复体验的参考。#1238 留给独立的运维交付，避免流程试用与生产变更同时进行 |
-| 原主树干净，另有 `lyousan/seo-w3` 工作树和未跟踪的 `output/`。jsk 当前零占用 | 从新工作树、新会话开始。核查旧绑定、Orca 任务与未决写入，原 SEO 工作树由原负责人处理 |
-
-建议由 Owner 确认 #246 是否按下表分波、是否允许追加子票及计划、首波交付上限。首次授权可以仅到规格预览。若保持单票，使用单票执行与独审，记录实际覆盖范围，另选有原生子票的 Wave 验证自动交付。
-
-| 建议波次 | 可验证的行为 | 交付边界 |
-|---|---|---|
-| Wave 1 · T01 | 文档和 Try-It 一致呈现嵌套对象、数组与必填关系，核对实际请求结构。原顶层样例输出逐字节一致 | 本次首选。先定路径表示、必填传播、深度上限、循环和 `$ref` 边界。核实后台预览、MCP、llms.txt 等共享调用方。以定向测试和一次真实页面操作交付 |
-| Wave 2 · T02 | `oneOf` 分支互斥关系可识别，切分支后的请求与文档一致 | 依赖 T01 的路径契约，另行授权。保留父票至全部验收完成。SEO 快照和索引策略继续沿用现有约定 |
-
-若 T01 无法独立交付，先合并验收范围再发布计划。每票附上可使回归测试失败的反例。具体语义以 Owner 与项目现行契约为准。
-
-## 2. 试用准备
-
-1. 由 Coordinator 阅读 bodapi 的 AGENTS、`docs/agents/` 四角色、issue-tracker、repo-layout 及旧 PR 的项目规则。记录授权的角色、可替换条件、写入路径、停止点和回退负责人。确认本波以 jsk 作为唯一写入流程，旧技能供查阅。若旧任务尚有写者或在途操作，先由原流程收尾。
-2. 从核实后的主线建一棵协调树、一棵实施树，分支各自独立。用 Git Common Directory 和 `status --json` 核实共享库。协调者持协调权，首轮并发上限 1。Orca 负责会话和派工实例，记录 Run、Task、Dispatch 的精确关联，Worker 在自己的工作树接手。
-3. 每棵树先核对 `skills-lock.json` 和现有技能。当前 v2 锁有 48 项，原主树离线预览复用 42、缺 Ponytail 系列 6 项，新树按实际缺口恢复。由 `/jsk-setup` 预览冻结恢复，保留同名修改与用户级技能。确认后按原锁补齐，复核摘要。Team 预览的 10 项复用、4 项新增仅描述预设差量。
-4. 试用期间从用户级固定工具包显式加载四入口，或在每棵树被忽略的 `.agents/skills/` 中仅对空缺名称建立到同版工具包的本地链接。清点同名入口及加载路径。先查 status，再读 context。无 Hook 也按 Skill 显式恢复。保留原项目锁和共享 Hook，宿主自动提示单独在接入 PR 验证。
-5. 规格草案在独立规划目录保留。bodapi 当前未统一忽略 `.scratch/` 和 `.jsk/`，核实 Git 状态，移出试用材料后再固定业务候选。
-
-## 3. 执行第一波
-
-建议的首次试用指令
-
-> /jsk-spec 请核对 bodapi #246 和最新评论，按两波方案整理本地规格。先把 T01 可独立交付的范围、待定语义、拟新增的票和依赖给我看，止于只读发布预览。
-
-协调者在已接入的工作树中按下列顺序核对。第一段可用于本地草案完成后的预览。发布前另行核对授权。
+在 Orca 中从最新 `origin/main` 创建 bodapi 工作树。在新工作树根运行下面一条命令，选择全部五个 jsk 技能。
 
 ```sh
-node .agents/skills/jsk-swarm/jsk.mjs status --json
-node .agents/skills/jsk-swarm/jsk.mjs spec --task .scratch/246-jsk/spec.md --repo lyousan/bodapi --parent 246 --refresh --json
+npx skills@latest add lyousan/agent-kit -a universal --no-lockfile
 ```
 
-发布回读后以实际 T01 编号替换 `CHILD_NUMBER`。核对 Wave 1 为最早复核点、子票在 frontier、角色和停止点明确，再按[父票派工规约](../../skills/jsk-swarm/references/commands.md#github-team)接手。
+在新会话中运行以下指令。
+
+```text
+/jsk-setup 用 #1238 试用 jsk，沿用 bodapi 的项目约定和 Matt 技能，保留旧流程供切回。
+```
+
+Agent 只读核对通过后，用 `/jsk-spec #1238 复用原票，先给我看拆票和 Wave 计划` 开始规划。
+
+## 2. Agent 负责的接入核对
+
+- 试用时用 `--no-lockfile` 将安装变更留在本地，记录来源提交和实际版本。已有同名定制先保留。试用目录由 Git 忽略，各工作树核对相同内容。正式接入时通过上游 CLI 安装并提交锁。
+- 核对 status、项目角色、主仓、多远端基线与写者。新工作树按项目原锁补齐已有依赖，缺项先核对来源和本地修改。每棵树的旧绑定在各自 Git 目录的 `bodapi-implement/`。旧写者先交还。#1238 的派工、审查记录、状态写回与交付只用 jsk，保留 bodapi 的业务规则与原生测试。新会话避开旧绑定，压缩后用 `/jsk-swarm 继续 #1238` 恢复。
+- 试用期间 `doctor` 会把锁外的本地技能标为 UNMANAGED。核对本次新增的五个目录、来源摘要和加载版本，保留原导航及 Hook。宿主实际发现与恢复提示在真实会话中核验。
+- 在 `8d526353` 的独立 clone 中，用 skills 1.12.2 从本地源码安装，默认新增 5 项且保留原 48 项，Team 预览复用 14 项。使用试用参数后原锁逐字节一致、Git 干净，直接读取 #1238 成功。Git 来源的冻结恢复在本机镜像验证。
+
+## 3. 以 #1238 验证交付
+
+截至 2026-12-28，#1238 为 open、ready-for-agent，9 项验收，无原生子票、阻塞边或评论。RC 的单票 frontier 包含 #1238。按业务主题、分支及票号重查所有状态的 PR、子票与主线。完整派工和 PR 流程需要原生父子关系与唯一计划行。复用原票，保留正文和人工计划。
+
+**先核对 test 余量。** 票中记载临时权益于北京时间 2027-01-04 10:26 到期，复验时剩 8 积分，可能提前耗尽。由运维核实现状、可持续时长及临时补给方案。站址手工补丁也会被完整同步替换，首次同步前先确认持久配置与回退材料。
+
+| 建议波次 | 子票草案 | 合入与联验边界 |
+|---|---|---|
+| 1 | T01 内部产品和长期权益 | 幂等初始化和迁移，隐藏与专用授权分开验收。覆盖管理员、公开面、直达与热缓存、普通客户、历史账务和存量授权。核对跨环境隔离、临期、耗尽、补给、轮换和回退。保留可用的旧探针至替代路径已验证 |
+| 2 | T02 网关、发布与自愈探针，依赖 T01 | 本环境专用身份经网关命中内网 Echo，核实 200 和业务响应、计量、无额外公开入口。用隔离环境或 test 验证缺配置、失效和错误响应能阻止误报，恢复后同清单成功。明确切换与回退时机 |
+| 3 | T03 双环境站址与缓存，可提前准备 | 按 ADR-0002 持久传递站址。验证完整同步、重建、重启、定向缓存刷新、冷热门页及索引链接，复核 test 的隔离头、robots、站点地图和 production 的主域。与 T02 共用的部署配置指定唯一写者 |
+
+以上为施工建议。发布规划前确认每波可独立合入，若探针强制启用会阻断现有发布，先确定兼容切换顺序。第 9 项双环境发布联验留在父票，跟踪至实际部署完成。
 
 ```sh
-node .agents/skills/jsk-swarm/jsk.mjs context --task '#246' --repo lyousan/bodapi --wave 1 --only CHILD_NUMBER --coordinate 1 --refresh --json
+node .agents/skills/jsk-swarm/jsk.mjs spec --task .scratch/1238-jsk/spec.md --repo lyousan/bodapi --parent 1238 --refresh --json
 ```
 
-| 步骤 | 执行者与入口 | 完成依据 |
-|---|---|---|
-| 规格预览 | Coordinator 用 `/jsk-spec`，按 #246 最新评论起草 P 场景、子票、直接依赖和两行六列进度表，显式映射 `--parent 246` | 复用原票，原文及评论保留。独立副本用临时两票草案只读预览已匹配 #246，首个拟执行动作是创建 T01。正式草案重新核对全文 |
-| 规格发布 | 经授权按预览逐项补票、原生关系和唯一的计划评论。每次写后回读，保存实际票号和评论版本 | T02 受 T01 阻塞。Wave 1 仅包含 T01。发布 Run 交还后再接手执行 |
-| 接手与实施 | Coordinator 用 `/jsk-swarm` 从父票限定 Wave 1 和 T01 的真实编号。派一名 Implementer 按项目 TDD 约定工作。整合也需取得相应修改权 | 记录基线、分支、预留和实际绑定。仅协调者按授权更新父票执行评论和本波进度行，保护其他行与人工内容 |
-| 中断续接 | 首个可复验候选产生后，记录决定、剩余项、未决和停止点。由协调者在安全点做一次真实会话续接 | 找回同一 Run 和 Dispatch。重读原票、规约和授权，核对 Orca 归属及未读消息，确认恢复后继续。无重复派工、重复评论或权限提升 |
-| 验证与独审 | 实施者交回提交与定向测试。协调者核对完整候选。全新只读 Reviewer 执行 `/jsk-review`，从 Spec、Standards、Ponytail View 审查 | 固定基线、HEAD、tree 和 clean 状态。成立的 Must fix 交回修复，更新候选后由新会话复审。记录裁决、首败与重试 |
-| 交付 | Coordinator 经授权用 `/jsk-pr` 创建或复用本波唯一 PR，核对远端 head 和合并树。按项目规则触发并跟进 Heavy | PR 只关闭本波子票。按停止点交还或继续跟进，核对 Fast、Heavy 和全部适用 CI 后才可按授权合并 |
-| 核销 | Coordinator 回查实际合并提交、main 包含关系、子票 completed 和原计划行。回读新旧入口 | 父票保留，下一复核点指向 Wave 2。记录 PR、CI、审查、Run、回退依据和剩余问题。交还后无在途操作或遗留占用 |
+独立副本用临时三票草案只读验证，匹配原父票 #1238，首个拟执行操作为创建 T01。正式草案逐项覆盖 9 项验收后再预览。获发布授权后按 [规格发布规约](../../skills/jsk-spec/SKILL.md#增量发布) 逐项补子票、原生关系和六列计划，回读实际编号和评论 revision，交还发布 Run。以实际编号替换 `CHILD_NUMBER`。
 
-接手时把交付上限写入 Run。仅草稿时省略 `--delivery`，其余按授权选 push、pr 或 merge。发布、评论、推送、PR、Heavy 打标和合并逐项核对已获授权。若止于 PR，交还前写清 CI 跟进人和剩余动作。
+```sh
+node .agents/skills/jsk-swarm/jsk.mjs context --task '#1238' --repo lyousan/bodapi --wave 1 --only CHILD_NUMBER --coordinate 1 --refresh --json
+```
 
-### 项目验收
+1. **接手与恢复。** 核实最早复核点、基线、角色和权限。首波由 Coordinator 按[父票派工规约](../../skills/jsk-swarm/references/commands.md#github-team)派一位 Implementer。记录 Run、Orca 派工、候选、待办与停止点。首次可复验候选产生后实际换会话一次，核实原写者停写、原 Run、派工与未决操作，验证无重复派工和重复评论。
+2. **独审与 PR。** 全新只读 Reviewer 按 Spec、Standards、Ponytail View 执行 `/jsk-review`。按裁决返修并复审。干净候选运行 `just pr-preflight` 与 `node ops/ci/pr-scope-report.js --base origin/main`。每波一个 PR，首行 `Closes #本波子票`，保留唯一完整 Heavy 块、证据、首败、重试和回退。核实实际合并树与 Fast、Heavy 及适用 CI。评论、推送、PR、Heavy 打标、合并及环境发布分别按授权执行。
+3. **核销。** 回读 main、子票 completed 与本波计划。获环境授权后先完成 test 全量同步与滚动发布。Owner 在 production TOML 启用 `[roles.api_service]`，核实配置编译结果、镜像与就绪状态，获生产窗口授权再联验。两环境分别留存脱敏清单、业务响应、`deployed / recorded`、体检、浏览器和缓存证据。父票逐项核销，生产待验期间保持开放。
 
-- 从 `bodapi-app` 的 `test:unit` 入口运行参数文档及相关消费端用例。页面变更遵循项目 UI 规约，验证嵌套参数展示、填写及请求序列化。保存样例、测试与页面证据。
-- 在干净候选树运行 `just pr-preflight` 和 `node ops/ci/pr-scope-report.js --base origin/main`。正文首行关联本波子票，保留唯一完整 Heavy 块、统计、证据、风险和回滚。核对项目解析结果与原生报告。预检、Fast、Heavy 分项记录。
-- 核对实际双父合并树、最新运行与 attempt、适用检查集合和首败。未分类路径沿用项目的 all 回退。基线、候选或合并树变化时重新核实受影响的验证与独审。标签重打及取消过期任务沿用 bodapi 的授权规则。
+## 4. 中途切回与完成后清场
 
-## 4. 停止与切回
+1. 停止新派工，逐人确认停写或可靠隔离。保存工作树、分支、候选、未提交差异、未读消息、裁决和下一步。结果不明时保留占用，按原请求核实 Orca、评论、推送、PR、Heavy、合并和部署。暂停中的 Run 单独核实取消或继续授权。
+2. 核清后按原 Run 交还，回读每棵树的 status、相关 Run 和看板，检查 `held=false`、`pending=null`、相关占用与在途派工均已清零。用旧 `checkpoint.py summary 1238` 对照 jsk 刷新结果，核对计划行、执行评论、PR、候选、下一步和停止点。差异由协调者核实并补交接记录。
+3. 核对安装清单和摘要，只移出本次新增且内容未变的试用目录。保留原有技能、锁、Git 历史、指针和 Runtime 数据。重跑 `node --test tests/workspace/quality/bodapi-checkpoint.test.js`，验证旧入口可读。若需要继续旧流程，经授权后从新会话重新绑定。业务部署回退由项目按环境单独处理。
 
-| 触发条件 | 处置 |
-|---|---|
-| 原写者失联、宿主归属不清、收到暂停 | 停止新派工，保留占用，逐位核对停写或可靠隔离。会话恢复与解除暂停分别确认 |
-| 发布、写评论、推送或合并结果不明 | 保存原请求，回查原操作、评论版本、远端 SHA、PR、标签事件和合并状态。结果不明期间保持冻结，确认未生效后才按授权重试 |
-| 并发编辑、规则变更、候选漂移 | 保留人工内容，重新读取来源、候选和受影响证据。标明下一项需要谁裁决 |
-| 决定切回旧模式 | 核清在途操作，保存分支、提交、未提交差异、未读消息和下一步。交还并回查写权，仅移走本次创建且内容未变的链接或副本。恢复涉及的导航、Hook 与锁。新会话经授权后重新绑定旧入口 |
+## 5. #1238 完成后，分两个 PR 退役
 
-在同一父票上用旧 `checkpoint.py summary` 和 jsk 只读刷新比对 Wave、PR、候选、待办与停止点。确认只有一位写者。切回流程保留已发布的业务事实，业务代码回滚由项目另行裁决。
+### PR A · 默认接入
 
-## 5. 试用后迁移
+- 按项目约定先建 Issue。记录切换前提交、原锁、导航、Hook、各工作树的忽略文件与回退负责人。远端包含该版本后用 `npx skills@latest add lyousan/agent-kit` 安装，核对五个条目的来源、提交和摘要。在新工作树用 `npx skills@latest install --frozen-lockfile` 验证项目锁和实际运行。
+- 用 `/jsk-setup` 引导新树，`/jsk-spec` 接规格，`/jsk-swarm` 接派工与恢复，`/jsk-review` 接独审，`/jsk-pr` 接交付。更新 AGENTS、repo-layout、issue-tracker 和角色文档。把预设计、重规划、返修、同树 Heavy、过期 CI 和项目验收规则留在受跟踪的 bodapi 文档中。
+- Codex 的 compact/resume 改接同版 `jsk.mjs hook`。旧实现保留供切回。干净 clone、新 worktree、已有本地技能修改三种现场分别验证冻结恢复、同名冲突保护、真实宿主压缩与重启、关闭 Hook 后手工恢复。验证一次切回，再从安装说明复现接入。
 
-1. **默认接入 PR。** 首波真实交付和切回验收通过后，在 bodapi 独立开接入 Issue。落实工具包版本、每树恢复方式和回退路径。当前 repo-layout 要求外部技能仅提交锁，而本地 Team 安装会写入 `vendor/skills`。优先验证可固定上游提交的来源与新克隆冻结恢复。采用仓内副本时，先明确目录约定与 Heavy 分类。同步更新 AGENTS、repo-layout、四角色中涉及旧入口的指引和 Codex Hook，验证实际压缩与重启。
-2. **旧入口退役 PR。** 查清所有旧写者与脚本调用方，迁移 `tests/workspace/quality/bodapi-checkpoint.test.js` 的覆盖，验证历史计划仍可读。保留博客、媒体、landing、产品打包、tidy-workspace 和 todo 等专用技能。移除旧入口后重跑原生守卫、新克隆恢复和故障切回。
-3. **放行记录。** 将实际票号、Run、候选、独审、PR、CI、合并核销与切回证据回填本计划。若发现 jsk 通用缺口，在 agent-kit 用上一个已验固定版接手修复，独立验收后再换版。bodapi 和 prismitm 分别判定迁移状态。
+### PR B · 删除旧实现
+
+- 逐棵树核实旧任务、旧会话及在途写入全部收尾。查找 `bodapi-skill-init`、`bodapi-spec`、`bodapi-implement`、`bodapi-pr` 和 `checkpoint.py`、`coordination.py`、`handoff.py` 的调用，包括文档链接、Hook、测试、CI 和本地自动化。保留历史评论标记及可读取的快照。
+- 先迁移 `tests/workspace/quality/bodapi-checkpoint.test.js` 的有效覆盖。对照 #1217、#1238 验证历史读取、人工计划保护、过期 revision、响应丢失、并发编辑、跨会话接手和验证回执。确认项目内还有可运行的回归入口。
+- 删除上述四个旧技能目录以及已替换的调用。保留 `bodapi-blog`、`bodapi-media`、`bodapi-landing`、`bodapi-product-bundle`、`tidy-workspace`、`todo` 和现有上游依赖。重跑冻结恢复、项目预检、独审和实际 CI。验收条件为活动调用方归零、新会话可接手、历史可读、回退可复现。
+- 已合并后需回退时，先停写并核实现场。通过独立 revert PR 先恢复 B 删除的实现，再按需回退 A 的导航、锁与 Hook。按回退后的锁恢复各树，复查旧测试和恢复提示，明确唯一写者后续接。保留业务 PR 和已发生的部署记录。

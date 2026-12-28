@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { skillHeader } from '../src/skill-files.mjs'
+import { skillHeader } from '../skills/jsk-swarm/scripts/skill-files.mjs'
 
 const kit = fileURLToPath(new URL('..', import.meta.url))
 const cli = join(kit, 'skills/jsk-swarm/jsk.mjs')
@@ -71,7 +71,7 @@ test('user-level setup previews a clean project and hands off to the installed s
   assert.equal(run(swarm, 'context').rules.tracker, 'local')
   const result = run(entry, 'doctor', '--offline')
   assert.equal(result.blocked, false)
-  assert.equal(result.skills[0].cli.entry, entry)
+  assert.equal(result.skills[0].cli.entry, swarm)
   assert.equal(existsSync(join(cwd, '.jsk/runtime')), false)
 })
 

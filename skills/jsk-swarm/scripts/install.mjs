@@ -1,11 +1,12 @@
-import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util'
-import { installSkills, version } from 'skills'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { kit } from './kit.mjs'
 import { folderSnapshot, skillHeader } from './skill-files.mjs'
 import { dependencies } from './catalog.mjs'
@@ -76,12 +77,29 @@ function copySources(stage, root, rows) {
   }
 }
 
-function restore(stage, plan, rows) {
+// Only optional additions need the upstream installer. The workflow and
+// runtime run directly from the skill, without project npm dependencies.
+async function installer(stage, offline) {
+  let root = kit
+  if (!existsSync(join(kit, 'node_modules/skills/package.json'))) {
+    root = mkdtempSync(join(stage, 'installer-'))
+    const args = ['install', '--prefix', root, '--no-save', '--ignore-scripts', '--no-audit', '--no-fund']
+    if (offline) args.push('--offline')
+    const result = spawnSync('npm', [...args, 'skills@1.11.0'], {cwd: stage, encoding: 'utf8'})
+    check(result.status === 0, 'INSTALLER_MISSING', result.error?.message || result.stderr)
+  }
+  const resolvePackage = createRequire(join(root, 'package.json')).resolve
+  const {installSkills, version} = await import(pathToFileURL(resolvePackage('skills')))
+  check(version === '1.11.0', 'INSTALLER_VERSION', '需要 skills@1.11.0，实际为 ' + version)
+  return {installSkills, cli: resolvePackage('skills/bin/cli.mjs')}
+}
+
+function restore(stage, plan, rows, cli) {
   // Only missing entries reach the upstream installer.
   const skills = Object.fromEntries(rows.map(row => [row.name, row.locked]))
   writeFileSync(join(stage, 'skills-lock.json'), JSON.stringify({version: 2, skills}))
   copySources(stage, plan.root, rows.filter(row => row.sourceType === 'local'))
-  const result = spawnSync(process.execPath, [join(kit, 'node_modules/skills/bin/cli.mjs'),
+  const result = spawnSync(process.execPath, [cli,
     'install', '--agent', 'universal', '--frozen-lockfile', '--no-config', '--no-telemetry'],
     {cwd: stage, encoding: 'utf8'})
   if (result.status !== 0) {
@@ -92,7 +110,7 @@ function restore(stage, plan, rows) {
   }
 }
 
-async function stageSource(stage, plan, rows) {
+async function stageSource(stage, plan, rows, installSkills) {
   const first = rows[0]
   let source = first.source
   if (first.sourceType === 'github') {
@@ -117,16 +135,17 @@ async function recheck(plan, inspect) {
 }
 
 async function install(plan, additions, inspect, stage) {
+  const {installSkills, cli} = await installer(stage, plan.offline)
   const {root, lock} = plan
   const stagedLock = join(stage, 'skills-lock.json')
   // Upstream migration discards missing v1 hashes. Prepare those sources on a
   // fresh lock, then compare the installed bytes using the original v1 format.
   if (plan.frozen && lock.version === 2) {
-    restore(stage, plan, additions)
+    restore(stage, plan, additions, cli)
   } else {
     if (lock.hash && !plan.frozen) copyFileSync(lock.path, stagedLock)
     const groups = Map.groupBy(additions, row => JSON.stringify([row.source, row.commit]))
-    for (const rows of groups.values()) await stageSource(stage, plan, rows)
+    for (const rows of groups.values()) await stageSource(stage, plan, rows, installSkills)
   }
   verifyLock(plan, stagedLock, additions)
   await recheck(plan, inspect)
@@ -151,7 +170,6 @@ export async function apply(plan, inspect) {
   const configure = plan.workflow?.files.some(file => file.add)
   const reuse = {...plan, mode: 'apply', installed: []}
   if (!additions.length && !configure) return reuse
-  check(version === '1.11.0', 'INSTALLER_VERSION', '需要 skills@1.11.0，实际为 ' + version)
   const {root} = plan
   const guard = join(root, '.jsk/init.lock')
   for (const path of [guard, plan.lock.path]) {

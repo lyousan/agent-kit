@@ -8,7 +8,7 @@ metadata:
 
 # /jsk-pr
 
-CLI 0.3.0-rc.1 · 从协调工作树使用同版 jsk-swarm 目录下的 jsk.mjs。先核实 status、原授权、项目规约、当前阶段、在途操作和控制。中断按 /jsk-swarm 恢复。只查现有 PR 用 pr --repo OWNER/REPO --pull N --refresh --json。
+CLI 0.3.0-rc.2 · 从协调工作树使用同版 jsk-swarm 目录下的 jsk.mjs。先核实 status、原授权、项目规约、当前阶段、在途操作和控制。中断按 /jsk-swarm 恢复。只查现有 PR 用 pr --repo OWNER/REPO --pull N --refresh --json。
 
 ## 交付材料
 

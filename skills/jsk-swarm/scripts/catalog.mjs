@@ -111,10 +111,23 @@ export function catalog(root, args, problems, locked = {}) {
   const selected = new Set()
   const inputs = args.source ? [...args.source] : [matt.source]
   const bundled = workflowSkills.map(name => join(kit, 'skills', name))
+    .filter(path => existsSync(join(path, 'SKILL.md')))
   if (!args.source || args.workflow || args.preset === 'team') inputs.push(...bundled)
   for (const input of new Set(inputs)) {
     if (bundled.includes(input) && !args.source?.includes(input) && available.has(basename(input))) continue
     try {
+      // skills add already installed these entries. Use its provenance, never import
+      // the target directory back into vendor as a second local source.
+      if (bundled.includes(input) && !args.source?.includes(input) && inside(join(root, '.agents/skills'), input)) {
+        const name = basename(input)
+        const file = join(input, 'SKILL.md')
+        const header = skillHeader(readFileSync(file, 'utf8'), file)
+        check(header.name === name, 'NAME_MISMATCH', file)
+        const entry = locked[name]
+        available.set(name, [{...header, ...folderSnapshot(input), source: entry?.source || input,
+          sourceType: entry?.sourceType, commit: entry?.commit, skillPath: entry?.skillPath || 'SKILL.md'}])
+        continue
+      }
       const repo = input.match(/^(?:https:\/\/github\.com\/)?([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?(?:@([a-f0-9]{40}))?\/?$/i)
       const remote = repo && (input === matt.source || !existsSync(resolve(root, input)))
       const skills = remote ? githubSkills(repo[1].toLowerCase(), repo[2], args.refresh) : localSkills(root, input, locked)

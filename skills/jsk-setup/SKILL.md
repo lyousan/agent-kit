@@ -6,13 +6,15 @@ disable-model-invocation: true
 
 # /jsk-setup
 
-CLI 0.3.0-rc.1 · Node ≥ 22.20.0
+CLI 0.3.0-rc.2 · Node ≥ 22.20.0
 
 仅在用户调用时执行。先看项目，给出一份建议。用户只需决定项目里找不到答案、且会改变结果的事项。一次问一件，说明推荐理由，接受自由回答。直接用用户的话说明改动，命令和版本由你处理。
 
 ## 看现场
 
-从本 Skill 的真实目录向上两级找配套工具包。单独复制的 Skill 可查 `~/.local/share/jsk/<版本>` 或项目的 `node_modules/jsk`。核对 `package.json` 的 name 为 jsk、version 与上方一致。以下 `jsk` 代表在目标项目根运行 `node "<工具包绝对路径>/bin/jsk.mjs"`。找不到时告知所需版本和缺少的路径，请用户提供匹配的完整工具包，保留项目现场。
+通过 `skills add` 安装后，从本 Skill 真实目录旁的 `../jsk-swarm/` 读取同版 SKILL.md 和命令规约。以下 `jsk` 代表在目标项目根运行 `node .agents/skills/jsk-swarm/jsk.mjs`。宿主使用其他位置时用相应入口的绝对路径。只选了 setup 时，按项目锁或原安装来源补选同版 jsk-swarm。旧版单独复制的引导仍可用同版固定包的 bin/jsk.mjs。
+
+先单独运行 `jsk status --json`。存在相关在途任务时先核实归属和恢复状态，保留运行中的版本。
 
 运行 `jsk context --json` 和 `jsk doctor --offline --json`，核对 root 和 cli。读 AGENTS.md、CLAUDE.md、相关 rules.documents 原文和 skills-lock.json。对照现有任务、项目技能、用户级同名副本和宿主实际加载路径。全局可见只能证明存在该副本。doctor 退出非零时读具体问题，区分本次选择和无关存量问题。
 
@@ -20,9 +22,10 @@ CLI 0.3.0-rc.1 · Node ≥ 22.20.0
 
 ## 只预览用户需要的内容
 
+- 已通过 `skills add` 安装的 jsk 入口直接复用。已有 Matt 技能按原项目约定使用。安装了五个 jsk 入口即可走规格、执行、独审和 PR 流程。只有用户也选了 Daily 时才需要 Team 组合。用户明确只试用某张票时，核对入口、任务来源、原写者和试用优先级，止于只读报告。使用 `--no-lockfile` 的试用副本会显示 UNMANAGED，核对其来源与实际内容。
 - 接入工作流用 `jsk init --workflow --offline --dry-run --json`。默认只接入 jsk-swarm 和缺少的项目约定，沿用已有 Matt 技能。新项目推荐本地 Markdown。已有任务规则按原文复用。用户选择 GitHub 时用 `--tracker github --repo owner/repo`，多仓先读项目映射，无法确定主仓再问。仅有 Git 远端时保留本地建议。
 - 用户只想用某个技能且宿主已加载合适副本，直接说明用法。明确要求项目安装单项时用 `jsk init --skill tdd --dry-run --json`，替换成所选名称，跳过工作流配置。只在明确选择时加入 `--preset daily` 或工作流的 `--ignore`。Matt 的 setup 由用户另行调用。
-- 用户希望从规格、执行、独审走到 PR 时推荐 Team，说明会加入 Daily 及四个 jsk 入口。先核对既有 Matt 来源与锁。选择 Team 后用 `jsk init --preset team --dry-run --json`，需要补导航时再加 `--workflow`。使用配套离线包时加 `--source <工具包>/vendor/skills --offline`。只要某个入口用 `--skill jsk-spec`、`--skill jsk-review` 或 `--skill jsk-pr`，会带上配套 jsk-swarm。
+- 选择 Team 后用 `jsk init --preset team --dry-run --json`，需要补导航时再加 `--workflow`。先核对既有 Matt 来源与锁。配套离线包可加 `--source <工具包>/vendor/skills --offline`。已装入口有缺项时按原来源和版本补齐。追加技能需使用上游安装器，完整固定包已内置，独立 Skill 按需在临时目录通过 npm 准备 skills@1.11.0，离线仅用缓存。
 - 离线来源用 `jsk init --source ./vendor/skills --skill tdd --offline --dry-run --json`。缺项时说明所需本地材料。在线安装需说明下载来源，显式允许远端查询后才用 `--refresh`，去掉 `--offline`。
 - 用户要离线恢复已有项目时用 `jsk init --offline --frozen-lockfile --dry-run --json`。只按原锁恢复。先看缺失的本地来源、条件依赖、已修改副本和缺少的远端条目。缺项时列出名称与路径，等材料齐全后重新预览。应用后核对锁文件与预览前逐字节一致。
 
