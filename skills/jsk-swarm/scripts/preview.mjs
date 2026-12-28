@@ -34,6 +34,32 @@ function readLock(root, problems, frozen) {
   return {path, version: data.version, skills: data.skills, hash: digest(bytes)}
 }
 
+export function versionStatus(root, run) {
+  const result = {cli, run: run?.cli, skills: [], mismatches: []}
+  let lock
+  try {
+    lock = readLock(root, [], true)
+  } catch {
+    result.mismatches.push('skills-lock.json')
+    lock = {skills: {}}
+  }
+  if (run?.cli && run.cli !== cli) result.mismatches.push('run')
+  for (const name of entries) {
+    const locked = lock.skills[name]
+    const path = join(root, '.agents/skills', name)
+    if (!locked && !existsSync(path)) continue
+    const row = {name, path, locked, issues: []}
+    inspectFolder(row, lock.version, false)
+    const matchesLock = locked?.computedHash ? row.installedHash === locked.computedHash : undefined
+    const version = row.cli?.required
+    const issues = row.issues.map(issue => issue.code)
+    if (issues.some(code => code !== 'UNMANAGED')) result.mismatches.push(name)
+    result.skills.push({name, version, lockedCommit: locked?.commit,
+      lockedVersion: locked?.version || (matchesLock ? version : undefined), matchesLock, issues})
+  }
+  return result
+}
+
 function globalCopies(folder, target) {
   const directories = new Set([
     join(homedir(), '.agents/skills'), join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'skills'),

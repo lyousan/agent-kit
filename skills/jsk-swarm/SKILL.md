@@ -6,9 +6,9 @@ disable-model-invocation: true
 
 # /jsk-swarm
 
-CLI 0.3.2 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执行本 Skill 旁的 `node jsk.mjs`（使用实际路径）。加 `--json` 读结构化结果。
+CLI 0.3.3 · Node ≥ 22.20.0 · Hook 可选。以下 `jsk` 指从项目根执行本 Skill 旁的 `node jsk.mjs`（使用实际路径）。加 `--json` 读结构化结果。
 
-先单独查 `jsk status --json`，核对项目导航、用户授权及停止点。只看面板用 `jsk board`，向用户报告负责人、阻塞和待裁决事项。已有 Run 或发生压缩，先恢复。
+先单独查 `jsk status --json`，核对项目导航、用户授权及停止点。status 的 versions 列出 CLI、项目安装和锁偏差。不同工作树可并行推进不同规格，合并时由 Agent 处理冲突。只看面板用 `jsk board`，向用户报告负责人、阻塞和待裁决事项。已有 Run 或发生压缩，先恢复。
 
 用户指定 jsk 时，本次工作包与各派工树统一用 jsk 接手、记录和交还。项目角色、原生验证与交付条件继续适用。遇到旧工作流指令，指出冲突，沿原 Run 核实在途写者；切换入口交给 /jsk-setup。
 

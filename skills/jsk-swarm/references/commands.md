@@ -131,8 +131,8 @@ jsk context --task task.md --write src/api --write test/api.test.mjs --json
 jsk accept --task task.md --write src/api --write test/api.test.mjs --version HASH --owner SESSION --source SOURCE --stop STOP --json
 ```
 
-- 同一 Git 仓库使用同一版工具。默认占用全仓。需要并行时，为每张票明确列出授权的文件或目录，按相同顺序重复传入 `--write`。本地票自身也受保护。`--scope` 记录文字说明。
-- 每棵工作树一位写者。分支取实际 HEAD 引用，分离 HEAD 只跳过分支比较。不同分支也按仓内相对路径比较，目录覆盖子路径。大小写与 Unicode 等价形式保守合并。仓内链接同时占用原路径和实际目标。使用明确路径，避开仓外、父级跳转、Git 元数据、悬空链接、硬链接和通配符。
+- 不同工作树可并行实施不同规格，允许修改同名路径。Agent 在整合时处理冲突。接手和派工默认使用当前或指定工作树。需要限定范围时用 `--write`，预览和接手按相同顺序传入路径。`--scope` 记录文字说明。
+- 同票、同工作树、同分支或嵌套树中同一实际写入位置只允许一位写者。分支取实际 HEAD 引用，分离 HEAD 只跳过分支比较。按实际磁盘位置比较，目录覆盖子路径。大小写与 Unicode 等价形式保守合并。仓内链接同时占用原路径和实际目标。使用明确路径，避开仓外、父级跳转、Git 元数据、悬空链接、硬链接和通配符。
 - `status` 的 `run` 属于当前工作树，`claims` 列出共享库全部占用。单票看 `busy`，任务图看 `reasons`，按 `resource`、`target`、`occupied` 和 Run 核实。旧版持权记录按全仓处理。
 - `CLAIM_CHANGED` 或 `AMBIGUOUS_TARGET` 时核对原引用、路径和实际目标。先停写，找回原现场，或按授权取消、核清在途操作并交还后再预览。失联、关掉终端、删除工作树及单独报告停写均保留占用。原生工具由 Agent 自行遵守范围。
 
@@ -355,6 +355,8 @@ jsk revise --recipient SESSION --dispatch D --through N --candidate C --evidence
 <a id="publication"></a>
 
 ### 发布恢复
+
+不同规格可在同仓不同工作树同时发布。`--publish --report -` 按规格身份及实际关联票号核对占用。`spec --refresh --version VERSION --source SOURCE --yes --all --json` 在本次授权内连续发布，逐次确认并返回 receipts。省略 `--all` 只写下一项。`GITHUB_REJECTED` 的回执含 HTTP 状态及脱敏原因，按最新授权修正后重新预览，用新 `--request` 重试。`UNCERTAIN` 或回读出错时用 status 查 publishingNow 和 transport，先回查原操作。
 
 status 返回 publishingNow 时先检查目标、版本、原进程和授权。回查只读远端并在本库补回执。
 

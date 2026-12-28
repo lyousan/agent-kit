@@ -221,8 +221,10 @@ function refresh(project, file) {
   const records = collect(file)
   const at = new Date().toISOString()
   return withStore(project, 'refresh', db => {
-    check(revision(db) === before, 'STALE_REFRESH', '刷新期间快照已变化，请重读')
     db.exec('CREATE TABLE IF NOT EXISTS github(file TEXT PRIMARY KEY, revision INTEGER, at TEXT, data TEXT)')
+    const files = [...records.keys()]
+    checkSnapshot(db, {revision: before, files})
+    const next = revision(db) + 1
     const previous = db.prepare('SELECT data FROM github WHERE file=?')
     const save = db.prepare('INSERT OR REPLACE INTO github VALUES (?, ?, ?, ?)')
     const changes = []
@@ -235,14 +237,19 @@ function refresh(project, file) {
             previous: {...directives(old), pulls: old.pulls}, current: {...directives(entry), pulls: entry.pulls}})
         }
       }
-      save.run(id, before + 1, at, JSON.stringify(entry))
+      save.run(id, next, at, JSON.stringify(entry))
     }
-    return {changes, revision: before + 1}
+    return {changes, revision: next, files}
   })
 }
 
 export function checkSnapshot(db, expected) {
-  if (expected) check(revision(db) === expected, 'STALE_REFRESH', '快照已更新，请重新核对')
+  if (!expected) return
+  // A newer refresh of an unrelated graph cannot invalidate this read.
+  const changed = typeof expected === 'number' ? revision(db) !== expected :
+    db.prepare('SELECT 1 FROM github WHERE file IN (SELECT value FROM json_each(?)) AND revision > ? LIMIT 1')
+      .get(JSON.stringify(expected.files), expected.revision)
+  check(!changed, 'STALE_REFRESH', '快照已更新，请重新核对')
 }
 
 export function githubTasks(project, source, only, renew, inspect) {
@@ -250,7 +257,7 @@ export function githubTasks(project, source, only, renew, inspect) {
   const result = withStore(project, 'status', db => {
     const current = revision(db)
     if (!current) return {}
-    checkSnapshot(db, update?.revision)
+    checkSnapshot(db, update)
     const select = db.prepare('SELECT at, data FROM github WHERE file=?')
     const records = new Map()
     let at
@@ -311,7 +318,8 @@ export function githubTasks(project, source, only, renew, inspect) {
       }
       return ticket
     })
-    const snapshot = {at, revision: current, refreshed: Boolean(update), changes: update?.changes || [],
+    const guard = {revision: current, files: [...records.keys()]}
+    const snapshot = {at, revision: current, guard, refreshed: Boolean(update), changes: update?.changes || [],
       tracker: source.tracker, issues: [...records.values()], wave: waveContext(spec || root, only, tickets, records)}
     const task = {
       file: root.file, ref: JSON.stringify([project.project, 'github', root.file]),

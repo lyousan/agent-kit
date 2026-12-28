@@ -10,7 +10,6 @@ import { findRun } from './store.mjs'
 
 export function prepareDispatch(project, args) {
   requireFields(args, 'step', 'tree', 'worker', 'goal', 'through')
-  check(args.write?.length, 'MISSING_FIELD', '请指定 --write 授权路径')
   const worker = projectAt(args.tree)
   check(worker.gitDir && worker.project === project.project, 'WRONG_PROJECT', '请选择同库工作树')
   return {worker, write: writeScope(worker, args.write), host: args.orca && prepare(args.orca, worker.root)}

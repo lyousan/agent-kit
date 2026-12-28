@@ -97,20 +97,15 @@ test('the actual shared ref excludes another writer even on disjoint paths', asy
   assert.equal(plan(other, ticket, 'other').preview.busy.resource, 'branch')
 })
 
-test('aliases and missing descendants conflict across worktrees, including case and path boundaries', async t => {
+test('aliases and missing descendants in independent worktrees can be edited concurrently', async t => {
   const {main, peer} = workspace(t)
   mkdirSync(join(main, 'src'))
   symlinkSync('src', join(main, 'alias'), 'dir')
   const left = plan(main, 'a.md', 'docs', 'alias/New')
   const right = plan(peer, 'b.md', 'SRC/new/file.mjs')
-  const winner = exclusive(await race(left, right), 'path')
-  const loser = winner.run.root === main ? right : left
-  const preview = ok(loser.cwd, 'context', ...loser.options)
-  assert.equal(preview.busy.run, winner.run.id)
-  assert.equal(preview.busy.resource, 'path')
-  assert.ok(preview.busy.target)
-  assert.equal(invoke(loser.cwd, ...plan(loser.cwd, loser.task).args).resource, 'path')
-  assert.ok(ok(loser.cwd, ...plan(loser.cwd, loser.task, 'src/newer').args).binding)
+  const runs = await race(left, right)
+  assert.ok(runs.every(result => result.binding))
+  assert.equal(ok(main, 'status').claims.length, 2)
 })
 
 test('ambiguous paths fail before claiming, scoped preview cannot authorize a different target', t => {
@@ -128,6 +123,16 @@ test('ambiguous paths fail before claiming, scoped preview cannot authorize a di
   const changed = first.args.map(arg => arg === 'here' ? 'there' : arg)
   assert.equal(invoke(main, ...changed).error, 'TASK_CHANGED')
   assert.deepEqual(ok(main, 'status').candidates, [])
+})
+
+test('default scopes allow separate changes in a nested worktree in either claim order', async t => {
+  const {main, peer} = workspace(t)
+  const nested = join(main, '.worktrees/peer')
+  mkdirSync(join(main, '.worktrees'))
+  git(main, 'worktree', 'move', peer, nested)
+  const results = await race(plan(main, 'a.md'), plan(nested, 'b.md'))
+  assert.ok(results.every(result => result.binding))
+  assert.equal(ok(nested, 'status').claims.length, 2)
 })
 
 test('nested worktrees compare physical targets even when repository-relative names differ', async t => {
@@ -152,12 +157,8 @@ test('task graph and single-ticket previews agree with claims on future paths an
   ok(main, 'progress', '--binding', first.binding, '--message', '创建目标')
   for (const path of ['src', 'src/api', 'SRC/api/child', 'a.md']) {
     const result = graph(path)
-    assert.deepEqual(result.frontier, [])
-    const reason = result.tickets[0].reasons[0]
-    assert.equal(reason.resource, 'path')
-    assert.equal(reason.run, first.run.id)
-    assert.deepEqual(plan(peer, file, path).preview.tickets[0].reasons, [reason])
-    assert.equal(invoke(peer, ...plan(peer, file, path).args).resource, 'path')
+    assert.deepEqual(result.frontier, [file])
+    assert.deepEqual(plan(peer, file, path).preview.frontier, [file])
   }
   const free = graph('test')
   assert.deepEqual(free.frontier, [file])
@@ -179,16 +180,17 @@ test('disjoint targets run concurrently, stale writers cannot continue and stopp
   const release = ['--message', '已完成', '--candidate', 'test', '--stopped', '--settled', '无在途']
   ok(peer, 'complete', '--binding', right.binding, ...release)
   const retry = plan(peer, 'b.md', 'src/api')
-  assert.equal(invoke(peer, ...retry.args).resource, 'path')
+  assert.equal(plan(peer, 'a.md', 'src/api').preview.busy.run, left.run.id)
   const {run} = ok(main, 'progress', '--binding', left.binding, '--message', '停写', '--stopped')
-  assert.equal(invoke(peer, ...retry.args).resource, 'path')
+  assert.equal(plan(peer, 'a.md', 'src/api').preview.busy.run, left.run.id)
   const next = ok(main, 'resume', '--run', run.id, '--through', String(run.through),
     '--source', '接续授权', '--takeover', '前进程已退出', '--owner', 'next', '--stopped')
   ok(main, 'resume', '--binding', next.binding, '--confirm', next.confirm)
   assert.equal(invoke(main, 'complete', '--binding', left.binding, ...release).error, 'STALE_BINDING')
   assert.equal(ok(main, ...a.args).binding, undefined)
-  assert.equal(invoke(peer, ...retry.args).resource, 'path')
+  assert.equal(plan(peer, 'a.md', 'src/api').preview.busy.run, left.run.id)
   ok(main, 'complete', '--binding', next.binding, ...release)
+  assert.equal(plan(peer, 'a.md', 'src/api').preview.busy, undefined)
   assert.ok(ok(peer, ...retry.args).binding)
   assert.equal(invoke(main, 'progress', '--binding', next.binding, '--message', '迟到').error, 'STALE_BINDING')
 })
@@ -211,7 +213,7 @@ test('branch or alias drift blocks progress and checkpoint writes but keeps the 
   symlinkSync('other', join(main, 'link'), 'dir')
   assert.equal(invoke(main, 'checkpoint', 'comment', '--binding', binding, '--source', '原票', '--message', '追加').error, 'CLAIM_CHANGED')
   assert.equal(invoke(main, 'resume', '--binding', binding, '--through', '1').error, 'CLAIM_CHANGED')
-  assert.equal(plan(peer, 'b.md', 'src').preview.busy.resource, 'path')
+  assert.equal(plan(peer, 'a.md', 'src').preview.busy.run, run.id)
   ok(main, 'control', 'cancel', '--run', run.id, '--source', '撤回')
   ok(main, 'progress', '--binding', binding, '--message', '停写', '--stopped', '--settled', '核实')
   assert.equal(ok(peer, 'status').claims.length, 0)
@@ -221,9 +223,8 @@ test('removing a worktree cannot silently return its write scope', t => {
   const {main, peer} = workspace(t)
   const {run} = ok(peer, ...plan(peer, 'a.md', 'src').args)
   git(main, 'worktree', 'remove', peer)
-  const blocked = invoke(main, ...plan(main, 'b.md', 'src/file').args)
-  assert.equal(blocked.id, run.id)
-  assert.equal(blocked.resource, 'path')
+  const concurrent = ok(main, ...plan(main, 'b.md', 'src/file').args)
+  assert.ok(concurrent.binding)
   assert.equal(ok(main, 'status', '--run', run.id).run.held, true)
 })
 
@@ -280,7 +281,7 @@ test('coordinator reserves one step, board is read-only and omits credentials an
   const text = execFileSync(process.execPath, [cli, 'board'], {cwd: peer, encoding: 'utf8'})
   for (const word of ['W-API', '完成 API', '等用户确认', '尚未接手', 'src']) assert.ok(text.includes(word))
   assert.equal(ok(peer, 'status').reservation.dispatch, first.receipt.dispatch)
-  assert.equal(plan(other, 'b.md', 'src/data').preview.busy.resource, 'path')
+  assert.equal(plan(other, 'b.md', 'src/data').preview.busy, undefined)
   assert.equal(invoke(main, 'complete', ...bound, '--message', 'done', '--candidate', 'v1',
     '--stopped', '--settled', 'ok').error, 'OPEN_DISPATCH')
   ok(main, 'withdraw', ...bound, '--dispatch', first.receipt.dispatch, '--source', '撤回')
@@ -292,14 +293,13 @@ test('coordinator reserves one step, board is read-only and omits credentials an
 test('dispatch rejects wrong project, stale views, step and scope conflicts, full capacity and pause', t => {
   const {base, main, peer, other, reserve, run} = team(t)
   assert.equal(invoke(main, ...reserve('x', base)).error, 'WRONG_PROJECT')
-  assert.equal(invoke(main, ...reserve('x', peer, 'a.md')).error, 'OCCUPIED')
   ok(main, ...reserve())
   assert.equal(invoke(main, ...reserve('B', other)).error, 'STALE_VIEW')
   assert.equal(invoke(main, ...reserve('API', other, 'spec', 2)).error, 'STEP_BUSY')
-  assert.equal(invoke(main, ...reserve('B', other, 'SRC/sub', 2)).error, 'OCCUPIED')
   assert.equal(invoke(main, ...reserve('C', peer, 'spec', 2)).error, 'OCCUPIED')
   assert.equal(ok(main, 'status').claims.length, 2)
-  ok(main, ...reserve('B', other, 'spec', 2))
+  const second = ok(main, ...reserve('B', other, 'SRC/sub', 2))
+  assert.equal(second.run.dispatches[1].state, 'reserved')
   assert.equal(invoke(main, ...reserve('C', peer, 'test', 3)).error, 'LIMIT_REACHED')
   ok(main, 'control', 'pause', ...run, '--source', '暂停')
   assert.equal(invoke(main, ...reserve('C', peer, 'test', 4)).error, 'PAUSED')

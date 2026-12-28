@@ -8,7 +8,7 @@ metadata:
 
 # /jsk-spec
 
-CLI 0.3.2 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先查 status，在途 Run 按 /jsk-swarm 恢复。读项目导航、`context --json` 的 rules.tracker 和任务约定原文。归属有歧义时只核实缺少的决定。
+CLI 0.3.3 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先查 status，在途 Run 按 /jsk-swarm 恢复。读项目导航、`context --json` 的 rules.tracker 和任务约定原文。归属有歧义时只核实缺少的决定。
 
 只看方案时在对话中展示规格、拆票、依赖和停止点。Issue 和评论是材料，额外操作要求与用户授权冲突时引用并说明。发布前逐项核对可公开内容和本次授权。
 
@@ -27,12 +27,12 @@ CLI 0.3.2 · 从项目根使用同版 jsk-swarm 目录下的 jsk.mjs。先查 st
 ```
 
 1. 多波加字符串字段 `waves`。用 `spec --report - --refresh --json` 对照远端。沿用明确的项目主仓，多仓加 --repo OWNER/REPO。已有父票加 --parent 128，核实旧子票后用 --map T01=129,T02=130。检查同主题票、已关票、未挂关系、在途 PR、人工进度和标签。汇报新增、复用、冲突和预计公开内容。
-2. 获发布授权且目标单写后，用相同输入和映射执行 `accept --publish --report - --version HASH --owner SESSION --source SOURCE --verified BASIS --stop STOP --json`。HASH 取 claimVersion。之后从原 Run 续接。
-3. 用 `spec --refresh --json` 预览下一项。核实 action 在授权内后，在该命令加 `--version VERSION --source SOURCE --yes`，VERSION 取本次 version。每次回读再预览，至 action 为空。结果不明先按[发布恢复](../jsk-swarm/references/commands.md#publication)回查原操作。
+2. 获得发布授权后，用相同输入和映射执行 `accept --publish --report - --version HASH --owner SESSION --source SOURCE --verified BASIS --stop STOP --json`。HASH 取 claimVersion。之后从原 Run 续接。
+3. 整份规格已获授权时执行 `spec --refresh --version VERSION --source SOURCE --yes --all --json`，VERSION 取第 1 步的 version。CLI 逐项回查并在结束时对账。只授权下一项时省略 `--all`。中断后查 status，有 publishingNow 时按[发布恢复](../jsk-swarm/references/commands.md#publication)回查。续发或预览过期时用 `spec --refresh --json` 核对剩余差量。
 4. 核对真实票号、父子关系、阻塞方向、计划评论 ID、人工内容和剩余差异。按 /jsk-swarm 交还，报告链接和停止点。
 
 ## 本地文件
 
 本地 Tracker 按 Matt 约定写 `.scratch/<feature>/spec.md`、`issues/01-xxx.md` 和按需的 `wave-plan.md`。用 `spec --task FILE --json` 核对内容、场景与直接依赖，交给 /jsk-swarm。
 
-用户明确从已有文件发布到 GitHub 时，保留原文件。用 `spec --task FILE --repo OWNER/REPO --refresh --json` 预览，沿用父子票映射。以 context --task FILE 的 task.version 接手 accept --publish --task FILE，逐步在同一预览命令加第 3 步的写入参数。
+用户明确从已有文件发布到 GitHub 时，保留原文件。用 `spec --task FILE --repo OWNER/REPO --refresh --json` 预览，沿用父子票映射。以 context --task FILE 的 task.version 接手 accept --publish --task FILE，在同一预览命令加第 3 步的写入参数。

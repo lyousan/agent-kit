@@ -43,15 +43,15 @@ npx skills@latest update -p --source lyousan/agent-kit
 
 ## 常用流程
 
-- `/jsk-spec` 遵循项目的 Tracker。GitHub 项目可以直接从对话生成预览，授权后按差量发布。本地 Markdown 项目沿用 Matt 的 `.scratch/`。
-- `/jsk-swarm` 接手单票或协调同库工作树。压缩后用 `/jsk-swarm 继续当前任务`，核实停止点、未决操作和恢复轮次。暂停中可以交接，新协调者须取得继续授权。
+- `/jsk-spec` 遵循项目的 Tracker。GitHub 项目可以直接从对话生成预览，整份规格获授权后可用 `spec --all` 批量发布，逐项回查并在中断后补齐差量。本地 Markdown 项目沿用 Matt 的 `.scratch/`。
+- `/jsk-swarm` 接手单票或协调同库工作树。不同工作树可并行实施不同规格，允许修改同名路径，Agent 在合并时处理冲突。压缩后用 `/jsk-swarm 继续当前任务`，核实停止点、未决操作和恢复轮次。暂停中可以交接，新协调者须取得继续授权。
 - `/jsk-review` 用独立会话核对候选，确认阻塞后返修、复审。`/jsk-pr` 按已授权的交付上限推进，止于 PR 时保留合并决定。
 
 CLI 复用 Codex、agy、Pi 或 Orca 的会话标识。纯终端在每个独立会话开始时设置一次 `export JSK_SESSION_ID="$(node -p 'crypto.randomUUID()')"`。手工派工使用接收方 `status --json` 输出的公开会话指纹。各参与者使用独立会话。旧版在途任务沿原固定副本交还，再用新入口接手。
 
 ## 当前进度
 
-当前正式版为 [v0.3.2](https://github.com/lyousan/agent-kit/releases/tag/v0.3.2)。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
+当前正式版为 [v0.3.3](https://github.com/lyousan/agent-kit/releases/tag/v0.3.3)。v0.2 已交付[多 Agent 派工、等待、恢复与协调权交接](.scratch/jsk-v0.2/wave-plan.md)。v0.3 支持从本地 Markdown 或 GitHub 票据接手任务，以及独审、返修和按授权交付 PR。bodapi 和 prismitm 已在独立副本完成[切换与回退](.scratch/jsk-v0.3/wave-plan.md#wave-5-验收进度)，真实业务 Wave 的远端交付仍待验证。
 
 ## 从源码验证
 

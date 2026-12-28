@@ -14,7 +14,7 @@ const commands = {
   doctor: ['offline'],
   context: ['task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate'],
   pr: ['report', 'repo', 'pull', 'refresh', 'source', 'version', 'authorize', 'yes'],
-  spec: ['task', 'report', 'repo', 'parent', 'map', 'refresh', 'source', 'version', 'yes'],
+  spec: ['task', 'report', 'repo', 'parent', 'map', 'refresh', 'source', 'version', 'yes', 'all'],
   'publication reconcile': ['run', 'operation', 'refresh', 'stopped', 'evidence'],
   accept: ['delivery', 'publish', 'report', 'parent', 'map', 'run', 'dispatch', 'task', 'only', 'repo', 'refresh', 'wave', 'write', 'coordinate', 'version', 'owner', 'source', 'stop', 'constraint', 'scope', 'goal', 'verified'],
   status: ['run', 'since'],
@@ -77,7 +77,7 @@ function parse() {
     options.source.multiple = true
     options.skill.multiple = true
   }
-  for (const key of ['stopped', 'fact', 'isolated', 'refresh', 'retry', 'offline', 'frozen-lockfile', 'dry-run', 'yes', 'publish', 'workflow', 'ignore']) {
+  for (const key of ['stopped', 'fact', 'isolated', 'refresh', 'retry', 'offline', 'frozen-lockfile', 'dry-run', 'yes', 'publish', 'workflow', 'ignore', 'all']) {
     if (options[key]) options[key].type = 'boolean'
   }
   const {values} = parseArgs({ args, options })
@@ -102,6 +102,7 @@ function explain(reason) {
 
 function showWrite(write) {
   if (!write) return ''
+  if (write.publication) return '规格发布 · ' + write.publication.join(', ')
   if (write.limit) return '仅协调 · 并发上限 ' + write.limit
   const paths = write.targets.map(({path, target}) => path === target ? path : path + ' → ' + target)
   return [write.branch, '修改路径 ' + paths.join(', ')].filter(Boolean).join(' · ')
@@ -246,7 +247,17 @@ try {
     else if (command === 'inspect') render = view => 'Orca · ' + view.state + (view.exact ? ' · 精确关联' : ' · 待核实')
     else render = command === 'board' ? (await import('./scripts/dispatch.mjs')).showBoard : showRun
   }
-  if (command === 'status') result.session = sessionId()
+  if (command === 'status') {
+    result.session = sessionId()
+    const {versionStatus} = await import('./scripts/preview.mjs')
+    result.versions = versionStatus(project.root, result.run)
+    if (!values.json) {
+      const {cli, skills, mismatches} = result.versions
+      console.log('CLI ' + cli, ...skills.map(s => s.name + ' ' + (s.version || '?') +
+        (s.lockedCommit ? ' · 锁 ' + s.lockedCommit.slice(0, 12) : '')))
+      if (mismatches.length) console.log('版本或锁偏差 ' + mismatches.join(', ') + ' · 请核对 doctor --offline')
+    }
+  }
   for (const field of ['binding', 'claim', 'invite', 'confirm']) delete result[field]
   if (values.json) console.log(JSON.stringify({ schemaVersion: 1, ...result }))
   else if (result.confirmed === false) console.log('已取消')

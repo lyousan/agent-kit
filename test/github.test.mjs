@@ -280,6 +280,25 @@ test('an older in-flight refresh cannot overwrite a newer snapshot', async t => 
   requests()
 })
 
+test('refreshing a different issue cannot invalidate a concurrent refresh', async t => {
+  const {cwd, issue, refresh, ok} = fixture(t)
+  issue(128)
+  issue(228)
+  refresh('#228')
+  const delayed = promisify(execFile)(process.execPath, [cli, 'context', '--task', '#128', '--refresh', '--json'], {
+    cwd, env: {...process.env, PATH: cwd + ':' + process.env.PATH, JSK_TEST_DELAY: '1'}
+  })
+  try {
+    for (let attempt = 0; attempt < 200 && !existsSync(join(cwd, 'waiting')); attempt++) await delay(25)
+    assert.ok(existsSync(join(cwd, 'waiting')))
+    refresh('#228')
+  } finally {
+    writeFileSync(join(cwd, 'release'), '')
+  }
+  assert.equal(JSON.parse((await delayed).stdout).task.title, '任务 128')
+  assert.equal(ok('context', '--task', '#228').task.title, '任务 228')
+})
+
 test('unconfirmed cross-repo references, examples and PRs cannot expand the selected graph', t => {
   const {issue, api, refresh, requests, run} = fixture(t)
   const {raw, path} = issue(128, {body: '~~~\nBlocked by: #333\n- [ ] 示例\n~~~\nBlocked by: ' + other + '#128'})
@@ -522,6 +541,29 @@ function team(t, name = repo, only = '129,130', configure) {
   }
   return {...f, name, graph, owner, binding, id, scope, position, reserve, joinWorker, resumeWorker}
 }
+
+test('two GitHub parents in the same repo dispatch overlapping code paths in separate trees', t => {
+  const f = team(t)
+  const parent = f.issue(228, {comments: 1, labels: ['type:spec']})
+  const child = f.issue(229)
+  f.api[parent.path + '/sub_issues'] = [[child.raw]]
+  f.api[child.path + '/parent'] = parent.raw
+  f.api[parent.path + '/comments'] = [[{id: 900, body: [
+    '<!-- bodapi-wave-plan -->', '### 进度与证据', header, divider, '| 1 | 待开始 | - | - | - | - |'
+  ].join('\n')}]]
+  const git = (...args) => execFileSync('git', args, {cwd: f.cwd})
+  git('worktree', 'add', '-q', '-b', 'peer', 'peer')
+  const scope = ['--root', 'peer', '--task', '#228', '--wave', '1', '--only', '229', '--coordinate', '2', '--refresh']
+  const graph = f.ok('context', ...scope)
+  const b = f.ok('accept', ...scope, '--owner', 'B', '--source', '第二个规格', '--stop', '完成',
+    '--verified', '确认', '--version', graph.task.version)
+  f.ok(...f.reserve('one', 129), '--refresh')
+  const second = f.ok('dispatch', '--root', 'peer', '--binding', b.binding, '--through', '1',
+    '--step', 'two', '--tree', 'two', '--worker', 'W2', '--goal', '第二个规格',
+    '--task', '#229', '--version', graph.tickets[0].version, '--refresh')
+  assert.deepEqual(second.run.dispatches[0].write.targets, [{path: '.', target: '.'}])
+  assert.equal(f.ok('status').claims.length, 4)
+})
 
 test('GitHub Wave dispatch verifies scope, duplicates, fresh claims and changes to dependencies', t => {
   const f = team(t, other, '129')

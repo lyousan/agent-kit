@@ -341,8 +341,19 @@ test('standalone jsk-swarm carries the CLI without a machine or project package'
     {cwd: f.cwd, env: f.env, encoding: 'utf8'})
   assert.equal(proc.status, 0, proc.stderr)
   assert.equal(JSON.parse(proc.stdout).database, join(f.cwd, '.jsk/runtime/runtime.db'))
+  const {versions} = JSON.parse(proc.stdout)
+  assert.equal(versions.skills[0].lockedVersion, versions.cli)
+  assert.equal(versions.skills[0].matchesLock, true)
+  assert.deepEqual(versions.mismatches, [])
   assert.deepEqual(f.run(...args).installed, [])
   assert.equal(f.run('doctor').blocked, false)
+  const lock = JSON.parse(readFileSync(f.lock))
+  lock.skills['jsk-swarm'].computedHash = '0'.repeat(64)
+  writeFileSync(f.lock, JSON.stringify(lock))
+  const drift = f.invoke(join(folder, 'jsk.mjs'), 'status').versions
+  assert.deepEqual(drift.mismatches, ['jsk-swarm'])
+  assert.equal(drift.skills[0].matchesLock, false)
+  assert.equal(drift.skills[0].lockedVersion, undefined)
 })
 
 function mirror(t, version, collection) {

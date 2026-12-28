@@ -37,19 +37,36 @@ function github() {
     } else if (path.startsWith('git/commits/')) result = db.commit
     else if (resource === 'commits') result = {check_runs: db.checks}
     else if (resource === 'compare') result = {base_commit: {sha: db.commit.sha}, status: db.compare}
-    else if (path === 'issues' && url.includes('state=all')) result = db.issues
+    else if (path === 'issues' && url.includes('state=all')) {
+      const query = new URLSearchParams(url.split('?')[1])
+      const offset = (Number(query.get('page')) - 1) * 100
+      const rows = [...db.issues]
+      if (!query.has('since') && process.env.LARGE_REPO) {
+        for (let number = 1000; number < 2244; number++) {
+          rows.push({number, id: number, state: 'closed', title: '旧票 ' + number})
+        }
+      }
+      result = rows.slice(offset, offset + 100)
+    }
     else if (resource === 'issues' && id === 'comments') result = db.comments.find(c => c.id === Number(sub))
     else if (sub === 'comments') result = issue === db.issues[0] ? db.comments : []
     else if (sub === 'parent') result = db.issues.find(i => i.id === issue.parent)
     else if (sub === 'sub_issues') result = db.issues.filter(i => i.parent === issue.id)
     else if (sub === 'dependencies') result = db.issues.filter(i => issue.dependencies?.includes(i.id))
-    else if (resource === 'issues') result = issue
+    else if (resource === 'issues') {
+      if (process.env.DELAY_READ && !fs.existsSync('delayed')) fs.writeFileSync('delayed', 'once')
+      else result = issue
+    }
     if (!result) {
       console.error('(HTTP 404)')
       process.exit(1)
     }
   } else {
     const data = JSON.parse(fs.readFileSync(0))
+    if (process.env.REJECT_WRITE) {
+      console.error('gh: Validation Failed (HTTP 422) do-not-store')
+      process.exit(1)
+    }
     db.writes.push({path, method, data})
     if (path === 'pulls' && method === 'POST') {
       const ref = name => ({ref: name, sha: db.refs[name], repo: {full_name: 'lyousan/bodapi'}})
@@ -67,10 +84,11 @@ function github() {
     else if (sub === 'comments') db.comments.push({...data, id: 555})
     else if (id === 'comments') Object.assign(db.comments.find(c => c.id === Number(sub)), data)
     else throw Error(path)
+    if (process.env.EDIT_PARENT && db.writes.length === 2) db.issues[0].body += '\n人工修订'
     fs.writeFileSync('remote.json', JSON.stringify(db))
     if (process.env.KILL_AFTER_WRITE) process.kill(process.ppid, 'SIGKILL')
     if (process.env.LOST_REPLY) process.exit(1)
-    result = {}
+    result = path === 'issues' ? db.issues.at(-1) : sub === 'comments' ? db.comments.at(-1) : {}
   }
   console.log(JSON.stringify(list ? [result, Array.isArray(result) ? [] : {check_runs: []}] : result))
 }
@@ -157,7 +175,7 @@ test('GitHub spec creates a parent from stdin, binds the approved input and resu
   f.fails('INVALID_SCOPE', ...args, '--parent', '99')
   f.fails('LOCAL_ONLY', 'checkpoint', 'comment', '--source', 'owner', '--message', 'x')
   for (const key of ['spec', 'T01']) {
-    const plan = f.run(...args)
+    const plan = key === 'spec' ? preview : f.run(...args)
     assert.equal(plan.action.key, key)
     const write = [...args, '--yes', '--version', plan.version, '--source', 'owner']
     if (key === 'spec') f.run(...write)
@@ -183,6 +201,101 @@ test('GitHub spec creates a parent from stdin, binds the approved input and resu
   assert.equal(f.run('complete', '--message', 'published', '--candidate', '#1',
     '--stopped', '--settled', 'verified').run.held, false)
   f.checkTree()
+})
+
+function startReport(f, input, root = f.cwd) {
+  const source = ['--root', root, '--report', input]
+  const preview = f.run('spec', ...source, '--refresh')
+  const accepted = f.run('accept', '--publish', ...source, '--version', preview.claimVersion,
+    '--owner', root, '--source', 'owner', '--verified', 'tracker', '--stop', 'spec')
+  return {...accepted, preview}
+}
+
+test('batch publishes 16 tickets and 21 dependencies with bounded discovery and targeted reads', t => {
+  const f = githubProject(t)
+  const ids = Array.from({length: 16}, (_, index) => String(index + 1).padStart(2, '0'))
+  f.env.LARGE_REPO = '1'
+  const input = JSON.parse(report(ids))
+  const dependencies = [[], [1], [2], [3], [3], [4, 5], [6], [4], [8, 5], [6], [7, 10], [11], [10], [11, 13], [6], [15, 7, 10]]
+  input.issues = input.issues.map((body, i) => body.replace(/Blocked by:\*\* .*/,
+    'Blocked by:** ' + (dependencies[i].map(n => ids[n - 1]).join(', ') || 'None')))
+  input.issues[3] = input.issues[3].replace('实现', '为 T11、T12 保留审计快照')
+  const project = startReport(f, JSON.stringify(input))
+  assert.deepEqual(project.run.write.targets, [])
+  const args = ['spec', '--refresh']
+  const first = f.apply(args, project.preview)
+  f.write('requests', '')
+  f.env.DELAY_READ = '1'
+  const result = f.run(...first, '--all')
+  assert.equal(result.receipts.length, 55)
+  assert.equal(result.action, undefined)
+  const db = f.state()
+  assert.equal(db.issues[1].title, 'T01 任务01')
+  assert.match(db.issues[4].body, /为 T11、T12 保留审计快照/)
+  assert.deepEqual(db.issues.slice(1).map(i => i.dependencies || []), dependencies.map(row => row.map(n => n + 101)))
+  assert.ok(db.issues.slice(1).every(i => i.parent === 101))
+  assert.equal(db.comments.length, 1)
+  const requests = f.read('requests').trim().split('\n')
+  assert.equal(requests.filter(line => line.includes('state=all') && !line.includes('since=')).length, 26)
+  assert.ok(requests.length < 420, String(requests.length))
+  t.diagnostic('GET ' + requests.filter(line => line.startsWith('GET ')).length)
+  assert.equal(f.run(...f.apply(args, result), '--all').receipts.length, 0)
+  assert.equal(f.state().writes.length, 55)
+  assert.equal(f.run('status').run.publications[0].transport.number, 1)
+})
+
+test('batch stops on a concurrent parent edit and resumes from a reviewed preview', t => {
+  const f = githubProject(t)
+  startReport(f, report(['01']))
+  const args = ['spec', '--refresh']
+  const write = [...f.apply(args), '--all']
+  const result = f.raw(write, {EDIT_PARENT: '1'})
+  assert.equal(JSON.parse(result.stdout).error, 'STALE_PLAN')
+  assert.equal(f.state().writes.length, 2)
+  f.fails('STALE_PLAN', ...write)
+  assert.equal(f.run(...f.apply(args), '--all').receipts.length, 2)
+  assert.match(f.state().issues[0].body, /人工修订/)
+  assert.equal(f.state().writes.length, 4)
+})
+
+test('rejected GitHub mutation records a sanitized receipt and stops the batch', t => {
+  const f = githubProject(t)
+  startReport(f, report(['01']))
+  const args = [...f.apply(['spec', '--refresh']), '--all']
+  const result = f.raw(args, {REJECT_WRITE: '1'})
+  assert.equal(JSON.parse(result.stdout).error, 'GITHUB_REJECTED')
+  const {run} = f.run('status')
+  assert.equal(run.publications[0].state, 'rejected')
+  assert.equal(run.publications[0].transport.http, 422)
+  assert.doesNotMatch(JSON.stringify(run), /do-not-store/)
+  assert.equal(run.pending, null)
+  assert.equal(f.state().writes.length, 0)
+  f.fails('REQUEST_CONFLICT', ...args)
+  assert.equal(f.run(...args, '--request', 'corrected').receipts.length, 4)
+})
+
+test('two worktrees publish different specs while another publication needs recovery', t => {
+  const f = githubProject(t)
+  const git = (...args) => execFileSync('git', args, {cwd: f.cwd, encoding: 'utf8'})
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'initial')
+  git('worktree', 'add', '-qb', 'second', 'second')
+  const other = join(f.cwd, 'second')
+  const input = report(['01'])
+  const a = startReport(f, input)
+  const preview = f.run('spec', '--root', other, '--report', input, '--refresh')
+  f.fails('OCCUPIED', 'accept', '--root', other, '--report', input, '--publish', '--version', preview.claimVersion,
+    '--owner', 'second', '--source', 'owner', '--verified', 'tracker', '--stop', 'spec')
+  const b = startReport(f, input.replace('规划', '另一规格'), other)
+  assert.equal(a.instance, b.instance)
+  const args = ['spec', '--refresh']
+  assert.equal(f.raw([...f.apply(args), '--all'], {KILL_AFTER_WRITE: '1'}).signal, 'SIGKILL')
+  const pending = f.run('status').run.publishingNow
+  const peer = [...args, '--root', other]
+  assert.equal(f.run(...f.apply(peer)).receipt.observation.number, 2)
+  assert.equal(f.run('publication', 'reconcile', '--operation', pending.id, '--refresh').receipt.observation.number, 1)
+  assert.equal(f.run(...f.apply(args), '--all').receipts.length, 3)
+  assert.equal(f.run(...f.apply(peer)).receipt.observation.number, 4)
+  assert.equal(f.run('status').claims.length, 2)
 })
 
 test('GitHub #1238 reuses the parent and preserves human progress across two waves', t => {

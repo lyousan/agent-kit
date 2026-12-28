@@ -16,7 +16,8 @@ export function relatedTicket(project, run, args, rules, current) {
   }
   check(run.task.only && Boolean(run.task.github) === file.includes('#'), 'INVALID_SCOPE', '请核对任务来源及 --only 范围')
   const ticket = current.tickets && loadTasks(project, file, run.task.only, {rules})
-  if (run.task.github) check(ticket?.snapshot?.revision === current.snapshot.revision,
+  if (run.task.github) check(ticket?.snapshot?.issues.every(issue =>
+    current.snapshot.issues.some(parent => parent.file === issue.file && parent.version === issue.version)),
     'STALE_REFRESH', '请重读父票和派工票')
   check(ticket?.spec && ticket.spec === current.spec && ticket.task.file !== ticket.spec &&
     ticket.task.file !== run.task.file, 'INVALID_SCOPE', '请选择同一任务图的其他授权票')

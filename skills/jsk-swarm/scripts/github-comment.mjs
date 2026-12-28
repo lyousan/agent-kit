@@ -92,7 +92,7 @@ export function planGithub(project, run, args) {
   }
   return {github: true, kind, revision, comment: previous?.id, target: parent.file, body, before: previous?.body,
     endpoint: '/repos/' + repo + '/issues/' + (create ? number + '/comments' : 'comments/' + previous.id),
-    surrounding: surrounding(graph, kind), pulls: parent.pulls || {}, snapshot: graph.snapshot.revision}
+    surrounding: surrounding(graph, kind), pulls: parent.pulls || {}, snapshot: graph.snapshot.guard}
 }
 
 export function observeGithub(project, run, op) {
@@ -106,7 +106,7 @@ export function observeGithub(project, run, op) {
   const parent = graph.snapshot.issues[0]
   const matches = parent.comments.filter(comment => comment.kind === op.kind)
   const current = matches[0]
-  const base = {snapshot: graph.snapshot.revision, revision: current?.revision}
+  const base = {snapshot: graph.snapshot.guard, revision: current?.revision}
   if (matches.length > 1 || (op.comment && current?.id !== op.comment) ||
       surrounding(graph, op.kind) !== op.surrounding ||
       Object.entries(op.pulls).some(([id, pull]) => parent.pulls?.[id] &&

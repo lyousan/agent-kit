@@ -18,7 +18,7 @@ import { board, checkRelease, dispatch, prepareDispatch } from './dispatch.mjs'
 import { checkpoint, unresolved } from './checkpoint.mjs'
 import { readable, reviewAction, reviewInputs, reviewPackage, reviewedRepair, requireApproval } from './review.mjs'
 import { checkRecipient, rememberSession } from './session.mjs'
-import { publicationTask } from './spec.mjs'
+import { publicationTask, publicationTargets } from './spec.mjs'
 
 function accept(db, project, args, selection, versions, cli) {
   const {task, tickets, spec, write} = selection
@@ -28,7 +28,7 @@ function accept(db, project, args, selection, versions, cli) {
   }
   if (args.publish) {
     check(!task.github && task.file === spec && !args.only && !write?.limit && !args.dispatch && !args.write,
-      'INVALID_SCOPE', '仅可用本地 spec.md 单独接手发布')
+      'INVALID_SCOPE', '请单独用 --report 或本地 spec.md 接手发布')
   } else if (parent) {
     requireFields(args, 'wave', 'only', 'verified')
     check(task.file === spec && !task.pending.length && selection.snapshot.issues[0].state === 'open',
@@ -175,7 +175,7 @@ export function runtime(command, project, args) {
       const observed = reviewInputs(readOnly, run, command, args, original, rules)
       return withStore(readOnly, 'status', db => {
         const current = findRun(db, run.id)
-        checkSnapshot(db, original.snapshot?.revision)
+        checkSnapshot(db, original.snapshot?.guard)
         return reviewPackage(current, readable(current, args.review), observed)
       })
     } catch (error) {
@@ -287,7 +287,8 @@ function update(command, project, args, request, payload) {
   }
   if (selection) {
     selection.rules = describeRules(project.root, rules)
-    selection.write = writeScope(project, args.write, args.coordinate)
+    const targets = selection.task.publication && publicationTargets(selection.task)
+    selection.write = writeScope(project, args.write, args.coordinate, targets)
   }
   check(!selection?.snapshot || args.refresh, 'REFRESH_REQUIRED', '认领 GitHub 任务需要 --refresh')
   const versions = safety || worker ? null : materials(project, rules)
@@ -369,7 +370,7 @@ function update(command, project, args, request, payload) {
       return response(run, receipt, request, true)
     }
     const run = selection ? accept(db, project, args, selection, versions, cli) : findRun(db, id)
-    checkSnapshot(db, (selection || original)?.snapshot?.revision)
+    checkSnapshot(db, (selection || original)?.snapshot?.guard)
     let receipt
     if (worker) {
       receipt = updateWorker(run, project, command, args, request, worker, original, report)

@@ -24,10 +24,11 @@ export function workerInputs(project, run, id, rules, joining, refresh) {
   const parent = run.task.github && loadTasks(origin, run.task.file, run.task.only, {wave: run.task.wave, continuing: true, refresh})
   const graph = item.ticket || !parent ? loadTasks(origin, ticket.file, ticket.only) : parent
   if (parent) {
-    check(parent.snapshot.revision === graph.snapshot.revision, 'STALE_REFRESH', '请重新核对派工')
+    check(graph.snapshot.issues.every(issue => parent.snapshot.issues.some(record =>
+      record.file === issue.file && record.version === issue.version)), 'STALE_REFRESH', '请重新核对派工')
     check(parent.task.version === run.task.version, 'TASK_CHANGED', '请核对原 Wave')
   }
-  return {shared, task: graph.task, snapshot: graph.snapshot, versions: materials(project, rules),
+  return {shared, task: graph.task, snapshot: parent?.snapshot || graph.snapshot, versions: materials(project, rules),
     roleGuide: roleGuide(item.repair ? 'Fixer' : 'Implementer', rules.documents),
     documents: rules.documents.map(doc => join(project.root, doc.path))}
 }
