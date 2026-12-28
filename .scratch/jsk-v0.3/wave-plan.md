@@ -8,7 +8,7 @@
 
 ## RC4 · 简化与回归
 
-2026-12-28 · Wave 6–8 已验收，正式发行见 [23](issues/23-release.md) · [设计取舍](../../docs/design.md#tracker) · [会话绑定](../../docs/runtime.md#binding) · [RC3 验收](issues/17-hook-pilot.md#comments)
+2026-12-28 · [v0.3.0 已正式发布](https://github.com/lyousan/agent-kit/releases/tag/v0.3.0) · [发行及安装验收](issues/23-release.md#comments) · [设计取舍](../../docs/design.md#tracker) · [会话绑定](../../docs/runtime.md#binding) · [RC3 验收](issues/17-hook-pilot.md#comments)
 
 RC3 试用暴露了三处额外工作。bodapi 的 #1238 发布后留下六份本地文件，Agent 在多个调用之间传递凭据，五个 Skill 更新中断后出现两个新入口与三个旧入口混用。RC4 用这三个现场验证改进。
 
@@ -32,7 +32,7 @@ RC3 接手 [18](issues/18-skill-guidance.md#comments)，固定版 0.3.0-rc.4-18 
 
 ### Wave 7–8 验收与复盘
 
-21 的固定版接手 [19](issues/19-binding.md#comments)。[20](issues/20-skill-update.md#comments) 用 19 交付的会话绑定完成同库恢复。20 固定版接手 [22](issues/22-rc4.md#comments)，Node 22.20.0、24.15.0、26.15.0 各通过 189 项。RC4 用于接手 [23 正式发行](issues/23-release.md)。
+21 的固定版接手 [19](issues/19-binding.md#comments)。[20](issues/20-skill-update.md#comments) 用 19 交付的会话绑定完成同库恢复。20 固定版接手 [22](issues/22-rc4.md#comments)，Node 22.20.0、24.15.0、26.15.0 各通过 189 项。RC4 已接手并交还 [23 正式发行](issues/23-release.md#comments)。
 
 公开 CLI 让 Agent 确认读过的轮次，复用已有会话与代次。派工由实际接收者核对，交接保留用户暂停。升级复用 skills 和项目锁，doctor 负责解释磁盘差异。业务验收由项目执行。
 
