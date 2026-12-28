@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs'
 import { projectAt } from '../skills/jsk-swarm/scripts/project.mjs'
 import { runtime } from '../skills/jsk-swarm/scripts/runtime.mjs'
 
+// Child processes in a plain test shell share one fixture session.
+process.env.JSK_SESSION_ID ??= 'runtime-test'
 const [verb, ...args] = process.argv.slice(2)
 const command = ['checkpoint', 'control', 'review', 'handoff', 'publication'].includes(verb)
   ? verb + ' ' + args.shift() : verb
