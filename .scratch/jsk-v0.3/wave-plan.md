@@ -6,7 +6,7 @@
 
 ## v0.3.3 · 同仓并行与规格发布
 
-[29 规格发布](issues/29-spec-publication.md#comments) 已用 0.3.2 接手并交还。独立候选通过多工作树并行、#1245 原稿离线回放和中断恢复验证。0.3.3-rc.1 接手 [30 正式发布](issues/30-release-033.md)。
+[29 规格发布](issues/29-spec-publication.md#comments) 已用 0.3.2 接手并交还。独立候选通过多工作树并行、#1245 原稿离线回放和中断恢复验证。0.3.3-rc.1 已接手并交还 [30 正式发布](issues/30-release-033.md#comments)，[v0.3.3](https://github.com/lyousan/agent-kit/releases/tag/v0.3.3) 已通过远端安装验收。
 
 ## v0.3.2 · 工作角色
 
