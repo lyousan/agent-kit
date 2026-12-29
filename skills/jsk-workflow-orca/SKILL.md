@@ -22,11 +22,11 @@ disable-model-invocation: true
 使用 Orca 分工时：
 - 先用 `orca agent installed --json` 核对真实执行端名（如 `antigravity`、`codex`）；用户指定的执行端不可用时先说明卡点，不擅自替换。
 - **一波一 Run 与冷启动防抖**：每个新 Wave 先用 `orca orchestration run-create` 创建独立 Run 并显式传 `--run <run_id>`，不默认沿用上一波 Run；多 Agy 并行派工先 `agy models` 预热并错开 5–10 秒启动，避免并发冷启动触发模型目录丢失或启动熔断。
-- **单 Wave 规模护栏**：开工前核对当波改动面，默认每波 1 张核心子票（或 ≤2–3 张无共享核心写入冲突的小票）；若发现单波过度耦合膨胀，先报用户拆波再派工。
-- 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；派工 spec 首行推荐带 `<!-- meta: {"role":"implementer|reviewer|fixer","workItem":"#<票号>","group":"W<波次>","round":1} -->`，便于 `orca-insighter` 精准归因角色与返修轮次。不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
+- **单 Wave 规模护栏**：开工前核对当波改动面，默认每波 1 张核心子票（或 ≤2–3 张无共享核心写入冲突的小票）；凡涉及数据库 Schema 迁移、多入口并发事务或公开可见性/权限契约变更的重票一律独占单波，发现拼车过度耦合先报用户拆波再派工。
+- 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；派工 spec 首行推荐带 `<!-- meta: {"role":"implementer|reviewer|fixer","workItem":"#<票号>","group":"W<波次>","round":1} -->`，便于 `orca-insighter` 精准归因角色与返修轮次。**新开干净返修 worker 须显式标 `"role":"fixer"`、递增 `round` 并传 `--deps <review_task_id>`**（`--retry-of` 仅用于执行失败重派，不用于审查驳回后的返修）。不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
 - Reviewer 必须使用全新只读上下文（即使与 Fixer 同用同一执行端也分开派，优先选与主要实现者不同的模型）。
 - **事件驱动等待**：派工命令成功后立即汇报当前状态并**结束本回合**，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；禁止在回合内调用 `sleep` 或写脚本轮询 `inbox` / `worker-read` / `worker-show`；盯 CI 优先运行项目单命令阻塞器（如 `pr-watch`）。查编排用法走 `orca skills get orchestration`，仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
-- **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修沿原 `dispatch:<id>` 最多续派 2 轮，**超限、已知压缩、或首轮已重度探索（高上下文水位）且本轮成立阻塞 ≥ 3 条或跨多文件时，直接新开干净会话返修**（传原票、约束、停止点、基线 SHA、成立编号、关闭条件与复现命令，不带旧聊天）。Coordinator 在单 Wave 合入 PR 或触发压缩后，优先新开干净会话按快照续接下一 Wave。
+- **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修仅在原会话低水位且未压缩时沿原 `dispatch:<id>` 续派（最多 2 轮）。**一旦超限、已知压缩、高上下文水位，或本轮成立阻塞 ≥ 3 条 / 跨多文件，停止向原会话 `followUp`，直接新开干净 Fixer 会话返修**（按 [references/roles/fixer.md](references/roles/fixer.md) 传精简返修交接包，不带旧聊天）。Coordinator 在单 Wave 合入 PR 或触发压缩后，优先新开干净会话按快照续接下一 Wave。
 
 ## 2. 执行与停止点纪律
 
@@ -37,7 +37,7 @@ disable-model-invocation: true
 ## 3. 三轴独立审查与增量复审
 
 - 仅在已激活本工作流或用户显式要求独立审查时执行三轴独审。实施者、修复者或冲突改写者不终审自己的候选。独审按 [references/roles/reviewer.md](references/roles/reviewer.md) 在全新只读会话执行，仅传需求/验收、项目规约、客观验证结果与固定 `git diff`，隔离实现聊天与自评。
-- Coordinator 必须按 [references/roles/reviewer.md](references/roles/reviewer.md) 的 `Must fix` 三项闭集与当前任务范围逐条裁决，只派修成立阻塞，禁止不经裁决照单全收；未命中闭集项与 `Should fix` / `Optional` 一律降级为非阻塞，不搭车派修。**裁决后置的非阻塞项、过程优化点与暂缓决策，当场用 `checkpoint.mjs defer add` 暂存到父票（本地记入 `spec.md` / `wave-plan.md` 暂存区）**，保持核心波次聚焦提速并沉淀决策轨迹。
+- Coordinator 必须按 [references/roles/reviewer.md](references/roles/reviewer.md) 的 `Must fix` 三项闭集与当前任务范围逐条裁决，只派修成立阻塞，禁止不经裁决照单全收；未命中闭集项与 `Should fix` / `Optional` 一律降级为非阻塞，不搭车派修。**严禁擅自升级非阻塞项**：Reviewer 定级为 `Should fix` / `Optional` 的条目默认直接 `checkpoint.mjs defer add` 暂存；Coordinator（尤其在上下文压缩恢复后）除非能给出命中 `Must fix` 三项闭集的主路径反例，否则不升级为阻塞派修。**首轮跨波越界早收口**：首轮独审若暴露某阻塞必须提前建设下游票状态机或越出当前 `Scope boundaries`，先停下裁决是否收窄为 fail-fast 并延后下游票，不放任返修在越界实现上打补丁。**裁决后置的非阻塞项、过程优化点与暂缓决策，当场用 `checkpoint.mjs defer add` 暂存到父票（本地记入 `spec.md` / `wave-plan.md` 暂存区）**，保持核心波次聚焦提速并沉淀决策轨迹。
 - **Spec 收官非阻塞整理规划**：整份 Spec 全部子票合入、全部阻塞关闭且末波 `P` 场景核销后，关闭父票前运行 `checkpoint.mjs defer list <父票>` 集中整理暂存清单，按 Ponytail 原则归类为「已自然解决」「直接丢弃（留裁决说明）」「沉淀规约/守卫（移交 `/retro`）」「合并新开 1 张低优先级附属清单票（如 `priority:low` + `needs-triage` / `ready-for-human`，不自动开工）」，经用户确认落地后再关闭父票。
 - 同一根因进入第二次返修前，先按 [references/pre-design.md](references/pre-design.md#2-共享规则与同根二次返修) 核对业务规则正反例、全部消费入口与变化时点，合并反例交回原作者；仅在多次修复失败且跨票复杂时按需指派独立 Fixer。
 - **审查/返修熔断**：自动独立审查上限固定为 **3 轮（首审 + 最多 2 轮增量复审）**。同一根因返修满 2 轮仍未关闭，或第 3 轮独审仍未通过（禁止自动进入第 3 次返修或派发第 4 轮）时，立即停止自动续派并向用户汇报未关闭阻塞、根因与复杂度代价，由用户裁决降级后置、简化为 fail-fast 或继续攻坚。
