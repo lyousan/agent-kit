@@ -49,7 +49,10 @@ function markerSet(repo) {
     impl: [`<!-- jsk-implement -->`, `<!-- ${name}-implement -->`],
     plan: [`<!-- jsk-wave-plan -->`, `<!-- ${name}-wave-plan -->`],
     progressStart: [`<!-- jsk-wave-progress:start -->`, `<!-- ${name}-wave-progress:start -->`],
-    progressEnd: [`<!-- jsk-wave-progress:end -->`, `<!-- ${name}-wave-progress:end -->`]
+    progressEnd: [`<!-- jsk-wave-progress:end -->`, `<!-- ${name}-wave-progress:end -->`],
+    deferred: [`<!-- jsk-deferred -->`, `<!-- ${name}-deferred -->`],
+    deferredStart: [`<!-- jsk-deferred:start -->`, `<!-- ${name}-deferred:start -->`],
+    deferredEnd: [`<!-- jsk-deferred:end -->`, `<!-- ${name}-deferred:end -->`]
   }
 }
 
@@ -259,6 +262,124 @@ export function updatePlanRow(body, wave, updates, repoName = null) {
   }
 }
 
+function findDeferredAnchors(lines, repoName = null) {
+  const match = (re) => lines.flatMap((l, i) => {
+    const m = l.trim().match(re)
+    return m && (!repoName || m[1] === 'jsk' || m[1] === repoName) ? [{ i, name: m[1] }] : []
+  })
+  return {
+    starts: match(/^<!-- ([a-zA-Z0-9_.-]+)-deferred:start -->$/),
+    ends: match(/^<!-- ([a-zA-Z0-9_.-]+)-deferred:end -->$/)
+  }
+}
+
+export function parseDeferredItems(body, repoName = null) {
+  const normalized = normalizeBody(body)
+  if (!normalized.trim()) return []
+  const lines = normalized.split('\n')
+  const { starts, ends } = findDeferredAnchors(lines, repoName)
+  const scoped = (starts.length === 1 && ends.length === 1 && starts[0].name === ends[0].name && starts[0].i < ends[0].i)
+    ? lines.slice(starts[0].i + 1, ends[0].i)
+    : lines
+  const items = []
+  for (const rawLine of scoped) {
+    const trimmed = rawLine.trim()
+    const m = trimmed.match(/^- \[([ xX])\] \[([^\]]+)\]\s+(.+)$/)
+    if (!m) continue
+    items.push({
+      checked: m[1].toLowerCase() === 'x',
+      tag: redact(m[2].trim()),
+      text: redact(m[3].trim()),
+      raw: redact(trimmed)
+    })
+  }
+  return items
+}
+
+export function appendDeferredItem(body, opts = {}) {
+  const {
+    issue,
+    source,
+    kind = 'Should fix',
+    summary,
+    note = '',
+    marker = '<!-- jsk-deferred -->',
+    repoName = null
+  } = opts
+  const cleanField = (val, label, required = true) => {
+    const s = String(val ?? '').trim()
+    if (required && !s) throw new Error(`暂存项缺少必填字段: ${label}`)
+    if (/[\r\n]/.test(s)) throw new Error(`字段「${label}」不能包含换行`)
+    if (redact(s) !== s) throw new Error(`字段「${label}」含疑似敏感凭据，请脱敏后再写入`)
+    return s
+  }
+  const cleanSource = cleanField(source, 'source')
+  const cleanKind = cleanField(kind, 'kind')
+  const cleanSummary = cleanField(summary, 'summary')
+  const cleanNote = cleanField(note, 'note', false)
+  if (/[\]·]/.test(cleanSource) || /[\]·]/.test(cleanKind)) {
+    throw new Error('字段「source」与「kind」不能包含 ] 或 ·')
+  }
+
+  const tag = `${cleanSource} · ${cleanKind}`
+  const text = `${cleanSummary}${cleanNote ? `（${cleanNote}）` : ''}`
+  const line = `- [ ] [${tag}] ${text}`
+
+  const normalized = normalizeBody(body)
+  if (!normalized.trim()) {
+    const heading = issue ? ` · #${issue}` : ''
+    const nextBody = [
+      marker,
+      `## 非阻塞项与过程优化暂存${heading}`,
+      '',
+      '> 执行中暂存的 `Should fix`、`Optional`、过程优化与后置决策；全部子票与阻塞合入后统一整理规划，决定丢弃、沉淀文档或新开低优先级附属清单票。',
+      '',
+      '<!-- jsk-deferred:start -->',
+      line,
+      '<!-- jsk-deferred:end -->'
+    ].join('\n')
+    return { body: nextBody, line, changed: true }
+  }
+
+  const trailing = normalized.endsWith('\n')
+  const lines = normalized.split('\n')
+  if (trailing) lines.pop()
+  const { starts, ends } = findDeferredAnchors(lines, repoName)
+  const hasAnyAnchor = starts.length > 0 || ends.length > 0
+  if (hasAnyAnchor) {
+    if (starts.length !== 1 || ends.length !== 1 || starts[0].name !== ends[0].name || starts[0].i >= ends[0].i) {
+      throw new Error('非阻塞暂存锚点不完整、前缀不一致、顺序错误或重复')
+    }
+  }
+
+  const existing = parseDeferredItems(normalized, repoName)
+  const isDuplicate = existing.some(
+    item =>
+      item.tag === tag &&
+      (item.text === text ||
+        item.text === cleanSummary ||
+        item.text.startsWith(`${cleanSummary}（`) ||
+        item.text.startsWith(`${cleanSummary}(`))
+  )
+  if (isDuplicate) return { body: normalized, line, changed: false }
+
+  if (hasAnyAnchor) {
+    lines.splice(ends[0].i, 0, line)
+    return { body: lines.join('\n') + (trailing ? '\n' : ''), line, changed: true }
+  }
+
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  lines.push(
+    '',
+    '### 非阻塞项与过程优化暂存',
+    '',
+    '<!-- jsk-deferred:start -->',
+    line,
+    '<!-- jsk-deferred:end -->'
+  )
+  return { body: lines.join('\n') + (trailing ? '\n' : ''), line, changed: true }
+}
+
 function requireIssue(val) {
   if (!/^[1-9]\d*$/.test(String(val || ''))) throw new Error(`请输入正整数 Issue 编号: ${val || '(空)'}`)
   return String(val)
@@ -277,11 +398,13 @@ function main() {
   const [cmd, ...rest] = process.argv.slice(2)
   if (!cmd || cmd === '--help' || cmd === '-h') {
     console.log([
-      'checkpoint.mjs <summary|save|patch|row> [options]',
+      'checkpoint.mjs <summary|save|patch|row|defer> [options]',
       '  summary <issue> [--repo owner/repo]',
       '  save    <issue> <revision|new> <draftFile|-> [--repo owner/repo]',
       '  patch   <issue> <revision> 字段=值... [--apply] [--repo owner/repo]',
-      '  row     (--issue N | --input FILE) --wave W [--status ...] [--owner ...] [--evidence ...] [--merge ...] [--next ...] [--revision REV --apply] [--output FILE] [--repo owner/repo]'
+      '  row     (--issue N | --input FILE) --wave W [--status ...] [--owner ...] [--evidence ...] [--merge ...] [--next ...] [--revision REV --apply] [--output FILE] [--repo owner/repo]',
+      '  defer list (<issue> | --issue N | --input FILE) [--comment-id ID] [--repo owner/repo]',
+      '  defer add  (<issue> | --issue N | --input FILE) --source S [--kind K] --summary TEXT [--note TEXT] [--revision REV|new --apply] [--output FILE] [--comment-id ID] [--repo owner/repo]'
     ].join('\n'))
     return
   }
@@ -294,7 +417,8 @@ function main() {
       issue: { type: 'string' }, input: { type: 'string' }, output: { type: 'string' },
       'comment-id': { type: 'string' }, wave: { type: 'string' }, revision: { type: 'string' },
       status: { type: 'string' }, owner: { type: 'string' }, evidence: { type: 'string' },
-      merge: { type: 'string' }, next: { type: 'string' }
+      merge: { type: 'string' }, next: { type: 'string' },
+      source: { type: 'string' }, kind: { type: 'string' }, summary: { type: 'string' }, note: { type: 'string' }
     }
   })
   const cwd = values.root || process.cwd()
@@ -376,6 +500,69 @@ function main() {
     }
     const res = writeVerified(repo, issue, values.revision, info.body, reader, { createAllowed: false })
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n${showRowPreview(info)}`)
+    return
+  }
+
+  if (cmd === 'defer') {
+    const sub = positionals[0]
+    if (sub !== 'list' && sub !== 'add') throw new Error('用法: checkpoint.mjs defer <list|add> ...')
+    if (values.input) {
+      if (values.apply) throw new Error('--input 为纯本地模式，不能与 --apply 同时使用')
+      const repoName = values.repo ? values.repo.split('/')[1] : null
+      const raw = readFileSync(values.input, 'utf8')
+      if (sub === 'list') {
+        const items = parseDeferredItems(raw, repoName)
+        console.log(`共 ${items.length} 项`)
+        console.log(items.length ? items.map(it => it.raw).join('\n') : '（暂无暂存项）')
+        return
+      }
+      const info = appendDeferredItem(raw, {
+        issue: values.issue || null,
+        source: values.source,
+        kind: values.kind,
+        summary: values.summary,
+        note: values.note,
+        repoName
+      })
+      if (values.output) writeFileSync(values.output, info.body, 'utf8')
+      console.log(`[preview] defer (changed=${info.changed})\n+ ${info.line}`)
+      return
+    }
+    const issue = requireIssue(values.issue || positionals[1])
+    const repo = detectRepo(cwd, values.repo)
+    const repoName = repo.split('/')[1]
+    const markers = markerSet(repo).deferred
+    const reader = () => readMarked(repo, issue, markers, '非阻塞暂存', values['comment-id'])
+    if (sub === 'list') {
+      const { revision, comment } = reader()
+      console.log(`revision ${revision}`)
+      if (comment) console.log(comment.html_url)
+      const items = comment ? parseDeferredItems(comment.body, repoName) : []
+      console.log(`共 ${items.length} 项`)
+      console.log(items.length ? items.map(it => it.raw).join('\n') : '（暂无暂存项）')
+      return
+    }
+    if (values.apply && !values.revision) throw new Error('--apply 必须提供 --revision（首次创建传 new）')
+    const current = reader()
+    if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+    const marker = current.comment ? markers.find(m => normalizeBody(current.comment.body).startsWith(m)) : markers[0]
+    const info = appendDeferredItem(current.comment ? current.comment.body : null, {
+      issue,
+      source: values.source,
+      kind: values.kind,
+      summary: values.summary,
+      note: values.note,
+      marker,
+      repoName
+    })
+    if (!values.apply) {
+      console.log(`revision ${current.revision}\n[preview] defer (changed=${info.changed})\n+ ${info.line}`)
+      return
+    }
+    const res = writeVerified(repo, issue, values.revision, info.body, reader, {
+      createAllowed: values.revision === 'new'
+    })
+    console.log(`revision ${res.revision}\n${res.comment.html_url}\n+ ${info.line}`)
     return
   }
 

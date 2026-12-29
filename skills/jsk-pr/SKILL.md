@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jsk-pr
 
-在 Matt 的 `pr` 之上补充 Wave 交付、变更分布、场景差异与合并安全护栏。动手前先读项目交付规约、核对当前分支、干净工作树与用户停止点（仅草稿 / 推送 / 建 PR / 合并）。
+在 Matt 的 `pr`（`show-me`）之上叠加 Wave 交付、变更分布、场景差异与合并安全护栏，不重复抄写上游模板。动手前先读项目交付规约、已安装的 Matt `pr` 原文（优先 `.agents/skills/pr/SKILL.md`，未安装回退 `~/.agents/skills/pr/SKILL.md`；复用其视觉化 Summary、Before/After Evidence 与 Merge Danger 的 Door / Blast Radius 结构），并核对当前分支、干净工作树与用户停止点（仅草稿 / 推送 / 建 PR / 合并）。
 
 ## 1. 核对候选与生成变更分布
 

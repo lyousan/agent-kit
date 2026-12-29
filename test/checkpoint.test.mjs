@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildSnapshotBody, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl, updatePlanRow
+  appendDeferredItem, buildSnapshotBody, parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl, updatePlanRow
 } from '../skills/jsk-workflow-orca/scripts/checkpoint.mjs'
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url))
@@ -102,4 +102,114 @@ test('updates only the target Wave row while protecting acceptance table and man
   assert.equal(cli.status, 0, cli.stderr)
   assert.match(cli.stdout, /\[preview\] Wave 1/)
   assert.match(readFileSync(output, 'utf8'), /\| 1 \| 已核销 \| - \| - \| deadbee \| - \|/)
+})
+
+test('manages deferred non-blocking items idempotently with validation and CLI roundtrip', t => {
+  // 1. Initial creation with null body
+  const first = appendDeferredItem(null, {
+    issue: '1245',
+    source: 'W1 #1246 R6',
+    summary: '统一清理未使用的重定向辅助函数'
+  })
+  assert.equal(first.changed, true)
+  assert.match(first.body, /^<!-- jsk-deferred -->\n## 非阻塞项与过程优化暂存 · #1245/)
+  assert.match(first.body, /<!-- jsk-deferred:start -->\n- \[ \] \[W1 #1246 R6 · Should fix\] 统一清理未使用的重定向辅助函数\n<!-- jsk-deferred:end -->/)
+  const parsedFirst = parseDeferredItems(first.body)
+  assert.equal(parsedFirst.length, 1)
+  assert.equal(parsedFirst[0].checked, false)
+  assert.equal(parsedFirst[0].tag, 'W1 #1246 R6 · Should fix')
+  assert.equal(parsedFirst[0].text, '统一清理未使用的重定向辅助函数')
+
+  // 2. Append multiple kinds while preserving history and manual notes outside anchors
+  const withNote = `${first.body}\n\n人工备注：保留此行\n`
+  const second = appendDeferredItem(withNote, {
+    source: 'W2 #1247',
+    kind: 'Optional',
+    summary: '补充缓存命中率日志',
+    note: '低频路径，非阻塞'
+  })
+  const third = appendDeferredItem(second.body, {
+    source: 'W2 #1240 R9',
+    kind: '优化',
+    summary: '评估简化预检状态机'
+  })
+  const fourth = appendDeferredItem(third.body, {
+    source: 'W1 #1239',
+    kind: '决策',
+    summary: '保持旧 Echo 路由兼容至下波核销'
+  })
+  assert.equal(fourth.changed, true)
+  assert.match(fourth.body, /人工备注：保留此行\n$/)
+  assert.equal(parseDeferredItems(fourth.body).length, 4)
+  assert.equal(parseDeferredItems(fourth.body)[1].text, '补充缓存命中率日志（低频路径，非阻塞）')
+
+  // 3. Idempotent dedup for same source/kind/summary (with or without note)
+  const dup = appendDeferredItem(fourth.body, {
+    source: 'W2 #1247',
+    kind: 'Optional',
+    summary: '补充缓存命中率日志',
+    note: '重复提交不追加'
+  })
+  assert.equal(dup.changed, false)
+  assert.equal(dup.body, fourth.body)
+
+  // 4. Rejects secrets, newlines, bracket/dot in tag fields, missing fields, corrupt anchors
+  assert.throws(() => appendDeferredItem(null, { source: 'W1', summary: 'token ghp_secret123456' }), /敏感凭据/)
+  assert.throws(() => appendDeferredItem(null, { source: 'W1', summary: 'Bearer abc.def' }), /敏感凭据/)
+  assert.throws(() => appendDeferredItem(null, { source: 'W1', summary: 'line1\nline2' }), /换行/)
+  assert.throws(() => appendDeferredItem(null, { source: 'W1]x', summary: 'ok' }), /\] 或 ·/)
+  assert.throws(() => appendDeferredItem(null, { source: 'W1', kind: 'a·b', summary: 'ok' }), /\] 或 ·/)
+  assert.throws(() => appendDeferredItem(null, { source: '', summary: 'ok' }), /必填字段/)
+  assert.throws(() => appendDeferredItem(null, { source: 'W1', summary: '  ' }), /必填字段/)
+  assert.throws(
+    () => appendDeferredItem('<!-- jsk-deferred:end -->\n<!-- jsk-deferred:start -->', { source: 'W1', summary: 'ok' }),
+    /锚点/
+  )
+  assert.throws(
+    () => appendDeferredItem('<!-- jsk-deferred:start -->\n<!-- jsk-deferred:start -->\n<!-- jsk-deferred:end -->', { source: 'W1', summary: 'ok' }),
+    /锚点/
+  )
+
+  // 5. Append to local spec/wave-plan markdown without existing anchors (and dedup on second call)
+  const plainSpec = '# Spec\n\n## Acceptance\n- [x] P01\n'
+  const appended = appendDeferredItem(plainSpec, {
+    source: 'W1 R2',
+    kind: 'Should fix',
+    summary: '抽离公共校验器'
+  })
+  assert.match(appended.body, /## Acceptance\n- \[x\] P01\n\n### 非阻塞项与过程优化暂存\n\n<!-- jsk-deferred:start -->\n- \[ \] \[W1 R2 · Should fix\] 抽离公共校验器\n<!-- jsk-deferred:end -->\n$/)
+  const appendedDup = appendDeferredItem(appended.body, {
+    source: 'W1 R2',
+    kind: 'Should fix',
+    summary: '抽离公共校验器'
+  })
+  assert.equal(appendedDup.changed, false)
+
+  // 6. Local CLI defer add/list roundtrip & reject --input + --apply
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-defer-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const input = join(dir, 'spec.md')
+  const output = join(dir, 'out.md')
+  writeFileSync(input, plainSpec)
+
+  const addRes = spawnSync(process.execPath, [
+    script, 'defer', 'add', '--input', input, '--output', output,
+    '--source', 'W2 #1240 R6', '--kind', 'Should fix', '--summary', '清理过期测试夹具', '--note', '非阻塞'
+  ], { encoding: 'utf8' })
+  assert.equal(addRes.status, 0, addRes.stderr)
+  assert.match(addRes.stdout, /\[preview\] defer \(changed=true\)/)
+
+  const listRes = spawnSync(process.execPath, [
+    script, 'defer', 'list', '--input', output
+  ], { encoding: 'utf8' })
+  assert.equal(listRes.status, 0, listRes.stderr)
+  assert.match(listRes.stdout, /共 1 项/)
+  assert.match(listRes.stdout, /\[W2 #1240 R6 · Should fix\] 清理过期测试夹具（非阻塞）/)
+
+  const badRes = spawnSync(process.execPath, [
+    script, 'defer', 'add', '--input', input, '--apply',
+    '--source', 'W1', '--summary', 'oops'
+  ], { encoding: 'utf8' })
+  assert.notEqual(badRes.status, 0)
+  assert.match(badRes.stderr, /--input 为纯本地模式/)
 })

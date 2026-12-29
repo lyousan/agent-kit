@@ -21,10 +21,11 @@ disable-model-invocation: true
 
 使用 Orca 分工时：
 - 先用 `orca agent installed --json` 核对真实执行端名（如 `antigravity`、`codex`）；用户指定的执行端不可用时先说明卡点，不擅自替换。
-- 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
+- **单 Wave 规模护栏**：开工前核对当波改动面，默认每波 1 张核心子票（或 ≤2–3 张无共享核心写入冲突的小票）；若发现单波过度耦合膨胀，先报用户拆波再派工。
+- 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；派工 spec 首行推荐带 `<!-- meta: {"role":"implementer|reviewer|fixer","workItem":"#<票号>","group":"W<波次>","round":1} -->`，便于 `orca-insighter` 精准归因角色与返修轮次。不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
 - Reviewer 必须使用全新只读上下文（即使与 Fixer 同用同一执行端也分开派，优先选与主要实现者不同的模型）。
-- 派工后结束当前回合，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
-- **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修沿原 `dispatch:<id>` 最多续派 2 轮，超限或已知压缩后优先改派新会话（传原票、约束、停止点、基线 SHA、成立编号、关闭条件与复现命令，不带旧聊天）。
+- **事件驱动等待**：派工命令成功后立即汇报当前状态并**结束本回合**，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；禁止在回合内调用 `sleep` 或循环 `worker-read`/`worker-show` 轮询 worker；盯 CI 优先运行项目单命令阻塞器（如 `pr-watch`）而非模型层 `sleep` 循环。仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
+- **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修沿原 `dispatch:<id>` 最多续派 2 轮，**超限、已知压缩、或首轮已重度探索（高上下文水位）且本轮成立阻塞 ≥ 3 条或跨多文件时，直接新开干净会话返修**（传原票、约束、停止点、基线 SHA、成立编号、关闭条件与复现命令，不带旧聊天）。Coordinator 在单 Wave 合入 PR 或触发压缩后，优先新开干净会话按快照续接下一 Wave。
 
 ## 2. 执行与停止点纪律
 
@@ -35,15 +36,16 @@ disable-model-invocation: true
 ## 3. 三轴独立审查与增量复审
 
 - 实施者、修复者或冲突改写者不终审自己的候选。独审按 [references/roles/reviewer.md](references/roles/reviewer.md) 在全新只读会话执行，仅传需求/验收、项目规约、客观验证结果与固定 `git diff`，隔离实现聊天与自评。
-- Coordinator 逐项裁决 `Must fix`，只派修成立阻塞；`Should fix` / `Optional` 默认后置，不搭车派修。
+- Coordinator 逐项裁决 `Must fix`，只派修成立阻塞；`Should fix` / `Optional` 默认后置，不搭车派修。**裁决后置的非阻塞项、过程优化点与暂缓决策，当场用 `checkpoint.mjs defer add` 暂存到父票（本地记入 `spec.md` / `wave-plan.md` 暂存区）**，保持核心波次聚焦提速并沉淀决策轨迹。
+- **Spec 收官非阻塞整理规划**：整份 Spec 全部子票合入、全部阻塞关闭且末波 `P` 场景核销后，关闭父票前运行 `checkpoint.mjs defer list <父票>` 集中整理暂存清单，按 Ponytail 原则归类为「已自然解决」「直接丢弃（留裁决说明）」「沉淀规约/守卫（移交 `/retro`）」「合并新开 1 张低优先级附属清单票（如 `priority:low` + `needs-triage` / `ready-for-human`，不自动开工）」，经用户确认落地后再关闭父票。
 - 同一根因进入第二次返修前，先按 [references/pre-design.md](references/pre-design.md#2-共享规则与同根二次返修) 核对业务规则正反例、全部消费入口与变化时点，合并反例交回原作者；仅在多次修复失败且跨票复杂时按需指派独立 Fixer。
 - **审查/返修熔断**：同一根因返修 2 轮仍未关闭，或单波累计独立审查 ≥ 3 轮时，停止自动续派并向用户汇报阻塞与复杂度代价，由用户裁决简化为 fail-fast、缩窄范围或继续攻坚。
 - **增量复审**：新只读会话对照上轮成立编号逐项核销关闭证据，并检查上审至当前差异及与主线改动的文件交集；若改动触及共享契约或大范围重写，切回全审。
 - **机械 CI 返修收口**：修复提交默认走独立增量复审；仅当上轮独审已通过、且 `git diff <上次独审通过SHA>..HEAD` 全量增量仅含测试、文档或守卫配置（零生产代码变更）的机械 CI 失败，先合批同轮已知失败一次修复并核对 diff 与红绿证据后，方可由 Coordinator 直接放行或合批做一次轻量增量核销。
 
-## 4. 上下文恢复机制（执行快照 + 进度行脚本 + 恢复 Hook）
+## 4. 上下文恢复与非阻塞暂存机制（执行快照 + 进度行 + 非阻塞暂存 + 恢复 Hook）
 
-- **父票执行快照与 Wave 进度表脚本（[scripts/checkpoint.mjs](scripts/checkpoint.mjs)）**：零依赖通用脚本，自动识别当前仓库（可用 `--repo` 指定），兼容 `<!-- jsk-* -->` 与历史 `<!-- <repo>-* -->` 标记，自带 `revision` 乐观版本校验与写后回读，避免重写整条长评论或误覆盖人工编辑：
+- **父票执行快照、Wave 进度表与非阻塞暂存脚本（[scripts/checkpoint.mjs](scripts/checkpoint.mjs)）**：零依赖通用脚本，自动识别当前仓库（可用 `--repo` 指定），兼容 `<!-- jsk-* -->` 与历史 `<!-- <repo>-* -->` 标记，自带 `revision` 乐观版本校验与写后回读，避免重写整条长评论或误覆盖人工编辑：
 
 ```sh
 # 1) 只读脱敏恢复 9 行执行快照（省去重扫整条 Issue 历史评论）
@@ -54,6 +56,9 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs patch 1238 REVISION
 # 3) 仅更新 Wave 进度表目标单行（保护同号验收表与其余人工编辑）
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs row --issue 1238 --wave 1 --status '施工中'
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs row --issue 1238 --wave 1 --status '施工中' --revision REV --apply
+# 4) 过程非阻塞与优化项暂存（add 默认只读预览，首次创建传 --revision new --apply）
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer list 1238
+node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer add 1238 --source 'W2 #1240 R6' --kind 'Should fix' --summary '清理过期夹具' --revision REV --apply
 ```
 
 执行快照 9 个固定字段（每行一项）：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
@@ -66,7 +71,7 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
 ```
 
 - **恢复检查清单**：触发压缩恢复 Hook 或换会话接手时，先核对三件事再改代码：① `AGENTS.md`、执行快照与当前 Wave 行；② 用户最新约束、暂停状态与停止点；③ `git status`、`git diff`、`gh pr list` 与 Orca 实际现场。
-- Codex 主工作区 `.codex/hooks.json` 示例：
+- Codex 全局 `~/.codex/hooks.json` 示例（挂在全局，避免 Orca 多 worktree 逐树重复审批；非 Git 目录或未装 `jsk-workflow-orca` 的仓库自动静默跳过）：
 
 ```json
 {
@@ -77,7 +82,7 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
         "hooks": [
           {
             "type": "command",
-            "command": "entry=\"$(git rev-parse --show-toplevel)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi",
+            "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\"; entry=\"$root/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -n \"$root\" ] && [ -f \"$entry\" ]; then node \"$entry\"; fi",
             "timeout": 5
           }
         ]
