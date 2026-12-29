@@ -232,11 +232,14 @@ function runDoctor(cwd) {
 
   const globalCodexFile = join(homedir(), '.codex', 'hooks.json')
   const repoCodexFile = gitRoot ? join(gitRoot, '.codex', 'hooks.json') : null
-  const agyFile = join(homedir(), '.gemini', 'config', 'hooks.json')
+  const repoAgyFile = gitRoot ? join(gitRoot, '.agents', 'hooks.json') : null
+  const globalAgyFile = join(homedir(), '.gemini', 'config', 'hooks.json')
   const globalCodex = checkHookConfig(globalCodexFile)
   const repoCodex = checkHookConfig(repoCodexFile)
-  const agyCfg = checkHookConfig(agyFile)
+  const repoAgy = checkHookConfig(repoAgyFile)
+  const globalAgy = checkHookConfig(globalAgyFile)
 
+  const fmtCfg = cfg => cfg.configured ? '已挂载 hook.mjs' : (cfg.exists ? '存在但未引用 hook.mjs' : '不存在')
   const lines = [
     `Git root: ${gitRoot || '(非 Git 仓库)'}`,
     `共享会话目录: ${sessionsDir}`,
@@ -245,12 +248,19 @@ function runDoctor(cwd) {
     `绑定票号: ${bound || '(未绑定)'}`,
     `软水位阈值 (JSK_SOFT_WARN_BYTES): ${warnBytes > 0 ? `${warnBytes} bytes` : '已关闭 (0)'}`,
     'Hook 挂载检查:',
-    `  - ${globalCodexFile}: ${globalCodex.configured ? '已挂载 hook.mjs' : (globalCodex.exists ? '存在但未引用 hook.mjs' : '不存在')}`,
-    `  - ${repoCodexFile || '<root>/.codex/hooks.json'}: ${repoCodexFile ? (repoCodex.configured ? '已挂载 hook.mjs' : (repoCodex.exists ? '存在但未引用 hook.mjs' : '不存在')) : '不适用（非 Git 仓）'}`,
-    `  - ${agyFile}: ${agyCfg.configured ? '已挂载 hook.mjs' : (agyCfg.exists ? '存在但未引用 hook.mjs' : '不存在')}`
+    `  - ${repoCodexFile || '<root>/.codex/hooks.json'}: ${repoCodexFile ? fmtCfg(repoCodex) : '不适用（非 Git 仓）'}`,
+    `  - ${repoAgyFile || '<root>/.agents/hooks.json'}: ${repoAgyFile ? fmtCfg(repoAgy) : '不适用（非 Git 仓）'}`,
+    `  - ${globalCodexFile}: ${fmtCfg(globalCodex)}`,
+    `  - ${globalAgyFile}: ${fmtCfg(globalAgy)}`
   ]
+  if (globalCodex.configured || globalAgy.configured) {
+    lines.push('  [WARN] 检测到全局 hooks.json 仍挂载 hook.mjs；推荐改为仓内 .codex/hooks.json + .agents/hooks.json 并移除全局挂载，避免重复触发或跨仓干扰。')
+  }
   if (isLinkedWorktree && globalCodex.configured && !repoCodex.configured) {
     lines.push('  [WARN] 当前为 linked worktree 且仅全局 ~/.codex/hooks.json 挂载了 hook.mjs，无仓内 .codex/hooks.json；请核实 Codex compact 事件实际触达。')
+  }
+  if (repoCodex.configured) {
+    lines.push('  [INFO] 仓内 .codex/hooks.json 首次启用或新建 linked worktree 时，需在 Codex 中执行 /hooks 核准放行。')
   }
 
   const lfPath = lastFirePath(baseDir)

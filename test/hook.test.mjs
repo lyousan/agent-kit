@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -195,10 +195,17 @@ test('agy soft watermark warns once when threshold exceeded and can be disabled 
 test('doctor prints paths, hook check, and passes 3-way dry-run self-test without polluting last-fire.json', t => {
   const dir = makeTemp(t)
   git(dir, 'init', '-b', 'main')
+  mkdirSync(join(dir, '.codex'), { recursive: true })
+  mkdirSync(join(dir, '.agents'), { recursive: true })
+  writeFileSync(join(dir, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(compact|resume)$', hooks: [{ type: 'command', command: 'node .agents/skills/jsk-workflow-orca/scripts/hook.mjs' }] }] } }))
+  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({ 'jsk-recovery': { PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] } }))
   const out = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] })
   assert.match(out, /Git root:/)
   assert.match(out, /jsk-sessions/)
   assert.match(out, /Hook 挂载检查:/)
+  assert.match(out, /\.codex\/hooks\.json: 已挂载 hook\.mjs/)
+  assert.match(out, /\.agents\/hooks\.json: 已挂载 hook\.mjs/)
+  assert.match(out, /\/hooks 核准放行/)
   assert.match(out, /尚无触发记录/)
   assert.match(out, /Codex SessionStart\(compact\): PASS/)
   assert.match(out, /Agy PreInvocation\(CHECKPOINT\+5\): PASS/)

@@ -74,23 +74,8 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
 ```
 
 - **恢复检查清单**：触发 Hook 或换会话接手时先核对：① `AGENTS.md`、执行快照与当前 Wave 行；② 用户约束、暂停状态与停止点；③ `git status`、`git diff`、`gh pr list` 与 Orca 实际现场。
-- Codex 全局 `~/.codex/hooks.json` 示例（linked worktree 建议运行 `hook.mjs doctor` 核验 `compact` 实际触达与仓内 `.codex/hooks.json` 挂载）：
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "^(compact|resume)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\"; entry=\"$root/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -n \"$root\" ] && [ -f \"$entry\" ]; then node \"$entry\"; fi",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+- **仓内挂载（推荐，避免全局跨仓干扰与重复触发）**：
+  - `.codex/hooks.json`（Codex 首次启用或新建 linked worktree 时须执行 `/hooks` 核准放行）：
+    `{"hooks":{"SessionStart":[{"matcher":"^(compact|resume)$","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}]}}`
+  - `.agents/hooks.json`（AGY 自动发现，`cwd` 为 `.agents/`，无需手动放行）：
+    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}}`
