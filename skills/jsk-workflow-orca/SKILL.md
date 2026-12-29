@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jsk-workflow-orca
 
-基于 **Orca**（`orca-cli` / `orchestration`）与 Matt / Ponytail 工程实践的执行层工作流。规划用 `/grill-me` + `/ponytail` + `/jsk-spec`，交付用 `/jsk-pr`，复盘用 `/retro` + `insighter-for-orca`。仅在用户显式调用 `/jsk-workflow-orca` 或明确要求多 Agent 编排/独立审查时激活；上游规划（`/jsk-spec`）与下游交付（`/jsk-pr`、`$pr`、常规提交/建 PR）一律不自动过渡或反向拉起本工作流。
+基于 **Orca**（`orca-cli` / `orchestration`）与 Matt / Ponytail 工程实践的执行层工作流。规划用 `/grill-me` + `/ponytail` + `/jsk-spec`，交付用 `/jsk-pr`，复盘用 `/retro` + `orca-insighter`。仅在用户显式调用 `/jsk-workflow-orca` 或明确要求多 Agent 编排/独立审查时激活；上游规划（`/jsk-spec`）与下游交付（`/jsk-pr`、`$pr`、常规提交/建 PR）一律不自动过渡或反向拉起本工作流。
 
 ## 1. 角色机制与 Orca 派工
 
@@ -26,7 +26,9 @@ disable-model-invocation: true
 - 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；派工 spec 首行推荐带 `<!-- meta: {"role":"implementer|reviewer|fixer","workItem":"#<票号>","group":"W<波次>","round":1} -->`，便于 `orca-insighter` 精准归因角色与返修轮次。**新开干净返修 worker 须显式标 `"role":"fixer"`、递增 `round` 并传 `--deps <review_task_id>`**（`--retry-of` 仅用于执行失败重派，不用于审查驳回后的返修）。不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
 - Reviewer 必须使用全新只读上下文（即使与 Fixer 同用同一执行端也分开派，优先选与主要实现者不同的模型）。
 - **事件驱动等待**：派工命令成功后立即汇报当前状态并**结束本回合**，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；禁止在回合内调用 `sleep` 或写脚本轮询 `inbox` / `worker-read` / `worker-show`；盯 CI 优先运行项目单命令阻塞器（如 `pr-watch`）。查编排用法走 `orca skills get orchestration`，仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
-- **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修仅在原会话低水位且未压缩时沿原 `dispatch:<id>` 续派（最多 2 轮）。**一旦超限、已知压缩、高上下文水位，或本轮成立阻塞 ≥ 3 条 / 跨多文件，停止向原会话 `followUp`，直接新开干净 Fixer 会话返修**（按 [references/roles/fixer.md](references/roles/fixer.md) 传精简返修交接包，不带旧聊天）。Coordinator 在单 Wave 合入 PR 或触发压缩后，优先新开干净会话按快照续接下一 Wave。
+- **会话保鲜与水位线门禁**：每张新子票新开干净 worker，不跨子票 `followUp`；仅在 2 个低频决策点按需探查水位（不每回合轮询，也不将冷启动 CLI 接入同步 Hook）：
+  - **返修派工前（`followUp` vs 干净 `Fixer`）**：若环境可用 `orca-insighter`（优先 MCP `insight_run` 单次读取全 Run 水位与连错，单会话可用 `insight_session_context`），先查一次目标 worker 水位；命中任一即停止 `followUp`、直接新开干净 Fixer 会话返修（按 [references/roles/fixer.md](references/roles/fixer.md) 传精简返修交接包，不带旧聊天）：`compactionCount >= 1`、`usedPct >= 60%`（小/中窗口模型如 Codex/Claude）、`currentContextUsed >= 180k`（大窗口模型如 AGY/Gemini，避免远低于 60% 就进入高延迟与注意力衰退区）、`consecutiveToolErrorMax >= 3`、同票 `followUp` 满 2 轮，或本轮成立阻塞 ≥ 3 条 / 跨多文件。未装或不可用时静默退化为按轮次、已知压缩与阻塞数裁决。
+  - **Coordinator 自保交接**：单 Wave 合入 PR 后，或自身 `compactionCount >= 1` / `usedPct >= 65%` / `currentContextUsed >= 200k` 时，立即同步父票执行快照收口，新开干净会话按快照续接下一 Wave。
 
 ## 2. 执行与停止点纪律
 
