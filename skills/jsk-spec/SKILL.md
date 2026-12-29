@@ -17,8 +17,9 @@ disable-model-invocation: true
 
 从已有 Issue / PR 切入、重审旧方案，或整理 Spec 收官非阻塞项时，先按 Matt `triage` 走完分诊：
 - **三项核查**：按领域概念查重/核实既有实现、查 `.out-of-scope/*.md` 历史拒收记录、验证现状或复现问题。
+- **通用路线图碰撞门禁**：拟建方案引入单消费者硬编码 ID、专用路由/枚举或特殊绕过路径前，先查仓内 open 的 `type:spec` / roadmap / ADR；若撞车，立即停下交用户二选一（提前建通用原语 vs 明确批准带清理触发器的临时方案）。
 - **分类与状态标签**：套用项目映射后的 Matt 角色（分类：`bug` / `enhancement`；状态：`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`），按项目约定叠加 `type:*` / `domain:*` / `priority:*`。
-- **分流口径**：边界与验收已定且可由 Agent 独立完成的票标 `ready-for-agent`；含待决问题或待核假设的候选波次标 `needs-info` / `needs-triage`；需人工决策、外部权限或线上实操的票标 `ready-for-human`；拒收需求写 `.out-of-scope/` 后标 `wontfix` 关闭。
+- **分流口径**：边界与验收已定且可由 Agent 独立完成的票标 `ready-for-agent`；含待决问题或待核假设的候选波次标 `needs-info` / `needs-triage`；需人工决策、外部权限或线上实操的票标 `ready-for-human`；拒收需求写 `.out-of-scope/` 后标 `wontfix` 关闭。`ready-for-human` 运维/内容票与纯诊断实验票在 Issue 内留取证与裁决，不硬凑空 PR。
 
 ## 2. 规格与纵向拆票（复用 Matt `to-spec` + `to-tickets`）
 
@@ -33,6 +34,7 @@ disable-model-invocation: true
 单票直接省略 Wave；多票分波交付时必含以下完整结构（GitHub 父票评论首行 `<!-- jsk-wave-plan -->`，兼容 `<!-- <repo>-wave-plan -->`；本地写 `.scratch/<feature>/wave-plan.md`）：
 
 - **拆波规模护栏**：默认**每波 1 张核心子票**（或 ≤2–3 张强内聚、无共享核心写入冲突的小票），每波产出 1 个独立 PR；凡涉及数据库 Schema 迁移、多入口并发事务或公开可见性/权限契约变更的重票，一律独占单波不拼车。原生阻塞边只表达真实前置依赖，Wave 表达交付顺序，不加虚假依赖。
+- **GitHub Issue 严格单一事实源**：父票与子票正文只放**不可变规格与 `P` 场景**，严禁在父票正文、5 列施工表与子票正文重复手写可变审批/进度文字；实时状态唯一归口为 GitHub 原生标签/子票开闭状态 + `checkpoint.mjs` 6 列进度表与 9 行快照。
 - **波次分级**：明确区分「已批准施工 Wave」与「候选 / 待定 Wave」；未核实假设或待裁决的波次写明进入条件并保持 `needs-info` / `needs-triage`。
 
 完整计划包含 5 项：
@@ -46,7 +48,7 @@ disable-model-invocation: true
 ```
 
 3. **风险、升级红线与人工边界（按需）**：跨波共享契约、禁止静默扩面的红线（触及通用核心逻辑先回父票裁决）以及线上 / 人工操作边界（`ready-for-human`）。
-4. **验收、交付与收官闭环**：每波一个 PR、干净候选预检、三轴独审、当波联验、项目 CI 门禁与停止点授权。**全部子票与阻塞合入后，逐项核销全部 `P` 场景，并用 `checkpoint.mjs defer list` 集中整理父票暂存的过程非阻塞项与优化点，经用户裁决丢弃、沉淀文档或合并新开 1 张低优先级附属清单票后再关闭父票。**
+4. **验收、交付与收官闭环**：每波一个 PR、干净候选预检、三轴独审、当波联验、项目 CI 门禁与停止点授权。**全部子票与阻塞合入后，逐项核销全部 `P` 场景，并用 `checkpoint.mjs defer list` + `defer resolve` 集中整理核销暂存的过程非阻塞项与优化点，经用户裁决丢弃、沉淀文档或合并新开 1 张低优先级附属清单票后再关闭父票。**
 5. **进度与证据（唯一六列锚点表）**：后续仅用 `checkpoint.mjs row` 更新当前波次行，保留表外人工编辑：
 
 ```markdown

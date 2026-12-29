@@ -39,17 +39,19 @@ PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首
 ```text
 skills/
 ├── jsk-spec/
-│   └── SKILL.md                         # 二次封装 Matt triage/to-spec/to-tickets，补齐完整 Wave 施工计划
+│   └── SKILL.md                         # 二次封装 Matt triage/to-spec/to-tickets：碰撞门禁、单一事实源与 Wave 计划
 ├── jsk-workflow-orca/
-│   ├── SKILL.md                         # 基于 Orca 的执行流：规模护栏、事件等待、独审与非阻塞收官闭环
-│   ├── references/pre-design.md         # 派工前异常时序矩阵、持锁重判、注入断言与共享规则全入口核对
+│   ├── SKILL.md                         # 基于 Orca 的执行流：纯调度器、压缩前交接、重波预审与 Retro-to-Guard
+│   ├── references/pre-design.md         # 异常时序矩阵、Wave Invariants Contract 与 Round 1 同类扫雷
 │   ├── references/roles/                # Coordinator / Implementer / Reviewer / Fixer 通用指引
 │   └── scripts/
-│       ├── checkpoint.mjs               # 零依赖脚本：9 行执行快照、Wave 进度表更新与非阻塞项暂存
-│       └── hook.mjs                     # 零依赖脚本：会话票号绑定与 Codex / agy / Pi 压缩恢复 Hook
+│       ├── checkpoint.mjs               # 零依赖脚本：单次 1-call 恢复快照/活跃 Wave 行、自动 bind 与 defer resolve 闭环
+│       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、软水位提醒与 doctor 自检
 └── jsk-pr/
-    ├── SKILL.md                         # 二次封装 Matt pr：变更分布、首败/重试证据、停止点与合并护栏
-    └── scripts/diff-summary.mjs         # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
+    ├── SKILL.md                         # 二次封装 Matt pr：纯交付边界、变更分布、证据折叠与 merge-gate 门禁
+    └── scripts/
+        ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
+        └── merge-gate.mjs               # 零依赖脚本：合并前确定性门禁（零 base 漂移、双父合并树、全检查绿灯）
 ```
 
 ## 安装与验证
@@ -60,7 +62,7 @@ skills/
 npx skills@latest add lyousan/agent-kit
 ```
 
-可选的 Codex / agy / Pi 压缩恢复 Hook 配置见 [jsk-workflow-orca/SKILL.md](skills/jsk-workflow-orca/SKILL.md#4-上下文恢复机制)。
+可选的 Codex / agy / Pi 压缩恢复 Hook 配置见 [jsk-workflow-orca/SKILL.md](skills/jsk-workflow-orca/SKILL.md#4-上下文恢复与非阻塞暂存机制)。
 
 源码仓本地测试：
 

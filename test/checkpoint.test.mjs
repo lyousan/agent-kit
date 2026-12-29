@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  appendDeferredItem, buildSnapshotBody, parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl, updatePlanRow
+  appendDeferredItem, buildSnapshotBody, extractActiveWaveRows, formatSnapshotField,
+  parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl,
+  resolveDeferredItem, SUMMARY_FIELD_LIMIT, updatePlanRow
 } from '../skills/jsk-workflow-orca/scripts/checkpoint.mjs'
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url))
@@ -204,7 +206,7 @@ test('manages deferred non-blocking items idempotently with validation and CLI r
   ], { encoding: 'utf8' })
   assert.equal(listRes.status, 0, listRes.stderr)
   assert.match(listRes.stdout, /共 1 项/)
-  assert.match(listRes.stdout, /\[W2 #1240 R6 · Should fix\] 清理过期测试夹具（非阻塞）/)
+  assert.match(listRes.stdout, /1\. - \[ \] \[W2 #1240 R6 · Should fix\] 清理过期测试夹具（非阻塞）/)
 
   const badRes = spawnSync(process.execPath, [
     script, 'defer', 'add', '--input', input, '--apply',
@@ -212,4 +214,92 @@ test('manages deferred non-blocking items idempotently with validation and CLI r
   ], { encoding: 'utf8' })
   assert.notEqual(badRes.status, 0)
   assert.match(badRes.stderr, /--input 为纯本地模式/)
+
+  // 7. Local CLI defer resolve roundtrip & reject --input + --apply
+  const resolveOut = join(dir, 'resolved.md')
+  const resolveRes = spawnSync(process.execPath, [
+    script, 'defer', 'resolve', '--input', output, '--output', resolveOut,
+    '--match', '1', '--disposition', '已随 PR #1250 清理'
+  ], { encoding: 'utf8' })
+  assert.equal(resolveRes.status, 0, resolveRes.stderr)
+  assert.match(resolveRes.stdout, /\[preview\] defer resolve #1 \(changed=true\)/)
+  assert.match(readFileSync(resolveOut, 'utf8'), /- \[x\] \[W2 #1240 R6 · Should fix\] 清理过期测试夹具（非阻塞） → 处置：已随 PR #1250 清理/)
+
+  const badResolve = spawnSync(process.execPath, [
+    script, 'defer', 'resolve', '--input', output, '--apply',
+    '--match', '1', '--disposition', 'done'
+  ], { encoding: 'utf8' })
+  assert.notEqual(badResolve.status, 0)
+  assert.match(badResolve.stderr, /--input 为纯本地模式/)
+})
+
+test('formats snapshot fields with 600-char default limit and --full', () => {
+  assert.equal(SUMMARY_FIELD_LIMIT, 600)
+  const exact = 'a'.repeat(600)
+  assert.equal(formatSnapshotField('候选', exact), `候选：${exact}`)
+  const over = 'b'.repeat(605)
+  assert.equal(formatSnapshotField('候选', over), `候选：${'b'.repeat(600)}…（详见原评论，或加 --full）`)
+  assert.equal(formatSnapshotField('候选', over, { full: true }), `候选：${over}`)
+  assert.equal(formatSnapshotField('阻塞', undefined), '阻塞：待核')
+})
+
+test('extractActiveWaveRows filters active rows, summarizes all-terminal, and handles missing tables', () => {
+  const mixedPlan = samplePlan
+    .replace('| 1 | 待开始 | - | - | - | - |', '| 1 | 已合并 | W1 | #10 | aaa | - |')
+    .replace('| 2 | 待开始 | - | - | - | 等 Wave 1 |', '| 2 | 待合并 | W2 | #11 | - | 等 CI |\n| 3 | 未完成 | W3 | - | - | 等 W2 |\n| 4 | 跳过 | - | - | - | 取消 |')
+  const mixed = extractActiveWaveRows(mixedPlan, 'bodapi')
+  assert.equal(mixed.found, true)
+  assert.equal(mixed.total, 4)
+  assert.deepEqual(mixed.active.map(r => r.wave), ['2', '3'])
+  assert.match(mixed.text, /Wave 进度（活跃 2 \/ 共 4 波）/)
+  assert.match(mixed.text, /\| 2 \| 待合并 \|/)
+  assert.match(mixed.text, /\| 3 \| 未完成 \|/)
+  assert.doesNotMatch(mixed.text, /\| 1 \| 已合并 \|/)
+  assert.doesNotMatch(mixed.text, /\| 4 \| 跳过 \|/)
+
+  const donePlan = samplePlan
+    .replace('| 1 | 待开始 | - | - | - | - |', '| 1 | 已核销 | W1 | #10 | aaa | - |')
+    .replace('| 2 | 待开始 | - | - | - | 等 Wave 1 |', '| 2 | 已关闭 | W2 | #11 | bbb | - |')
+  const done = extractActiveWaveRows(donePlan, 'bodapi')
+  assert.equal(done.found, true)
+  assert.equal(done.total, 2)
+  assert.equal(done.active.length, 0)
+  assert.equal(done.text, 'Wave 进度：全部已收口（共 2 波）')
+
+  const empty = extractActiveWaveRows('普通评论无计划表', 'bodapi')
+  assert.deepEqual(empty, { found: false, total: 0, active: [], text: '' })
+})
+
+test('resolveDeferredItem handles index, unique substring, errors, redaction and preserves notes', () => {
+  const first = appendDeferredItem(null, { issue: '10', source: 'W1 R1', summary: '清理冗余路由' })
+  const second = appendDeferredItem(first.body + '\n\n人工备注：保留此行\n', {
+    source: 'W2 R2',
+    kind: 'Optional',
+    summary: '补充慢查询指标'
+  })
+  const third = appendDeferredItem(second.body, {
+    source: 'W3 R1',
+    kind: '优化',
+    summary: '清理过期开关'
+  })
+
+  // 1-based index
+  const byIdx = resolveDeferredItem(third.body, { match: '2', disposition: '沉淀到 docs/metrics.md' })
+  assert.equal(byIdx.index, 2)
+  assert.equal(byIdx.changed, true)
+  assert.match(byIdx.body, /- \[x\] \[W2 R2 · Optional\] 补充慢查询指标 → 处置：沉淀到 docs\/metrics\.md/)
+  assert.match(byIdx.body, /人工备注：保留此行\n$/)
+
+  // Unique substring
+  const bySub = resolveDeferredItem(byIdx.body, { match: '冗余路由', disposition: '丢弃（无收益）' })
+  assert.equal(bySub.index, 1)
+  assert.match(bySub.body, /- \[x\] \[W1 R1 · Should fix\] 清理冗余路由 → 处置：丢弃（无收益）/)
+
+  // Missing, ambiguous, already checked, secret, newline
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '99', disposition: 'x' }), /未找到序号/)
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '不存在', disposition: 'x' }), /未找到/)
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '清理', disposition: 'x' }), /歧义/)
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '2', disposition: '再次处置' }), /已处置/)
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '3', disposition: 'Bearer abc' }), /敏感凭据/)
+  assert.throws(() => resolveDeferredItem(bySub.body, { match: '3', disposition: 'a\nb' }), /换行/)
 })

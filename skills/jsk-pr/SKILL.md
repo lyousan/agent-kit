@@ -17,7 +17,7 @@ disable-model-invocation: true
 ## 2. 核对候选与生成变更分布
 
 - 用 `git status`、`git rev-parse HEAD HEAD^{tree}`、`git merge-base <base> HEAD` 确认工作树干净、目标基线与已验提交一致，并记录当前候选的独立审查状态（已通过 `<SHA>` / 未执行）。
-- **变更分布（Scope）**：项目已有原生范围/预检脚本时（如 `just pr-preflight`、`ops/ci/pr-scope-report.js`）优先直接运行并保留原文；否则运行随包确定性脚本生成按**类型 + 目录**汇总的变更分布表（禁止手算文件数或增删行）：
+- **变更分布（Scope）**：项目已有原生范围/预检脚本时（如 `just pr-preflight`、`ops/ci/pr-scope-report.js`）优先直接运行并保留原文；否则运行随包确定性脚本生成按**类型 + 目录**汇总的变更分布表（禁止手算文件数或增删行）。即使项目已有原生范围脚本，`diff-summary.mjs --previous <prev_sha>` 在增量复审与同步主线交集核对时依然有效：
 
 ```sh
 node .agents/skills/jsk-pr/scripts/diff-summary.mjs --base origin/main
@@ -33,7 +33,7 @@ Wave 交付每波复用一个 PR；普通 PR 直接复用 Matt `pr` 结构并补
 - **关票首行**：第 1 行起按仓规列出关联票（Wave PR 逐条列本波子票 `Closes #N` 与 `父票 #P · Wave W`，父票留到整份规格验收后再关）；
 - **Summary**：验收范围与关键决策；
 - **Scope / 变更分布**：项目原生范围报告或 `diff-summary.mjs` 输出；更新 PR 时**替换**旧块，不残留重复声明；
-- **Evidence**：基线与 `HEAD` SHA、`HEAD^{tree}`、工具链/验证命令、首败与重试记录、独立审查状态与未验项；
+- **Evidence**：基线与 `HEAD` SHA、`HEAD^{tree}`、工具链/验证命令、首败与重试记录（冗长日志建议用 `<details>` 折叠）、独立审查状态与未验项；
 - **Merge Danger / Rollback**：风险点与回滚方式。
 
 ## 4. 四种场景的最小动作
@@ -47,4 +47,10 @@ Wave 交付每波复用一个 PR；普通 PR 直接复用 Matt `pr` 结构并补
 
 - 写远端前先说明目标仓库、分支、提交 SHA 与拟公开内容；更新已有 PR 前先 `gh pr view` 回读完整正文，保留人工补充与历史证据。
 - **推送 / 建 PR**：经授权后执行 `git push` 与 `gh pr create` / `gh pr edit` 并回读链接；若用户止于 PR，汇报链接、证据、未验项与阻塞后停下。
-- **推送后核实与合并**：合并前查远端 PR 的 `head`、`base` 与 `merge_commit_sha`（须为双父提交且 `parents[0]==base`、`parents[1]==head`），确认所有适用 CI 对应当前合并树且已通过；若项目存在合并前独审门禁而当前候选未执行独审，先向用户汇报并确认后再按授权合并；获明确合并授权后使用 `gh pr merge --match-head-commit <已验 HEAD SHA>` 防合错提交，合并后回查主线、子票关闭状态并同步 Wave 进度行。
+- **推送后核实与合并门禁**：合并前**强制运行随包确定性门禁脚本**（拦截 `draft`/非 `open`、本地 `dirty`/`HEAD` 漂移、远端 `base.sha` 漂移、`mergeable` 冲突/计算中、双父合并树异常与在途/失败检查）：
+
+```sh
+node .agents/skills/jsk-pr/scripts/merge-gate.mjs <pr-number> [--require-check <name>]
+```
+
+门禁全绿并确认项目独审要求满足、获明确合并授权后，再执行 `gh pr merge <N> --match-head-commit <已验 HEAD SHA>` 防合错提交，合并后回查主线、子票关闭状态并同步 Wave 进度行。需要硬拦截时，可选在 `PreToolUse(Bash)` 中挂接 `merge-gate.mjs`。

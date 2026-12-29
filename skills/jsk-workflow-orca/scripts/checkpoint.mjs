@@ -4,9 +4,13 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { bindTarget } from './hook.mjs'
 
 export const FIELDS = ['范围', '约束', '派工', '候选', '验收', '审查', '阻塞', '裁决', '下一步']
 export const PROGRESS_COLUMNS = ['Wave', '状态', '负责人 / 分支 / SHA', 'PR / 审查 / CI / 联验', '合并提交', '阻塞与下一步']
+export const SUMMARY_FIELD_LIMIT = 600
+
+const TERMINAL_WAVE_RE = /(?:已合并|已核销|已关闭|已完成|已取消|已归档|已跳过|(?:^|[\s✅⏭️\-])跳过(?:$|[\s（(·/，,]))/
 
 const FLAG_TO_COLUMN = [
   ['status', '状态'],
@@ -82,8 +86,7 @@ function listComments(repo, issue) {
   return gh(`repos/${repo}/issues/${issue}/comments?per_page=100`, { paginate: true })
 }
 
-function readMarked(repo, issue, markers, label, commentId) {
-  const comments = listComments(repo, issue)
+function findMarkedComment(comments, markers, label, commentId, issue) {
   if (commentId) {
     const hit = comments.find(c => String(c.id) === String(commentId))
     if (!hit) throw new Error(`#${issue} 中未找到评论 ${commentId}`)
@@ -96,6 +99,22 @@ function readMarked(repo, issue, markers, label, commentId) {
   if (matches.length > 1) throw new Error(`存在多个 ${label} 评论，请先核对或传 --comment-id`)
   if (!matches.length) return { revision: 'new', comment: null }
   return { revision: commentRevision(matches[0]), comment: matches[0] }
+}
+
+function readMarked(repo, issue, markers, label, commentId) {
+  return findMarkedComment(listComments(repo, issue), markers, label, commentId, issue)
+}
+
+function tryAutoBind(cwd, issue) {
+  try {
+    bindTarget(cwd, `#${issue}`)
+  } catch {}
+}
+
+export function formatSnapshotField(field, value, { full = false, limit = SUMMARY_FIELD_LIMIT } = {}) {
+  const v = value || '待核'
+  if (full || v.length <= limit) return `${field}：${v}`
+  return `${field}：${v.slice(0, limit)}…（详见原评论，或加 --full）`
 }
 
 function writeVerified(repo, issue, expected, body, reader, { createAllowed = true } = {}) {
@@ -172,26 +191,7 @@ function parseTableRow(line) {
   return cells.length >= 2 ? cells : null
 }
 
-export function updatePlanRow(body, wave, updates, repoName = null) {
-  const waveKey = String(wave || '').trim()
-  if (!waveKey) throw new Error('Wave 编号不能为空')
-  const entries = Object.entries(updates)
-  if (!entries.length) throw new Error('至少指定一个待更新列（--status/--owner/--evidence/--merge/--next）')
-
-  const cleaned = {}
-  for (const [col, val] of entries) {
-    if (!PROGRESS_COLUMNS.slice(1).includes(col)) throw new Error(`未知进度列: ${col}`)
-    if (/[\r\n]/.test(val) || /(?<!\\)\|/.test(val)) throw new Error(`列「${col}」不能含换行或未转义竖线 |`)
-    const trimmed = val.trim()
-    if (!trimmed) throw new Error(`列「${col}」的值不能为空`)
-    cleaned[col] = trimmed
-  }
-
-  const normalized = normalizeBody(body)
-  const trailing = normalized.endsWith('\n')
-  const lines = normalized.split('\n')
-  if (trailing) lines.pop()
-
+function locateProgressTable(lines, repoName = null) {
   const starts = lines.flatMap((l, i) => {
     const m = l.trim().match(/^<!-- ([a-zA-Z0-9_.-]+)-wave-progress:start -->$/)
     return m && (!repoName || m[1] === 'jsk' || m[1] === repoName) ? [{ i, name: m[1] }] : []
@@ -236,6 +236,62 @@ export function updatePlanRow(body, wave, updates, repoName = null) {
   if (!sep || sep.length !== PROGRESS_COLUMNS.length || !sep.every(c => /^:?-{3,}:?$/.test(c))) {
     throw new Error('进度表分隔行格式无效')
   }
+  return { tblStart, tblEnd, headers }
+}
+
+export function extractActiveWaveRows(planBody, repoName = null) {
+  const normalized = normalizeBody(planBody)
+  if (!normalized.trim()) return { found: false, total: 0, active: [], text: '' }
+  const lines = normalized.split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  let table
+  try {
+    table = locateProgressTable(lines, repoName)
+  } catch {
+    return { found: false, total: 0, active: [], text: '' }
+  }
+  const { tblStart, tblEnd } = table
+  const rows = []
+  for (let i = tblStart + 2; i < tblEnd; i++) {
+    const cells = parseTableRow(lines[i])
+    if (!cells || cells.length !== PROGRESS_COLUMNS.length) return { found: false, total: 0, active: [], text: '' }
+    rows.push({ wave: cells[0], status: cells[1], cells, raw: lines[i] })
+  }
+  if (!rows.length) return { found: true, total: 0, active: [], text: '' }
+  const active = rows.filter(r => !TERMINAL_WAVE_RE.test(r.status))
+  if (!active.length) {
+    return { found: true, total: rows.length, active: [], text: `Wave 进度：全部已收口（共 ${rows.length} 波）` }
+  }
+  const text = [
+    `Wave 进度（活跃 ${active.length} / 共 ${rows.length} 波）：`,
+    lines[tblStart],
+    lines[tblStart + 1],
+    ...active.map(r => redact(r.raw))
+  ].join('\n')
+  return { found: true, total: rows.length, active, text }
+}
+
+export function updatePlanRow(body, wave, updates, repoName = null) {
+  const waveKey = String(wave || '').trim()
+  if (!waveKey) throw new Error('Wave 编号不能为空')
+  const entries = Object.entries(updates)
+  if (!entries.length) throw new Error('至少指定一个待更新列（--status/--owner/--evidence/--merge/--next）')
+
+  const cleaned = {}
+  for (const [col, val] of entries) {
+    if (!PROGRESS_COLUMNS.slice(1).includes(col)) throw new Error(`未知进度列: ${col}`)
+    if (/[\r\n]/.test(val) || /(?<!\\)\|/.test(val)) throw new Error(`列「${col}」不能含换行或未转义竖线 |`)
+    const trimmed = val.trim()
+    if (!trimmed) throw new Error(`列「${col}」的值不能为空`)
+    cleaned[col] = trimmed
+  }
+
+  const normalized = normalizeBody(body)
+  const trailing = normalized.endsWith('\n')
+  const lines = normalized.split('\n')
+  if (trailing) lines.pop()
+
+  const { tblStart, tblEnd, headers } = locateProgressTable(lines, repoName)
 
   const matches = []
   for (let i = tblStart + 2; i < tblEnd; i++) {
@@ -380,6 +436,74 @@ export function appendDeferredItem(body, opts = {}) {
   return { body: lines.join('\n') + (trailing ? '\n' : ''), line, changed: true }
 }
 
+export function resolveDeferredItem(body, { match, disposition, repoName = null } = {}) {
+  const cleanMatch = String(match ?? '').trim()
+  if (!cleanMatch || /[\r\n]/.test(cleanMatch)) throw new Error('字段「match」必须为非空单行序号或唯一子串')
+  const cleanDisp = String(disposition ?? '').trim()
+  if (!cleanDisp) throw new Error('暂存项缺少必填字段: disposition')
+  if (/[\r\n]/.test(cleanDisp)) throw new Error('字段「disposition」不能包含换行')
+  if (redact(cleanDisp) !== cleanDisp) throw new Error('字段「disposition」含疑似敏感凭据，请脱敏后再写入')
+
+  const normalized = normalizeBody(body)
+  if (!normalized.trim()) throw new Error('暂存清单为空，未找到匹配条目')
+  const trailing = normalized.endsWith('\n')
+  const lines = normalized.split('\n')
+  if (trailing) lines.pop()
+
+  const { starts, ends } = findDeferredAnchors(lines, repoName)
+  const hasAnyAnchor = starts.length > 0 || ends.length > 0
+  let scopeStart = 0
+  let scopeEnd = lines.length
+  if (hasAnyAnchor) {
+    if (starts.length !== 1 || ends.length !== 1 || starts[0].name !== ends[0].name || starts[0].i >= ends[0].i) {
+      throw new Error('非阻塞暂存锚点不完整、前缀不一致、顺序错误或重复')
+    }
+    scopeStart = starts[0].i + 1
+    scopeEnd = ends[0].i
+  }
+
+  const entries = []
+  for (let i = scopeStart; i < scopeEnd; i++) {
+    const trimmed = lines[i].trim()
+    const m = trimmed.match(/^- \[([ xX])\] \[([^\]]+)\]\s+(.+)$/)
+    if (!m) continue
+    entries.push({
+      index: entries.length + 1,
+      lineIdx: i,
+      checked: m[1].toLowerCase() === 'x',
+      tag: m[2].trim(),
+      text: m[3].trim(),
+      trimmed
+    })
+  }
+  if (!entries.length) throw new Error('暂存清单为空，未找到匹配条目')
+
+  let target = null
+  if (/^[1-9]\d*$/.test(cleanMatch)) {
+    const idx = Number(cleanMatch)
+    if (idx > entries.length) throw new Error(`未找到序号 ${idx}（共 ${entries.length} 项）`)
+    target = entries[idx - 1]
+  } else {
+    const exact = entries.filter(e => e.text === cleanMatch || e.trimmed === cleanMatch || `[${e.tag}] ${e.text}` === cleanMatch)
+    const hits = exact.length ? exact : entries.filter(e => e.trimmed.includes(cleanMatch))
+    if (!hits.length) throw new Error(`未找到匹配「${cleanMatch}」的暂存项`)
+    if (hits.length > 1) throw new Error(`匹配「${cleanMatch}」存在歧义（命中 ${hits.length} 项），请改用序号或更长子串`)
+    target = hits[0]
+  }
+
+  if (target.checked) throw new Error(`第 ${target.index} 项已处置，请勿重复核销`)
+  const before = lines[target.lineIdx]
+  const after = before.replace(/^(\s*- )\[ \]/, '$1[x]') + ` → 处置：${cleanDisp}`
+  lines[target.lineIdx] = after
+  return {
+    body: lines.join('\n') + (trailing ? '\n' : ''),
+    before: before.trim(),
+    after: after.trim(),
+    index: target.index,
+    changed: true
+  }
+}
+
 function requireIssue(val) {
   if (!/^[1-9]\d*$/.test(String(val || ''))) throw new Error(`请输入正整数 Issue 编号: ${val || '(空)'}`)
   return String(val)
@@ -399,12 +523,13 @@ function main() {
   if (!cmd || cmd === '--help' || cmd === '-h') {
     console.log([
       'checkpoint.mjs <summary|save|patch|row|defer> [options]',
-      '  summary <issue> [--repo owner/repo]',
+      '  summary <issue> [--full] [--repo owner/repo]',
       '  save    <issue> <revision|new> <draftFile|-> [--repo owner/repo]',
       '  patch   <issue> <revision> 字段=值... [--apply] [--repo owner/repo]',
       '  row     (--issue N | --input FILE) --wave W [--status ...] [--owner ...] [--evidence ...] [--merge ...] [--next ...] [--revision REV --apply] [--output FILE] [--repo owner/repo]',
-      '  defer list (<issue> | --issue N | --input FILE) [--comment-id ID] [--repo owner/repo]',
-      '  defer add  (<issue> | --issue N | --input FILE) --source S [--kind K] --summary TEXT [--note TEXT] [--revision REV|new --apply] [--output FILE] [--comment-id ID] [--repo owner/repo]'
+      '  defer list    (<issue> | --issue N | --input FILE) [--comment-id ID] [--repo owner/repo]',
+      '  defer add     (<issue> | --issue N | --input FILE) --source S [--kind K] --summary TEXT [--note TEXT] [--revision REV|new --apply] [--output FILE] [--comment-id ID] [--repo owner/repo]',
+      '  defer resolve (<issue> | --issue N | --input FILE) --match <序号或唯一子串> --disposition TEXT [--revision REV --apply] [--output FILE] [--comment-id ID] [--repo owner/repo]'
     ].join('\n'))
     return
   }
@@ -413,12 +538,13 @@ function main() {
     args: rest,
     allowPositionals: true,
     options: {
-      repo: { type: 'string' }, root: { type: 'string' }, apply: { type: 'boolean' },
+      repo: { type: 'string' }, root: { type: 'string' }, apply: { type: 'boolean' }, full: { type: 'boolean' },
       issue: { type: 'string' }, input: { type: 'string' }, output: { type: 'string' },
       'comment-id': { type: 'string' }, wave: { type: 'string' }, revision: { type: 'string' },
       status: { type: 'string' }, owner: { type: 'string' }, evidence: { type: 'string' },
       merge: { type: 'string' }, next: { type: 'string' },
-      source: { type: 'string' }, kind: { type: 'string' }, summary: { type: 'string' }, note: { type: 'string' }
+      source: { type: 'string' }, kind: { type: 'string' }, summary: { type: 'string' }, note: { type: 'string' },
+      match: { type: 'string' }, disposition: { type: 'string' }
     }
   })
   const cwd = values.root || process.cwd()
@@ -426,14 +552,36 @@ function main() {
   if (cmd === 'summary') {
     const issue = requireIssue(positionals[0])
     const repo = detectRepo(cwd, values.repo)
-    const { revision, comment } = readMarked(repo, issue, markerSet(repo).impl, '执行快照')
+    const repoName = repo.split('/')[1]
+    const markers = markerSet(repo)
+    const comments = listComments(repo, issue)
+    const { revision, comment } = findMarkedComment(comments, markers.impl, '执行快照', null, issue)
     console.log(`revision ${revision}`)
     if (comment) console.log(comment.html_url)
     const fields = comment ? parseSnapshotFields(comment.body) : {}
     for (const f of FIELDS) {
-      const v = fields[f] || '待核'
-      console.log(`${f}：${v.length <= 220 ? v : v.slice(0, 220) + '…（详见原评论）'}`)
+      console.log(formatSnapshotField(f, fields[f], { full: values.full }))
     }
+    try {
+      const plan = findMarkedComment(comments, markers.plan, 'Wave 计划', null, issue)
+      if (plan.comment) {
+        const waveInfo = extractActiveWaveRows(plan.comment.body, repoName)
+        if (waveInfo.text) console.log('\n' + waveInfo.text)
+      }
+    } catch (err) {
+      console.log(`\nWave 进度：${err.message}`)
+    }
+    try {
+      const deferred = findMarkedComment(comments, markers.deferred, '非阻塞暂存', null, issue)
+      if (deferred.comment) {
+        const items = parseDeferredItems(deferred.comment.body, repoName)
+        if (items.length) {
+          const resolved = items.filter(it => it.checked).length
+          console.log(`\n非阻塞暂存：待整理 ${items.length - resolved} 项 / 已处置 ${resolved} 项`)
+        }
+      }
+    } catch {}
+    tryAutoBind(cwd, issue)
     return
   }
 
@@ -450,6 +598,7 @@ function main() {
     const draft = draftArg === '-' ? readFileSync(0, 'utf8') : readFileSync(draftArg, 'utf8')
     const body = buildSnapshotBody(issue, draft, marker)
     const res = writeVerified(repo, issue, expected, body, reader, { createAllowed: true })
+    tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
   }
@@ -466,10 +615,12 @@ function main() {
     if (!current.comment || current.revision !== expected) throw new Error('执行评论不存在或版本已变化，请先 summary')
     const { body, applied } = patchSnapshotBody(current.comment.body, updates)
     if (!values.apply) {
+      tryAutoBind(cwd, issue)
       console.log(`preview ${current.revision} ${JSON.stringify(applied)}`)
       return
     }
     const res = writeVerified(repo, issue, expected, body, reader, { createAllowed: false })
+    tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
   }
@@ -495,17 +646,19 @@ function main() {
     const info = updatePlanRow(current.comment.body, values.wave, updates, repo.split('/')[1])
     if (values.output) writeFileSync(values.output, info.body, 'utf8')
     if (!values.apply) {
+      tryAutoBind(cwd, issue)
       console.log(showRowPreview(info, current.revision))
       return
     }
     const res = writeVerified(repo, issue, values.revision, info.body, reader, { createAllowed: false })
+    tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n${showRowPreview(info)}`)
     return
   }
 
   if (cmd === 'defer') {
     const sub = positionals[0]
-    if (sub !== 'list' && sub !== 'add') throw new Error('用法: checkpoint.mjs defer <list|add> ...')
+    if (!['list', 'add', 'resolve'].includes(sub)) throw new Error('用法: checkpoint.mjs defer <list|add|resolve> ...')
     if (values.input) {
       if (values.apply) throw new Error('--input 为纯本地模式，不能与 --apply 同时使用')
       const repoName = values.repo ? values.repo.split('/')[1] : null
@@ -513,7 +666,13 @@ function main() {
       if (sub === 'list') {
         const items = parseDeferredItems(raw, repoName)
         console.log(`共 ${items.length} 项`)
-        console.log(items.length ? items.map(it => it.raw).join('\n') : '（暂无暂存项）')
+        console.log(items.length ? items.map((it, idx) => `${idx + 1}. ${it.raw}`).join('\n') : '（暂无暂存项）')
+        return
+      }
+      if (sub === 'resolve') {
+        const info = resolveDeferredItem(raw, { match: values.match, disposition: values.disposition, repoName })
+        if (values.output) writeFileSync(values.output, info.body, 'utf8')
+        console.log(`[preview] defer resolve #${info.index} (changed=${info.changed})\n- ${info.before}\n+ ${info.after}`)
         return
       }
       const info = appendDeferredItem(raw, {
@@ -539,7 +698,21 @@ function main() {
       if (comment) console.log(comment.html_url)
       const items = comment ? parseDeferredItems(comment.body, repoName) : []
       console.log(`共 ${items.length} 项`)
-      console.log(items.length ? items.map(it => it.raw).join('\n') : '（暂无暂存项）')
+      console.log(items.length ? items.map((it, idx) => `${idx + 1}. ${it.raw}`).join('\n') : '（暂无暂存项）')
+      return
+    }
+    if (sub === 'resolve') {
+      if (values.apply && !values.revision) throw new Error('--apply 必须提供 --revision')
+      const current = reader()
+      if (!current.comment) throw new Error(`#${issue} 中未找到非阻塞暂存评论`)
+      if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+      const info = resolveDeferredItem(current.comment.body, { match: values.match, disposition: values.disposition, repoName })
+      if (!values.apply) {
+        console.log(`revision ${current.revision}\n[preview] defer resolve #${info.index} (changed=${info.changed})\n- ${info.before}\n+ ${info.after}`)
+        return
+      }
+      const res = writeVerified(repo, issue, values.revision, info.body, reader, { createAllowed: false })
+      console.log(`revision ${res.revision}\n${res.comment.html_url}\n- ${info.before}\n+ ${info.after}`)
       return
     }
     if (values.apply && !values.revision) throw new Error('--apply 必须提供 --revision（首次创建传 new）')
