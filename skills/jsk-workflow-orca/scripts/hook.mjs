@@ -81,8 +81,8 @@ export function reminder(event) {
   const scope = [bound && `任务 ${bound}`, branch && `(${branch})`].filter(Boolean).join(' ')
   const banner = 'jsk · 会话已压缩或续接' + (scope ? ` · ${scope}` : '')
   const text = bound
-    ? `当前会话绑定任务 ${bound}。继续改动前先核对：1) AGENTS.md 与 ${bound} 执行快照/当前 Wave 行；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场。`
-    : '继续改动前先核对：1) AGENTS.md 与当前任务/Issue 最新评论；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场。'
+    ? `当前会话绑定任务 ${bound}。继续改动前先核对：1) AGENTS.md 与 ${bound} 执行快照/当前 Wave 行；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场；4) 派工后结束回合等唤醒（禁 sleep/轮询），查编排用法走 orca skills get orchestration。`
+    : '继续改动前先核对：1) AGENTS.md 与当前任务/Issue 最新评论；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场；4) 派工后结束回合等唤醒（禁 sleep/轮询），查编排用法走 orca skills get orchestration。'
   if (agy) return { injectSteps: [{ systemMessage: { systemMessage: `${banner}\n${text}` } }] }
   if (pi) return { ...(bound && { issue: bound }), systemMessage: banner, additionalContext: text }
   return { systemMessage: banner, hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `${banner}\n${text}` } }

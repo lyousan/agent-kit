@@ -21,15 +21,16 @@ disable-model-invocation: true
 
 使用 Orca 分工时：
 - 先用 `orca agent installed --json` 核对真实执行端名（如 `antigravity`、`codex`）；用户指定的执行端不可用时先说明卡点，不擅自替换。
+- **一波一 Run 与冷启动防抖**：每个新 Wave 先用 `orca orchestration run-create` 创建独立 Run 并显式传 `--run <run_id>`，不默认沿用上一波 Run；多 Agy 并行派工先 `agy models` 预热并错开 5–10 秒启动，避免并发冷启动触发模型目录丢失或启动熔断。
 - **单 Wave 规模护栏**：开工前核对当波改动面，默认每波 1 张核心子票（或 ≤2–3 张无共享核心写入冲突的小票）；若发现单波过度耦合膨胀，先报用户拆波再派工。
 - 并行写入用独立 worktree，派工写清原票、验收、角色补充、约束与停止点；派工 spec 首行推荐带 `<!-- meta: {"role":"implementer|reviewer|fixer","workItem":"#<票号>","group":"W<波次>","round":1} -->`，便于 `orca-insighter` 精准归因角色与返修轮次。不同 worktree 允许改动重叠路径并由整合者处理冲突，但返修按问题编号与共享核心文件归口，不把同一编号或同一核心文件拆给多个并行 worktree。
 - Reviewer 必须使用全新只读上下文（即使与 Fixer 同用同一执行端也分开派，优先选与主要实现者不同的模型）。
-- **事件驱动等待**：派工命令成功后立即汇报当前状态并**结束本回合**，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；禁止在回合内调用 `sleep` 或循环 `worker-read`/`worker-show` 轮询 worker；盯 CI 优先运行项目单命令阻塞器（如 `pr-watch`）而非模型层 `sleep` 循环。仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
+- **事件驱动等待**：派工命令成功后立即汇报当前状态并**结束本回合**，等待 Orca 推送 `worker_done` / `ask` 自动唤醒；禁止在回合内调用 `sleep` 或写脚本轮询 `inbox` / `worker-read` / `worker-show`；盯 CI 优先运行项目单命令阻塞器（如 `pr-watch`）。查编排用法走 `orca skills get orchestration`，仅在异常超时或恢复时用 `orca orchestration task-list --json --full` 与 `worker-show` 核对实时状态。
 - **会话保鲜**：每张新子票新开干净 worker，不跨子票 `followUp`；同票返修沿原 `dispatch:<id>` 最多续派 2 轮，**超限、已知压缩、或首轮已重度探索（高上下文水位）且本轮成立阻塞 ≥ 3 条或跨多文件时，直接新开干净会话返修**（传原票、约束、停止点、基线 SHA、成立编号、关闭条件与复现命令，不带旧聊天）。Coordinator 在单 Wave 合入 PR 或触发压缩后，优先新开干净会话按快照续接下一 Wave。
 
 ## 2. 执行与停止点纪律
 
-- 动手前先读 `AGENTS.md`、原票与最新 Wave 评论（优先读短执行快照与当前波次行，避免重扫整条长讨论）、各状态关联 PR（`gh pr list --state all`）与 `git status`。
+- 动手前先读 `AGENTS.md`、原票与最新 Wave 评论（优先读短执行快照与当前波次行，避免重扫整条长讨论）、各状态关联 PR（`gh pr list --state all`）与 `git status`；若 Coordinator 所在工作树落后于 `origin/main`，先对齐技能与规约（或改在最新 `main` 工作树启动），避免沿用过期规则。
 - 严守**用户停止点**（如「仅做 Wave 1」「止于 PR 等确认」），到达即停并汇报已完成项、候选、验证依据与未验项。
 - 收到暂停或停手指令立刻停写并同步状态；未经用户明确授权绝不自行恢复或扩大范围。
 

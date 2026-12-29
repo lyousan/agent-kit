@@ -38,6 +38,8 @@ test('Codex SessionStart reminds on compact/resume, includes bound task, and ign
   const unbound = runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 's1', cwd: dir })
   assert.match(unbound.systemMessage, /feat\/demo/)
   assert.doesNotMatch(unbound.systemMessage, /#1238/)
+  assert.match(unbound.hookSpecificOutput.additionalContext, /派工后结束回合等唤醒（禁 sleep\/轮询）/)
+  assert.match(unbound.hookSpecificOutput.additionalContext, /orca skills get orchestration/)
 
   const bindOut = runHook(undefined, { args: ['bind', '#1238', '--root', dir], env: { CODEX_SESSION_ID: 's1' } })
   assert.match(bindOut, /已绑定 #1238/)
@@ -45,6 +47,8 @@ test('Codex SessionStart reminds on compact/resume, includes bound task, and ign
   const bound = runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 's1', cwd: dir })
   assert.match(bound.systemMessage, /#1238/)
   assert.match(bound.hookSpecificOutput.additionalContext, /#1238 执行快照/)
+  assert.match(bound.hookSpecificOutput.additionalContext, /派工后结束回合等唤醒（禁 sleep\/轮询）/)
+  assert.match(bound.hookSpecificOutput.additionalContext, /orca skills get orchestration/)
 
   // Different session stays unbound.
   const other = runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 's2', cwd: dir })
