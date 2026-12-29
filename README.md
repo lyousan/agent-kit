@@ -15,7 +15,7 @@
    ↓
 多 Agent 执行     /jsk-workflow-orca（Orca + 角色机制 + 恢复 Hook + 三轴/增量独审 + 非阻塞暂存）
    ↓
-PR 交付           /jsk-pr（封装 Matt pr + 变更分布 + 首败/重试/未验项证据 + 严守停止点）
+PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首败/重试/审查状态证据 + 严守停止点）
    ↓
 收官与复盘沉淀     Spec 收官整理暂存非阻塞项（决定丢弃/沉淀/低优先级清单票）→ Matt /retro + insighter-for-orca
                   ├─ 通用、可机械化、确定性的经验 → 持续迭代回 jsk

@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jsk-workflow-orca
 
-基于 **Orca**（`orca-cli` / `orchestration`）与 Matt / Ponytail 工程实践的执行层工作流。规划用 `/grill-me` + `/ponytail` + `/jsk-spec`，交付用 `/jsk-pr`，复盘用 `/retro` + `insighter-for-orca`。
+基于 **Orca**（`orca-cli` / `orchestration`）与 Matt / Ponytail 工程实践的执行层工作流。规划用 `/grill-me` + `/ponytail` + `/jsk-spec`，交付用 `/jsk-pr`，复盘用 `/retro` + `insighter-for-orca`。仅在用户显式调用 `/jsk-workflow-orca` 或明确要求多 Agent 编排/独立审查时激活；上游规划（`/jsk-spec`）与下游交付（`/jsk-pr`、`$pr`、常规提交/建 PR）一律不自动过渡或反向拉起本工作流。
 
 ## 1. 角色机制与 Orca 派工
 
@@ -32,15 +32,15 @@ disable-model-invocation: true
 
 - 动手前先读 `AGENTS.md`、原票与最新 Wave 评论（优先读短执行快照与当前波次行，避免重扫整条长讨论）、各状态关联 PR（`gh pr list --state all`）与 `git status`；若 Coordinator 所在工作树落后于 `origin/main`，先对齐技能与规约（或改在最新 `main` 工作树启动），避免沿用过期规则。
 - 严守**用户停止点**（如「仅做 Wave 1」「止于 PR 等确认」），到达即停并汇报已完成项、候选、验证依据与未验项。
-- 收到暂停或停手指令立刻停写并同步状态；未经用户明确授权绝不自行恢复或扩大范围。
+- 收到暂停或停手指令立刻停写并同步状态；若用户中断当前流程并切换至更轻量指令或技能（如改用原版 `$pr` 或仅要求建 PR），立即终止编排并按最新显式指令的最小范围执行，未经明确授权绝不自行恢复或扩大范围。
 
 ## 3. 三轴独立审查与增量复审
 
-- 实施者、修复者或冲突改写者不终审自己的候选。独审按 [references/roles/reviewer.md](references/roles/reviewer.md) 在全新只读会话执行，仅传需求/验收、项目规约、客观验证结果与固定 `git diff`，隔离实现聊天与自评。
-- Coordinator 逐项裁决 `Must fix`，只派修成立阻塞；`Should fix` / `Optional` 默认后置，不搭车派修。**裁决后置的非阻塞项、过程优化点与暂缓决策，当场用 `checkpoint.mjs defer add` 暂存到父票（本地记入 `spec.md` / `wave-plan.md` 暂存区）**，保持核心波次聚焦提速并沉淀决策轨迹。
+- 仅在已激活本工作流或用户显式要求独立审查时执行三轴独审。实施者、修复者或冲突改写者不终审自己的候选。独审按 [references/roles/reviewer.md](references/roles/reviewer.md) 在全新只读会话执行，仅传需求/验收、项目规约、客观验证结果与固定 `git diff`，隔离实现聊天与自评。
+- Coordinator 必须按 [references/roles/reviewer.md](references/roles/reviewer.md) 的 `Must fix` 三项闭集与当前任务范围逐条裁决，只派修成立阻塞，禁止不经裁决照单全收；未命中闭集项与 `Should fix` / `Optional` 一律降级为非阻塞，不搭车派修。**裁决后置的非阻塞项、过程优化点与暂缓决策，当场用 `checkpoint.mjs defer add` 暂存到父票（本地记入 `spec.md` / `wave-plan.md` 暂存区）**，保持核心波次聚焦提速并沉淀决策轨迹。
 - **Spec 收官非阻塞整理规划**：整份 Spec 全部子票合入、全部阻塞关闭且末波 `P` 场景核销后，关闭父票前运行 `checkpoint.mjs defer list <父票>` 集中整理暂存清单，按 Ponytail 原则归类为「已自然解决」「直接丢弃（留裁决说明）」「沉淀规约/守卫（移交 `/retro`）」「合并新开 1 张低优先级附属清单票（如 `priority:low` + `needs-triage` / `ready-for-human`，不自动开工）」，经用户确认落地后再关闭父票。
 - 同一根因进入第二次返修前，先按 [references/pre-design.md](references/pre-design.md#2-共享规则与同根二次返修) 核对业务规则正反例、全部消费入口与变化时点，合并反例交回原作者；仅在多次修复失败且跨票复杂时按需指派独立 Fixer。
-- **审查/返修熔断**：同一根因返修 2 轮仍未关闭，或单波累计独立审查 ≥ 3 轮时，停止自动续派并向用户汇报阻塞与复杂度代价，由用户裁决简化为 fail-fast、缩窄范围或继续攻坚。
+- **审查/返修熔断**：自动独立审查上限固定为 **3 轮（首审 + 最多 2 轮增量复审）**。同一根因返修满 2 轮仍未关闭，或第 3 轮独审仍未通过（禁止自动进入第 3 次返修或派发第 4 轮）时，立即停止自动续派并向用户汇报未关闭阻塞、根因与复杂度代价，由用户裁决降级后置、简化为 fail-fast 或继续攻坚。
 - **增量复审**：新只读会话对照上轮成立编号逐项核销关闭证据，并检查上审至当前差异及与主线改动的文件交集；若改动触及共享契约或大范围重写，切回全审。
 - **机械 CI 返修收口**：修复提交默认走独立增量复审；仅当上轮独审已通过、且 `git diff <上次独审通过SHA>..HEAD` 全量增量仅含测试、文档或守卫配置（零生产代码变更）的机械 CI 失败，先合批同轮已知失败一次修复并核对 diff 与红绿证据后，方可由 Coordinator 直接放行或合批做一次轻量增量核销。
 
