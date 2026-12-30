@@ -227,7 +227,7 @@ test('agy soft watermark warns once only for bound sessions and can be disabled 
   assert.deepEqual(disabled, {})
 })
 
-test('doctor verifies Codex config.toml trust, warns on repo-local .codex/hooks.json, and stays read-only', t => {
+test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), checks repo AGY PreToolUse, and stays read-only', t => {
   const dir = makeTemp(t)
   const codexHome = makeTemp(t)
   const globalHooks = join(codexHome, 'hooks.json')
@@ -235,20 +235,36 @@ test('doctor verifies Codex config.toml trust, warns on repo-local .codex/hooks.
   git(dir, 'init', '-b', 'main')
   mkdirSync(join(dir, '.codex'), { recursive: true })
   mkdirSync(join(dir, '.agents'), { recursive: true })
-  writeFileSync(globalHooks, JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(startup|compact|resume)$', hooks: [{ type: 'command', command: 'node hook.mjs' }] }] } }))
+  writeFileSync(globalHooks, JSON.stringify({
+    hooks: {
+      SessionStart: [{ matcher: '^(startup|compact|resume)$', hooks: [{ type: 'command', command: 'node hook.mjs' }] }],
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node hook.mjs' }] }]
+    }
+  }))
   writeFileSync(join(dir, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(compact|resume)$', hooks: [{ type: 'command', command: 'node .agents/skills/jsk-workflow-orca/scripts/hook.mjs' }] }] } }))
-  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({ 'jsk-recovery': { PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] } }))
+  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({
+    'jsk-recovery': {
+      PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }],
+      PreToolUse: [{ matcher: 'run_command|edit_file|write_file', hooks: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] }]
+    }
+  }))
 
-  // Enabled global Codex hook + repo-local warning.
-  writeFileSync(configToml, `[hooks.state."${globalHooks}:session_start:0:0"]\nenabled = true\n`)
+  // Both SessionStart and PreToolUse enabled on Codex + repo AGY PreToolUse mounted -> OK.
+  writeFileSync(configToml, [
+    `[hooks.state."${globalHooks}:session_start:0:0"]`,
+    'enabled = true',
+    `[hooks.state."${globalHooks}:pre_tool_use:0:0"]`,
+    'enabled = true'
+  ].join('\n') + '\n')
   const outEnabled = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
   assert.match(outEnabled, /Git root:/)
   assert.match(outEnabled, /jsk-sessions/)
   assert.match(outEnabled, /250000 bytes/)
   assert.match(outEnabled, /未检测到 v2 skills-lock\.json/)
-  assert.match(outEnabled, /config\.toml: enabled/)
+  assert.match(outEnabled, /SessionStart: 已挂载 \(config\.toml: enabled\); PreToolUse: 已挂载 \(config\.toml: enabled\)/)
   assert.match(outEnabled, /绝对 worktree 路径/)
-  assert.match(outEnabled, /\.agents\/hooks\.json: 已挂载 hook\.mjs/)
+  assert.match(outEnabled, /\.agents\/hooks\.json: 已挂载 hook\.mjs \(PreInvocation, PreToolUse\)/)
+  assert.match(outEnabled, /PreToolUse 挂载核验: OK/)
   assert.match(outEnabled, /尚无触发记录/)
   assert.match(outEnabled, /Codex SessionStart\(compact\): PASS/)
   assert.match(outEnabled, /Agy PreInvocation\(CHECKPOINT\+5\): PASS/)
@@ -257,21 +273,55 @@ test('doctor verifies Codex config.toml trust, warns on repo-local .codex/hooks.
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-codex.json')), false)
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-agy.json')), false)
 
-  // Disabled global Codex hook emits warning.
-  writeFileSync(configToml, `[hooks.state."${globalHooks}:session_start:0:0"]\nenabled = false\n`)
+  // Disabled global Codex SessionStart and PreToolUse emit explicit warnings.
+  writeFileSync(configToml, [
+    `[hooks.state."${globalHooks}:session_start:0:0"]`,
+    'enabled = false',
+    `[hooks.state."${globalHooks}:pre_tool_use:0:0"]`,
+    'enabled = false'
+  ].join('\n') + '\n')
   const outDisabled = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
-  assert.match(outDisabled, /config\.toml: disabled/)
-  assert.match(outDisabled, /当前状态为 disabled/)
+  assert.match(outDisabled, /SessionStart: 已挂载 \(config\.toml: disabled\); PreToolUse: 已挂载 \(config\.toml: disabled\)/)
+  assert.match(outDisabled, /SessionStart 当前状态为 disabled/)
+  assert.match(outDisabled, /PreToolUse 当前状态为 disabled/)
+  assert.match(outDisabled, /PreToolUse 挂载核验: WARN/)
 
-  // Untrusted (missing section) emits warning.
+  // Untrusted (missing state sections) emits warnings.
   writeFileSync(configToml, '[features]\nhooks = true\n')
   const outUntrusted = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
-  assert.match(outUntrusted, /config\.toml: untrusted/)
-  assert.match(outUntrusted, /当前状态为 untrusted/)
+  assert.match(outUntrusted, /SessionStart: 已挂载 \(config\.toml: untrusted\); PreToolUse: 已挂载 \(config\.toml: untrusted\)/)
+  assert.match(outUntrusted, /PreToolUse 当前状态为 untrusted/)
+
+  // Missing Codex PreToolUse and missing repo AGY PreToolUse emit warnings instead of green light.
+  writeFileSync(globalHooks, JSON.stringify({
+    hooks: { SessionStart: [{ matcher: '^(startup|compact|resume)$', hooks: [{ type: 'command', command: 'node hook.mjs' }] }] }
+  }))
+  writeFileSync(configToml, `[hooks.state."${globalHooks}:session_start:0:0"]\nenabled = true\n`)
+  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({
+    'jsk-recovery': {
+      SessionStart: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }],
+      PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }]
+    }
+  }))
+  const outMissingPreTool = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
+  assert.match(outMissingPreTool, /SessionStart: 已挂载 \(config\.toml: enabled\); PreToolUse: 缺失/)
+  assert.match(outMissingPreTool, /缺失 PreToolUse/)
+  assert.match(outMissingPreTool, /Codex 未挂载 PreToolUse hook\.mjs/)
+  assert.match(outMissingPreTool, /仓内 .*\.agents\/hooks\.json 缺失或未启用 PreToolUse hook\.mjs/)
+  assert.match(outMissingPreTool, /PreToolUse 挂载核验: WARN/)
+
+  // Disabled repo AGY PreToolUse also warns.
+  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({
+    'jsk-recovery': {
+      PreToolUse: [{ enabled: false, matcher: 'run_command', hooks: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] }]
+    }
+  }))
+  const outDisabledAgyPreTool = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
+  assert.match(outDisabledAgyPreTool, /仓内 .*\.agents\/hooks\.json 缺失或未启用 PreToolUse hook\.mjs/)
 
   writeFileSync(globalHooks, JSON.stringify({ note: 'node hook.mjs' }))
   const unrelated = runHook(undefined, { cwd: dir, args: ['doctor'], env: { CODEX_HOME: codexHome } })
-  assert.ok(unrelated.includes(`${globalHooks}: 未识别到有效的 SessionStart hook.mjs`))
+  assert.ok(unrelated.includes(`${globalHooks}: 未识别到有效的 SessionStart / PreToolUse hook.mjs`))
 })
 
 test('SessionStart detects skills-lock.json v2 drift and fails open on non-v2 lock', t => {
@@ -322,20 +372,30 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
 
   for (const [tool_name, tool_input] of [
     ['Bash', { command: 'just verify' }],
+    ['Bash', { command: 'just verify-custom' }],
+    ['Bash', { command: 'make check-all' }],
     ['exec_command', { cmd: 'cargo test --workspace' }],
+    ['Bash', { command: 'pnpm --filter web run typecheck' }],
+    ['Bash', { command: 'go test ./...' }],
+    ['Bash', { command: 'node --test' }],
     ['Bash', { command: 'sleep 15' }],
     ['write_stdin', { session_id: 1, chars: '' }],
+    ['apply_patch', { input: '*** Begin Patch\n*** Update File: README.md\n@@\n' }],
     ['apply_patch', { input: '*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n' }]
   ]) {
     const res = runHook({ hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name, tool_input }, { cwd: dir })
-    assert.equal(res?.hookSpecificOutput?.permissionDecision, 'deny', `expected deny for ${tool_name}`)
+    assert.equal(res?.hookSpecificOutput?.permissionDecision, 'deny', `expected deny for ${tool_name}: ${JSON.stringify(tool_input)}`)
   }
 
   for (const [tool_name, tool_input] of [
     ['Bash', { command: 'git status --short' }],
+    ['Bash', { command: 'git merge --ff-only origin/main' }],
     ['Bash', { command: 'just pr-preflight' }],
+    ['Bash', { command: 'just skills-install' }],
+    ['Bash', { command: 'npx skills install --frozen-lockfile' }],
     ['Bash', { command: 'node .agents/skills/jsk-pr/scripts/merge-gate.mjs 25 --watch' }],
-    ['Bash', { command: 'orca orchestration worker-start --task t1' }]
+    ['Bash', { command: 'node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs patch 11 rev "验收=cargo test 全绿" --apply' }],
+    ['Bash', { command: 'orca orchestration worker-start --task t1 --prompt "运行 just verify 并回传"' }]
   ]) {
     const res = runHook({ hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name, tool_input }, { cwd: dir })
     assert.deepEqual(res, {}, `expected allow for ${tool_input.command}`)
@@ -359,12 +419,18 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
   assert.equal(postCompactDispatch?.hookSpecificOutput?.permissionDecision, 'deny')
   assert.match(postCompactDispatch.hookSpecificOutput.permissionDecisionReason, /compactionCount=1/)
 
-  // Agy coordinator deny / allow shapes.
+  // Agy coordinator deny / allow shapes for worktree vs scratch writes.
   runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'coordinator', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'coord-a' } })
   const agyClippy = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'cargo clippy --workspace' } } }, { cwd: dir })
   assert.equal(agyClippy.decision, 'deny')
-  const agyEditSrc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'edit_file', args: { Path: '/repo/core/crates/prismitm/src/lib.rs' } } }, { cwd: dir })
-  assert.equal(agyEditSrc.decision, 'deny')
+  const agyEditWorktree = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'edit_file', args: { Path: join(dir, 'packages/app/index.ts') } } }, { cwd: dir })
+  assert.equal(agyEditWorktree.decision, 'deny')
+  const agyEditRelative = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'write_file', args: { Path: 'docs/notes.md' } } }, { cwd: dir })
+  assert.equal(agyEditRelative.decision, 'deny')
+  const agyEditOtherRepo = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'edit_file', args: { Path: '/other-repo/pkg/lib.rs' } } }, { cwd: dir })
+  assert.equal(agyEditOtherRepo.decision, 'deny')
   const agyTmpDoc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'write_file', args: { Path: '/tmp/spec.md' } } }, { cwd: dir })
   assert.deepEqual(agyTmpDoc, {})
+  const agyScratchDoc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'write_file', args: { Path: '/Users/dev/orca/chat-scratch/c1/draft.md' } } }, { cwd: dir })
+  assert.deepEqual(agyScratchDoc, {})
 })

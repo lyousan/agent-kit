@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  appendDeferredItem, buildSnapshotBody, extractActiveWaveRows, formatSnapshotField,
+  appendDeferredItem, buildSnapshotBody, detectRepo, extractActiveWaveRows, formatSnapshotField,
   parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl,
   resolveDeferredItem, SUMMARY_FIELD_LIMIT, updatePlanRow
 } from '../skills/jsk-workflow-orca/scripts/checkpoint.mjs'
@@ -40,6 +40,54 @@ test('parses repo URLs and redacts secrets', () => {
   assert.equal(repoFromUrl('https://github.com/lyousan/agent-kit'), 'lyousan/agent-kit')
   assert.equal(redact('Bearer secret-xyz'), '[敏感字段已隐藏]')
   assert.equal(redact('正常进展说明'), '正常进展说明')
+})
+
+test('detectRepo prefers explicit and origin, then falls back to GitHub remotes', t => {
+  const makeRepo = () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-remote-')))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const init = spawnSync('git', ['init', '-b', 'main'], { cwd: dir, encoding: 'utf8' })
+    assert.equal(init.status, 0, init.stderr)
+    return dir
+  }
+  const addRemote = (cwd, name, url) => {
+    const res = spawnSync('git', ['remote', 'add', name, url], { cwd, encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+  }
+
+  // 1. Explicit --repo always wins; invalid repo throws.
+  const emptyRepo = makeRepo()
+  assert.equal(detectRepo(emptyRepo, 'org/explicit-repo'), 'org/explicit-repo')
+  assert.throws(() => detectRepo(emptyRepo, 'not-a-repo'), /无效仓库名/)
+
+  // 2. No GitHub remotes (none or non-GitHub only) throws clear error.
+  assert.throws(() => detectRepo(emptyRepo), /--repo owner\/repo/)
+  addRemote(emptyRepo, 'origin', 'git@gitlab.com:org/private.git')
+  assert.throws(() => detectRepo(emptyRepo), /--repo owner\/repo/)
+
+  // 3. origin pointing to GitHub wins over other GitHub remotes.
+  const withOrigin = makeRepo()
+  addRemote(withOrigin, 'aaa', 'https://github.com/org/other.git')
+  addRemote(withOrigin, 'origin', 'git@github.com:org/primary.git')
+  assert.equal(detectRepo(withOrigin), 'org/primary')
+
+  // 4. No origin, unique non-origin GitHub remote.
+  const nonOriginOnly = makeRepo()
+  addRemote(nonOriginOnly, 'upstream', 'https://github.com/org/only-gh.git')
+  assert.equal(detectRepo(nonOriginOnly), 'org/only-gh')
+
+  // 5. Multiple remotes: non-GitHub origin + unique GitHub remote.
+  const mixedWithNonGhOrigin = makeRepo()
+  addRemote(mixedWithNonGhOrigin, 'origin', 'https://gitlab.com/org/mirror.git')
+  addRemote(mixedWithNonGhOrigin, 'mirror', 'git@github.com:org/gh-mirror.git')
+  assert.equal(detectRepo(mixedWithNonGhOrigin), 'org/gh-mirror')
+
+  // 6. Multiple remotes without origin: picks first GitHub remote.
+  const multiGh = makeRepo()
+  addRemote(multiGh, 'codeberg', 'https://codeberg.org/org/cb.git')
+  addRemote(multiGh, 'alpha', 'git@github.com:org/first-gh.git')
+  addRemote(multiGh, 'zeta', 'https://github.com/org/second-gh.git')
+  assert.equal(detectRepo(multiGh), 'org/first-gh')
 })
 
 test('builds, parses and patches 9-field execution snapshot safely', () => {

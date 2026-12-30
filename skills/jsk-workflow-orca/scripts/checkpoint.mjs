@@ -36,15 +36,28 @@ export function repoFromUrl(url) {
   return m ? m[1] : null
 }
 
-function detectRepo(cwd, explicit) {
+export function detectRepo(cwd, explicit) {
   if (explicit) {
     if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i.test(explicit)) throw new Error(`无效仓库名: ${explicit}`)
     return explicit
   }
-  const res = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' })
-  const repo = res.status === 0 && repoFromUrl(res.stdout)
-  if (!repo) throw new Error('无法从 origin 推断 GitHub 仓库，请传入 --repo owner/repo')
-  return repo
+  const origin = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' })
+  const fromOrigin = origin.status === 0 && repoFromUrl(origin.stdout)
+  if (fromOrigin) return fromOrigin
+
+  const list = spawnSync('git', ['remote', '-v'], { cwd, encoding: 'utf8' })
+  if (list.status === 0) {
+    let pushFallback = null
+    for (const line of list.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^\S+\s+(\S+)(?:\s+\((fetch|push)\))?$/)
+      const repo = m && repoFromUrl(m[1])
+      if (!repo) continue
+      if (m[2] !== 'push') return repo
+      if (!pushFallback) pushFallback = repo
+    }
+    if (pushFallback) return pushFallback
+  }
+  throw new Error('无法从 git remote 推断 GitHub 仓库，请传入 --repo owner/repo')
 }
 
 function markerSet(repo) {

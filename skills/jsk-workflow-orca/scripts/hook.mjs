@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
@@ -218,10 +218,23 @@ function buildMessage(mode, bound, branch) {
 }
 
 const SHELL_TOOLS = new Set(['Bash', 'exec', 'exec_command', 'shell_command', 'run_command', 'mcp_agy-fast_fast_run_checks'])
-const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch', 'mcp_agy-fast_fast_apply_edits'])
-const HEAVY_BUILD_RE = /\b(?:just\s+(?:verify|verify-fast|verify-mirror|verify-rc)\b|cargo\s+(?:test|clippy|check|build|doc)\b|npm\s+(?:--prefix\s+\S+\s+)?(?:test|run\s+build)\b|pytest\b)/
-const POLL_LOOP_RE = /\bsleep\s+\d+|while\s+true\b[\s\S]*\b(?:orca|gh\s+(?:run|pr))\b/
-const PROTECTED_WRITE_RE = /(?:^|\/)(?:core|src|apps|bindings|\.github\/workflows)\//
+const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch', 'Edit', 'Write', 'mcp_agy-fast_fast_apply_edits'])
+const CMD_PREFIX = String.raw`(?:^|[\r\n;&|(\x60]|(?:ba|z)?sh\s+-\w*c\s+['"]?)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|env|rtk|command|time)\s+)*`
+const CMD_SUFFIX = String.raw`(?=$|[\s;&|)'"])`
+const HEAVY_BUILD_RE = new RegExp(
+  `${CMD_PREFIX}(?:` +
+    String.raw`(?:just|make)\s+(?:verify|test|check|build|lint|ci)(?:[-_:][A-Za-z0-9_.:-]+)?${CMD_SUFFIX}|` +
+    String.raw`cargo\s+(?:test|nextest|clippy|check|build|doc|bench)\b|` +
+    String.raw`(?:npm|pnpm|yarn|bun)\s+(?:(?:--prefix|-C|--filter|--dir)\s+\S+\s+)*(?:run\s+)?(?:test|build|check|lint|typecheck|verify)(?:[-_:][A-Za-z0-9_.:-]+)?${CMD_SUFFIX}|` +
+    String.raw`go\s+(?:test|vet|build)\b|` +
+    String.raw`node\s+--test\b|` +
+    String.raw`(?:pytest|vitest|jest)\b|` +
+    String.raw`(?:gradle|\.?\/?gradlew|mvn)\s+(?:test|check|build|verify)\b` +
+  `)`
+)
+const POLL_LOOP_RE = new RegExp(
+  `${CMD_PREFIX}(?:sleep\\s+\\d+|while\\s+true\\b[\\s\\S]*\\b(?:orca|gh\\s+(?:run|pr))\\b)`
+)
 const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
 const DEFAULT_HARD_HANDOFF_BYTES = 500_000
 
@@ -272,11 +285,37 @@ function extractWriteTargets(toolArgs) {
   return targets
 }
 
-function isProtectedPath(rawPath) {
-  const norm = String(rawPath || '').replace(/\\/g, '/').trim()
-  if (!norm) return false
-  if (norm.startsWith('/tmp/') || norm.includes('/chat-scratch/')) return false
-  return PROTECTED_WRITE_RE.test(norm)
+function realPathNearest(p) {
+  let cur = resolve(p)
+  const tail = []
+  while (true) {
+    try {
+      return tail.length ? join(realpathSync(cur), ...tail.reverse()) : realpathSync(cur)
+    } catch {
+      const parent = dirname(cur)
+      if (parent === cur) return resolve(p)
+      tail.push(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)))
+      cur = parent
+    }
+  }
+}
+
+function isInsideDir(target, root) {
+  if (!root) return false
+  const rel = relative(root, target)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function isBlockedWritePath(rawPath, baseDir, worktreeRoot) {
+  const trimmed = String(rawPath || '').trim()
+  if (!trimmed) return false
+  const resolved = realPathNearest(resolve(baseDir, trimmed))
+  if (worktreeRoot && isInsideDir(resolved, worktreeRoot)) return true
+  const norm = resolved.replace(/\\/g, '/')
+  if (norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.includes('/chat-scratch/')) {
+    return false
+  }
+  return true
 }
 
 function preToolDeny(agy, reason) {
@@ -306,11 +345,14 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   if (toolName === 'write_stdin' || ((SHELL_TOOLS.has(toolName) || cmdText) && POLL_LOOP_RE.test(cmdText))) {
     reason = `Coordinator 硬护栏${scope}：禁止 sleep / write_stdin / 循环轮询 Worker 或 CI。请结束回合等待 Orca 唤醒，或改用 merge-gate.mjs --watch。`
   } else if (SHELL_TOOLS.has(toolName) && HEAVY_BUILD_RE.test(cmdText)) {
-    reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证栈（just verify* / cargo test|clippy|check|build|doc / npm test|build / pytest）。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
+    reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证命令。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
   } else if (WRITE_TOOLS.has(toolName) || cmdText.includes('*** Update File:') || cmdText.includes('*** Add File:') || cmdText.includes('*** Delete File:')) {
-    const protectedHit = extractWriteTargets(toolArgs).find(isProtectedPath)
-    if (protectedHit) {
-      reason = `Coordinator 硬护栏${scope}：禁止直接改写业务源码或 CI 工作流（${protectedHit}）。请派发 Implementer / Fixer 在独立 worktree 中修改。`
+    const targetBase = resolve((typeof toolArgs?.cwd === 'string' && toolArgs.cwd.trim()) || cwd || process.cwd())
+    const gitRoot = git(targetBase, 'rev-parse', '--show-toplevel')
+    const worktreeRoot = gitRoot ? realPathNearest(gitRoot) : null
+    const blockedHit = extractWriteTargets(toolArgs).find(p => isBlockedWritePath(p, targetBase, worktreeRoot))
+    if (blockedHit) {
+      reason = `Coordinator 硬护栏${scope}：禁止直接改写当前 worktree 或仓内文件（${blockedHit}）；仅放行 /tmp/ 与 /chat-scratch/ 临时草稿，请派发 Implementer / Fixer 在独立 worktree 中修改。`
     }
   }
 
@@ -438,14 +480,21 @@ export function reminder(event, { dryRun = false } = {}) {
   }
 }
 
-export function codexHookTrust(configPath, hooksFile) {
+const CODEX_EVENT_STATE_KEY = {
+  SessionStart: 'session_start',
+  PreToolUse: 'pre_tool_use'
+}
+
+export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart') {
+  const stateKey = CODEX_EVENT_STATE_KEY[eventName]
+  if (!stateKey) return null
   let hooksCfg
   try {
     hooksCfg = JSON.parse(readFileSync(hooksFile, 'utf8'))
   } catch {
     return null
   }
-  const groups = hooksCfg?.hooks?.SessionStart
+  const groups = hooksCfg?.hooks?.[eventName]
   if (!Array.isArray(groups)) return null
   const targets = []
   for (let mIdx = 0; mIdx < groups.length; mIdx++) {
@@ -453,7 +502,7 @@ export function codexHookTrust(configPath, hooksFile) {
     if (!Array.isArray(hooks)) continue
     for (let hIdx = 0; hIdx < hooks.length; hIdx++) {
       if (typeof hooks[hIdx]?.command === 'string' && hooks[hIdx].command.includes('hook.mjs')) {
-        targets.push(`[hooks.state."${hooksFile}:session_start:${mIdx}:${hIdx}"]`)
+        targets.push(`[hooks.state."${hooksFile}:${stateKey}:${mIdx}:${hIdx}"]`)
       }
     }
   }
@@ -485,14 +534,30 @@ export function codexHookTrust(configPath, hooksFile) {
   return 'untrusted'
 }
 
+function hasHookCommand(entries) {
+  if (!Array.isArray(entries)) return false
+  return entries.some(item => {
+    if (!item || typeof item !== 'object') return false
+    if (item.enabled === false || item.disabled === true) return false
+    if (typeof item.command === 'string' && item.command.includes('hook.mjs')) return true
+    return hasHookCommand(item.hooks)
+  })
+}
+
 function checkHookConfig(file) {
-  if (!file || !existsSync(file)) return { exists: false, configured: false }
+  if (!file || !existsSync(file)) return { exists: false, configured: false, events: [], hasPreToolUse: false }
+  let parsed
   try {
-    const content = readFileSync(file, 'utf8')
-    return { exists: true, configured: content.includes('hook.mjs') }
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
   } catch {
-    return { exists: true, configured: false }
+    return { exists: true, configured: false, events: [], hasPreToolUse: false }
   }
+  if (!parsed || typeof parsed !== 'object') return { exists: true, configured: false, events: [], hasPreToolUse: false }
+  const containers = [parsed, ...Object.values(parsed).filter(v => v && typeof v === 'object' && !Array.isArray(v))]
+  const events = ['SessionStart', 'PreInvocation', 'PreToolUse'].filter(ev =>
+    containers.some(box => hasHookCommand(box[ev]))
+  )
+  return { exists: true, configured: events.length > 0, events, hasPreToolUse: events.includes('PreToolUse') }
 }
 
 function runDoctor(cwd) {
@@ -512,19 +577,35 @@ function runDoctor(cwd) {
   const repoCodexFile = gitRoot ? join(gitRoot, '.codex', 'hooks.json') : null
   const repoAgyFile = gitRoot ? join(gitRoot, '.agents', 'hooks.json') : null
   const globalAgyFile = join(homedir(), '.gemini', 'config', 'hooks.json')
-  const globalCodexTrust = codexHookTrust(codexConfigFile, globalCodexFile)
-  const repoCodexTrust = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile)
+  const globalCodexSession = codexHookTrust(codexConfigFile, globalCodexFile, 'SessionStart')
+  const globalCodexPreTool = codexHookTrust(codexConfigFile, globalCodexFile, 'PreToolUse')
+  const repoCodexSession = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'SessionStart')
+  const repoCodexPreTool = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'PreToolUse')
   const repoAgy = checkHookConfig(repoAgyFile)
   const globalAgy = checkHookConfig(globalAgyFile)
   const lockEntry = readSkillLockEntry(baseDir)
   const drift = checkSkillDrift(baseDir, lockEntry)
   const lockStatus = !lockEntry ? '未检测到 v2 skills-lock.json 中的 jsk-workflow-orca 哈希' : (drift || '一致')
 
-  const fmtCfg = cfg => cfg.configured ? '已挂载 hook.mjs' : (cfg.exists ? '存在但未引用 hook.mjs' : '不存在')
-  const fmtCodexCfg = (file, trust) => {
-    if (trust) return `已配置 SessionStart hook.mjs (config.toml: ${trust})`
-    return existsSync(file) ? '未识别到有效的 SessionStart hook.mjs' : '不存在'
+  const fmtCfg = cfg => {
+    if (!cfg.exists) return '不存在'
+    if (!cfg.configured) return '存在但未引用 hook.mjs'
+    return `已挂载 hook.mjs (${cfg.events.join(', ')}${cfg.hasPreToolUse ? '' : '；缺失 PreToolUse'})`
   }
+  const fmtCodexCfg = (file, sessionTrust, preToolTrust) => {
+    if (!existsSync(file)) return '不存在'
+    if (!sessionTrust && !preToolTrust) return '未识别到有效的 SessionStart / PreToolUse hook.mjs'
+    return [
+      `SessionStart: ${sessionTrust ? `已挂载 (config.toml: ${sessionTrust})` : '缺失'}`,
+      `PreToolUse: ${preToolTrust ? `已挂载 (config.toml: ${preToolTrust})` : '缺失'}`
+    ].join('; ')
+  }
+  const preToolIssues = []
+  const codexPreToolTrust = globalCodexPreTool || repoCodexPreTool
+  if (!codexPreToolTrust) preToolIssues.push('Codex 未挂载 PreToolUse')
+  else if (codexPreToolTrust !== 'enabled') preToolIssues.push(`Codex PreToolUse 状态为 ${codexPreToolTrust}`)
+  if (gitRoot && !repoAgy.hasPreToolUse) preToolIssues.push('仓内 .agents/hooks.json 未挂载或未启用 PreToolUse')
+
   const lines = [
     `Git root: ${gitRoot || '(非 Git 仓库)'}`,
     `共享会话目录: ${sessionsDir}`,
@@ -534,16 +615,31 @@ function runDoctor(cwd) {
     `软水位阈值 (JSK_SOFT_WARN_BYTES): ${warnBytes > 0 ? `${warnBytes} bytes` : '已关闭 (0)'}`,
     `技能锁一致性 (skills-lock.json): ${lockStatus}`,
     'Hook 挂载检查:',
-    `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexTrust)}`,
-    `  - ${repoCodexFile || '<root>/.codex/hooks.json'}: ${repoCodexFile ? fmtCodexCfg(repoCodexFile, repoCodexTrust) : '不适用（非 Git 仓）'}`,
+    `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexSession, globalCodexPreTool)}`,
+    `  - ${repoCodexFile || '<root>/.codex/hooks.json'}: ${repoCodexFile ? fmtCodexCfg(repoCodexFile, repoCodexSession, repoCodexPreTool) : '不适用（非 Git 仓）'}`,
     `  - ${repoAgyFile || '<root>/.agents/hooks.json'}: ${repoAgyFile ? fmtCfg(repoAgy) : '不适用（非 Git 仓）'}`,
-    `  - ${globalAgyFile}: ${fmtCfg(globalAgy)}`
+    `  - ${globalAgyFile}: ${fmtCfg(globalAgy)}`,
+    `  - PreToolUse 挂载核验: ${preToolIssues.length ? `WARN (${preToolIssues.join('；')})` : 'OK'}`
   ]
-  if (repoCodexTrust) {
+  if (repoCodexSession || repoCodexPreTool) {
     lines.push(`  [WARN] 仓内 Codex Hook 按绝对 worktree 路径记录 /hooks 授权。可在 ${globalCodexFile} 配置带守卫的 Hook，验证后移除仓内重复的 jsk 条目。`)
   }
-  if (globalCodexTrust && globalCodexTrust !== 'enabled') {
-    lines.push(`  [WARN] 全局 ${globalCodexFile} 当前状态为 ${globalCodexTrust}；请在 Codex 中执行 /hooks 核准启用。`)
+  if (globalCodexSession && globalCodexSession !== 'enabled') {
+    lines.push(`  [WARN] 全局 ${globalCodexFile} 的 SessionStart 当前状态为 ${globalCodexSession}；请在 Codex 中执行 /hooks 核准启用。`)
+  }
+  if (!codexPreToolTrust) {
+    lines.push(`  [WARN] Codex 未挂载 PreToolUse hook.mjs（${globalCodexFile} 缺失）；Coordinator 硬护栏在 Codex 中不会生效。`)
+  } else if (globalCodexPreTool && globalCodexPreTool !== 'enabled') {
+    lines.push(`  [WARN] 全局 ${globalCodexFile} 的 PreToolUse 当前状态为 ${globalCodexPreTool}；请在 Codex 中执行 /hooks 核准启用。`)
+  } else if (!globalCodexPreTool && repoCodexPreTool && repoCodexPreTool !== 'enabled') {
+    lines.push(`  [WARN] 仓内 ${repoCodexFile} 的 PreToolUse 当前状态为 ${repoCodexPreTool}；请在 Codex 中执行 /hooks 核准启用。`)
+  }
+  if (gitRoot && !repoAgy.hasPreToolUse) {
+    lines.push(
+      repoAgy.exists
+        ? `  [WARN] 仓内 ${repoAgyFile} 缺失或未启用 PreToolUse hook.mjs；Coordinator 硬护栏在 AGY 中不会生效。`
+        : `  [WARN] 仓内 ${repoAgyFile} 不存在；AGY 恢复与 Coordinator PreToolUse 硬护栏未挂载。`
+    )
   }
   if (globalAgy.configured) {
     lines.push(`  [WARN] 检测到全局 ${globalAgyFile} 仍挂载 hook.mjs；推荐仅保留仓内 .agents/hooks.json，避免重复触发。`)
@@ -591,6 +687,14 @@ function runDoctor(cwd) {
     { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'orca orchestration worker-start --task t1' } } },
     { cwd: baseDir, sessionId: 'doctor-coord', meta: { role: 'coordinator', compactionCount: 1 }, dryRun: true }
   )
+  const coordWriteRepo = evaluateCoordinatorPreToolUse(
+    { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(baseDir, 'README.md') } } },
+    { cwd: baseDir, sessionId: 'doctor-coord', meta: { role: 'coordinator' }, dryRun: true }
+  )
+  const coordWriteTmp = evaluateCoordinatorPreToolUse(
+    { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: '/tmp/jsk-doctor-draft.md' } } },
+    { cwd: baseDir, sessionId: 'doctor-coord', meta: { role: 'coordinator' }, dryRun: true }
+  )
   const nonCoordPass = evaluateCoordinatorPreToolUse(
     { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'cargo test' } },
     { cwd: baseDir, sessionId: 'doctor-impl', meta: {}, dryRun: true }
@@ -598,6 +702,8 @@ function runDoctor(cwd) {
   const coordOk = Boolean(
     coordHeavy?.hookSpecificOutput?.permissionDecision === 'deny' &&
     coordCompact?.decision === 'deny' &&
+    coordWriteRepo?.decision === 'deny' &&
+    Object.keys(coordWriteTmp || {}).length === 0 &&
     Object.keys(nonCoordPass || {}).length === 0
   )
 
