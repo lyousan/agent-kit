@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dedupeCheckRuns, dedupeStatuses, evaluateMergeGate } from '../skills/jsk-pr/scripts/merge-gate.mjs'
+import { classifyWatchState, dedupeCheckRuns, dedupeStatuses, evaluateMergeGate } from '../skills/jsk-pr/scripts/merge-gate.mjs'
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url))
 const script = join(rootDir, 'skills/jsk-pr/scripts/merge-gate.mjs')
@@ -169,9 +169,72 @@ test('requiredChecks rejects missing, skipped and neutral and accepts success', 
   assert.match(res.blocks.join('\n'), /neut-job.*neutral/)
 })
 
+test('classifyWatchState distinguishes pass, drift, hard fail, head change and pending', () => {
+  const pass = evaluateMergeGate(makeSnapshot({ requiredChecks: ['ci/build', 'review/gate'] }))
+  assert.equal(pass.drift, false)
+  assert.equal(pass.hardFail, false)
+  assert.equal(pass.pending, false)
+  assert.equal(classifyWatchState(pass).code, 0)
+  assert.equal(classifyWatchState(pass).action, 'pass')
+
+  // Drift wins even when checks are still queued.
+  const drift = evaluateMergeGate(makeSnapshot({
+    remoteBaseSha: '5555555555555555555555555555555555555555',
+    checkRuns: [{ id: 1, name: 'ci/build', status: 'queued', conclusion: null }]
+  }))
+  assert.equal(drift.drift, true)
+  assert.equal(classifyWatchState(drift).action, 'drift')
+  assert.equal(classifyWatchState(drift).code, 2)
+
+  // Head SHA change aborts watch with exit 1.
+  const headChanged = classifyWatchState(drift, { initialHeadSha: '9999999999999999999999999999999999999999' })
+  assert.equal(headChanged.action, 'fail')
+  assert.equal(headChanged.code, 1)
+  assert.match(headChanged.line, /head changed/)
+
+  // Hard failures: failed check-run, conflict, draft, skipped required check.
+  for (const snap of [
+    makeSnapshot({ checkRuns: [{ id: 1, name: 'ci/build', status: 'completed', conclusion: 'failure' }] }),
+    makeSnapshot({ pr: { number: 1279, state: 'open', draft: false, mergeable: false, base: { ref: 'main', sha: BASE }, head: { sha: HEAD }, merge_commit_sha: MERGE } }),
+    makeSnapshot({ pr: { number: 1279, state: 'open', draft: true, mergeable: true, base: { ref: 'main', sha: BASE }, head: { sha: HEAD }, merge_commit_sha: MERGE } }),
+    makeSnapshot({ checkRuns: [{ id: 1, name: 'ci/build', status: 'completed', conclusion: 'skipped' }], requiredChecks: ['ci/build'] })
+  ]) {
+    const res = evaluateMergeGate(snap)
+    assert.equal(res.hardFail, true)
+    assert.equal(classifyWatchState(res).action, 'fail')
+    assert.equal(classifyWatchState(res).code, 1)
+  }
+
+  // Pending states keep polling with code null.
+  for (const snap of [
+    makeSnapshot({ checkRuns: [{ id: 1, name: 'ci/build', status: 'in_progress', conclusion: null }] }),
+    makeSnapshot({ pr: { number: 1279, state: 'open', draft: false, mergeable: null, base: { ref: 'main', sha: BASE }, head: { sha: HEAD }, merge_commit_sha: MERGE } }),
+    makeSnapshot({ statuses: [{ id: 10, context: 'review/gate', state: 'pending' }] }),
+    makeSnapshot({ checkRuns: [], requiredChecks: ['ci/build'] })
+  ]) {
+    const res = evaluateMergeGate(snap)
+    assert.equal(res.pending, true)
+    assert.equal(classifyWatchState(res).action, 'pending')
+    assert.equal(classifyWatchState(res).code, null)
+  }
+})
+
+test('watch rejects a green replacement head or a rebuilt merge tree on a new base', () => {
+  const green = evaluateMergeGate(makeSnapshot({ remoteOnly: true }))
+  const initial = { initialHeadSha: HEAD, initialBaseSha: BASE }
+  assert.equal(classifyWatchState(green, initial).code, 0)
+  assert.equal(classifyWatchState(green, { ...initial, initialHeadSha: 'previous-head' }).code, 1)
+  const moved = classifyWatchState(green, { ...initial, initialBaseSha: 'previous-base' })
+  assert.equal(moved.code, 2)
+  assert.match(moved.line, /previous-bas/)
+})
+
 test('CLI --help exits 0', () => {
   const res = spawnSync(process.execPath, [script, '--help'], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.stdout, /merge-gate\.mjs <pr-number>/)
   assert.match(res.stdout, /--require-check/)
+  assert.match(res.stdout, /--watch/)
+  assert.match(res.stdout, /--interval/)
+  assert.match(res.stdout, /--timeout/)
 })

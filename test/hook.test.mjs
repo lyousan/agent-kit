@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,20 @@ const hookPath = join(rootDir, 'skills/jsk-workflow-orca/scripts/hook.mjs')
 const baseEnv = { ...process.env }
 for (const k of Object.keys(baseEnv)) {
   if (/^(CODEX_|ANTIGRAVITY_|PI_|ORCA_|JSK_)/.test(k)) delete baseEnv[k]
+}
+baseEnv.CODEX_HOME = join(tmpdir(), 'jsk-hook-nonexistent-codex-home')
+
+function skillV2Hash(entries) {
+  const hash = createHash('sha256')
+  const sorted = Object.entries(entries).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+  for (const [rel, content] of sorted) {
+    let data = Buffer.from(content, 'utf8')
+    if (!data.includes(0) && data.includes('\r\n')) {
+      data = Buffer.from(data.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')
+    }
+    hash.update(`${rel}\0${data.length}\0`).update(data)
+  }
+  return hash.digest('hex')
 }
 
 function runHook(input, { cwd = rootDir, args = [], env = {} } = {}) {
@@ -47,8 +62,7 @@ test('Codex SessionStart reminds on compact/resume, includes bound task, and ign
   const unbound = runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 's1', cwd: dir }, { cwd: dir })
   assert.match(unbound.systemMessage, /feat\/demo/)
   assert.doesNotMatch(unbound.systemMessage, /#1238/)
-  assert.match(unbound.hookSpecificOutput.additionalContext, /派工后结束回合等唤醒（禁 sleep\/轮询）/)
-  assert.match(unbound.hookSpecificOutput.additionalContext, /orca skills get orchestration/)
+  assert.doesNotMatch(unbound.hookSpecificOutput.additionalContext, /派工|orchestration|checkpoint\.mjs/)
 
   const bindOut = runHook(undefined, { cwd: dir, args: ['bind', '#1238', '--root', dir], env: { CODEX_SESSION_ID: 's1' } })
   assert.match(bindOut, /已绑定 #1238/)
@@ -70,20 +84,24 @@ test('Codex SessionStart reminds on compact/resume, includes bound task, and ign
   assert.deepEqual(runHook({ hook_event_name: 'SessionStart', source: 'startup', cwd: dir }, { cwd: dir }), {})
 })
 
-test('agy reminds on SessionStart and tracks monotonic CHECKPOINT step_index across trailing lines', t => {
+test('agy skips fresh SessionStart, restores on CHECKPOINT SessionStart without double-firing, and tracks cursor', t => {
   const dir = makeTemp(t)
   const transcript = join(dir, 'transcript.jsonl')
 
-  const start = runHook({ hookEventName: 'SessionStart', conversationId: 'agy-1', cwd: dir }, { cwd: dir })
-  assert.match(start.injectSteps[0].systemMessage.systemMessage, /停止点/)
+  // Fresh SessionStart without CHECKPOINT stays silent.
+  assert.deepEqual(runHook({ hookEventName: 'SessionStart', conversationId: 'agy-1', cwd: dir }, { cwd: dir }), {})
 
   writeFileSync(transcript, [
     JSON.stringify({ type: 'USER', text: 'hi' }),
     JSON.stringify({ type: 'CHECKPOINT', step_index: 3 }),
     JSON.stringify({ type: 'USER', text: 'continue' })
   ].join('\n') + '\n')
-  const fresh = runHook({ hookEventName: 'PreInvocation', conversationId: 'agy-1', cwd: dir, transcriptPath: transcript }, { cwd: dir })
-  assert.match(fresh.injectSteps[0].systemMessage.systemMessage, /AGENTS\.md/)
+  const resumed = runHook({ hookEventName: 'SessionStart', conversationId: 'agy-1', cwd: dir, transcriptPath: transcript }, { cwd: dir })
+  assert.match(resumed.injectSteps[0].systemMessage.systemMessage, /AGENTS\.md/)
+  assert.doesNotMatch(resumed.injectSteps[0].systemMessage.systemMessage, /派工|orchestration/)
+
+  // Same step_index does not double-fire on subsequent PreInvocation.
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'agy-1', cwd: dir, transcriptPath: transcript }, { cwd: dir }), {})
 
   // Same step_index does not re-fire even with trailing lines.
   writeFileSync(transcript, [
@@ -115,7 +133,7 @@ test('agy reminds on SessionStart and tracks monotonic CHECKPOINT step_index acr
   assert.match(next.injectSteps[0].systemMessage.systemMessage, /会话已压缩或续接/)
 })
 
-test('Pi reminds with bound issue and malformed stdin stays silent while recording last-fire.json', t => {
+test('Pi reminds with bound issue and malformed stdin writes per-client last-fire files without clobbering', t => {
   const dir = makeTemp(t)
   runHook(undefined, { cwd: dir, args: ['bind', '#99', '--root', dir], env: { PI_SESSION_ID: 'pi-1' } })
   const pi = runHook({ client: 'pi', source: 'resume', session_id: 'pi-1', cwd: dir }, { cwd: dir })
@@ -124,9 +142,13 @@ test('Pi reminds with bound issue and malformed stdin stays silent while recordi
   assert.match(pi.additionalContext, /git status/)
 
   assert.deepEqual(runHook('not-json', { cwd: dir }), {})
-  const lf = JSON.parse(readFileSync(join(dir, '.jsk', 'sessions', 'last-fire.json'), 'utf8'))
-  assert.equal(lf.injected, false)
-  assert.ok(lf.error)
+  const piLf = JSON.parse(readFileSync(join(dir, '.jsk', 'sessions', 'last-fire-pi.json'), 'utf8'))
+  const unknownLf = JSON.parse(readFileSync(join(dir, '.jsk', 'sessions', 'last-fire-unknown.json'), 'utf8'))
+  assert.equal(piLf.client, 'pi')
+  assert.equal(piLf.injected, true)
+  assert.equal(unknownLf.client, 'unknown')
+  assert.equal(unknownLf.injected, false)
+  assert.ok(unknownLf.error)
 })
 
 test('linked git worktrees share bind/unbind via git-common-dir', t => {
@@ -163,16 +185,28 @@ test('PreCompact and PostCompact fire for both hook_event_name and hookEventName
 
   const agyPre = runHook({ hookEventName: 'PreCompact', conversationId: 'a1', cwd: dir }, { cwd: dir })
   assert.match(agyPre.injectSteps[0].systemMessage.systemMessage, /会话即将压缩/)
+  assert.doesNotMatch(agyPre.injectSteps[0].systemMessage.systemMessage, /checkpoint\.mjs|Wave|交接/)
 
   const agyPost = runHook({ hookEventName: 'PostCompact', conversationId: 'a1', cwd: dir }, { cwd: dir })
   assert.match(agyPost.injectSteps[0].systemMessage.systemMessage, /会话已压缩或续接/)
+  assert.doesNotMatch(agyPost.injectSteps[0].systemMessage.systemMessage, /派工|orchestration/)
 })
 
-test('agy soft watermark warns once when threshold exceeded and can be disabled with 0', t => {
+test('agy soft watermark warns once only for bound sessions and can be disabled with 0', t => {
   const dir = makeTemp(t)
   const transcript = join(dir, 'big.jsonl')
   writeFileSync(transcript, 'x'.repeat(200) + '\n')
 
+  // Unbound sub-workers never receive Coordinator softwarn.
+  assert.deepEqual(
+    runHook(
+      { hookEventName: 'PreInvocation', conversationId: 'sw-unbound', cwd: dir, transcriptPath: transcript },
+      { cwd: dir, env: { JSK_SOFT_WARN_BYTES: '100' } }
+    ),
+    {}
+  )
+
+  runHook(undefined, { cwd: dir, args: ['bind', '#1238', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'sw-1' } })
   const first = runHook(
     { hookEventName: 'PreInvocation', conversationId: 'sw-1', cwd: dir, transcriptPath: transcript },
     { cwd: dir, env: { JSK_SOFT_WARN_BYTES: '100' } }
@@ -185,6 +219,7 @@ test('agy soft watermark warns once when threshold exceeded and can be disabled 
   )
   assert.deepEqual(second, {})
 
+  runHook(undefined, { cwd: dir, args: ['bind', '#1238', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'sw-2' } })
   const disabled = runHook(
     { hookEventName: 'PreInvocation', conversationId: 'sw-2', cwd: dir, transcriptPath: transcript },
     { cwd: dir, env: { JSK_SOFT_WARN_BYTES: '0' } }
@@ -192,23 +227,81 @@ test('agy soft watermark warns once when threshold exceeded and can be disabled 
   assert.deepEqual(disabled, {})
 })
 
-test('doctor prints paths, hook check, and passes 3-way dry-run self-test without polluting last-fire.json', t => {
+test('doctor verifies Codex config.toml trust, warns on repo-local .codex/hooks.json, and stays read-only', t => {
   const dir = makeTemp(t)
+  const codexHome = makeTemp(t)
+  const globalHooks = join(codexHome, 'hooks.json')
+  const configToml = join(codexHome, 'config.toml')
   git(dir, 'init', '-b', 'main')
   mkdirSync(join(dir, '.codex'), { recursive: true })
   mkdirSync(join(dir, '.agents'), { recursive: true })
+  writeFileSync(globalHooks, JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(startup|compact|resume)$', hooks: [{ type: 'command', command: 'node hook.mjs' }] }] } }))
   writeFileSync(join(dir, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(compact|resume)$', hooks: [{ type: 'command', command: 'node .agents/skills/jsk-workflow-orca/scripts/hook.mjs' }] }] } }))
   writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({ 'jsk-recovery': { PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] } }))
-  const out = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] })
-  assert.match(out, /Git root:/)
-  assert.match(out, /jsk-sessions/)
-  assert.match(out, /Hook 挂载检查:/)
-  assert.match(out, /\.codex\/hooks\.json: 已挂载 hook\.mjs/)
-  assert.match(out, /\.agents\/hooks\.json: 已挂载 hook\.mjs/)
-  assert.match(out, /\/hooks 核准放行/)
-  assert.match(out, /尚无触发记录/)
-  assert.match(out, /Codex SessionStart\(compact\): PASS/)
-  assert.match(out, /Agy PreInvocation\(CHECKPOINT\+5\): PASS/)
-  assert.match(out, /Pi resume: PASS/)
-  assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire.json')), false)
+
+  // Enabled global Codex hook + repo-local warning.
+  writeFileSync(configToml, `[hooks.state."${globalHooks}:session_start:0:0"]\nenabled = true\n`)
+  const outEnabled = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
+  assert.match(outEnabled, /Git root:/)
+  assert.match(outEnabled, /jsk-sessions/)
+  assert.match(outEnabled, /250000 bytes/)
+  assert.match(outEnabled, /未检测到 v2 skills-lock\.json/)
+  assert.match(outEnabled, /config\.toml: enabled/)
+  assert.match(outEnabled, /绝对 worktree 路径/)
+  assert.match(outEnabled, /\.agents\/hooks\.json: 已挂载 hook\.mjs/)
+  assert.match(outEnabled, /尚无触发记录/)
+  assert.match(outEnabled, /Codex SessionStart\(compact\): PASS/)
+  assert.match(outEnabled, /Agy PreInvocation\(CHECKPOINT\+5\): PASS/)
+  assert.match(outEnabled, /Pi resume: PASS/)
+  assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-codex.json')), false)
+  assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-agy.json')), false)
+
+  // Disabled global Codex hook emits warning.
+  writeFileSync(configToml, `[hooks.state."${globalHooks}:session_start:0:0"]\nenabled = false\n`)
+  const outDisabled = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
+  assert.match(outDisabled, /config\.toml: disabled/)
+  assert.match(outDisabled, /当前状态为 disabled/)
+
+  // Untrusted (missing section) emits warning.
+  writeFileSync(configToml, '[features]\nhooks = true\n')
+  const outUntrusted = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
+  assert.match(outUntrusted, /config\.toml: untrusted/)
+  assert.match(outUntrusted, /当前状态为 untrusted/)
+
+  writeFileSync(globalHooks, JSON.stringify({ note: 'node hook.mjs' }))
+  const unrelated = runHook(undefined, { cwd: dir, args: ['doctor'], env: { CODEX_HOME: codexHome } })
+  assert.ok(unrelated.includes(`${globalHooks}: 未识别到有效的 SessionStart hook.mjs`))
+})
+
+test('SessionStart detects skills-lock.json v2 drift and fails open on non-v2 lock', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const skillDir = join(dir, '.agents', 'skills', 'jsk-workflow-orca')
+  mkdirSync(skillDir, { recursive: true })
+  const skillContent = '---\nname: jsk-workflow-orca\n---\nhello\n'
+  writeFileSync(join(skillDir, 'SKILL.md'), skillContent)
+  writeFileSync(join(skillDir, 'metadata.json'), '{"local":true}\n')
+  const expected = skillV2Hash({ 'SKILL.md': skillContent })
+  writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({
+    version: 2,
+    skills: { 'jsk-workflow-orca': { computedHash: expected } }
+  }))
+
+  // Matching hash stays silent on startup and fresh Agy SessionStart; doctor reports consistent.
+  assert.deepEqual(runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'd1', cwd: dir }, { cwd: dir }), {})
+  assert.deepEqual(runHook({ hookEventName: 'SessionStart', conversationId: 'd2', cwd: dir }, { cwd: dir }), {})
+  assert.match(runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] }), /技能锁一致性 \(skills-lock\.json\): 一致/)
+
+  // Tampered SKILL.md warns on both Codex startup and fresh Agy SessionStart and doctor.
+  writeFileSync(join(skillDir, 'SKILL.md'), 'stale content\n')
+  const codexDrift = runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'd1', cwd: dir }, { cwd: dir })
+  assert.match(codexDrift.systemMessage, /技能漂移提醒/)
+  assert.match(codexDrift.hookSpecificOutput.additionalContext, /落后于 skills-lock\.json/)
+  const agyDrift = runHook({ hookEventName: 'SessionStart', conversationId: 'd2', cwd: dir }, { cwd: dir })
+  assert.match(agyDrift.injectSteps[0].systemMessage.systemMessage, /落后于 skills-lock\.json/)
+  assert.match(runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] }), /落后于 skills-lock\.json/)
+
+  // Non-v2 lock fails open silently.
+  writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({ version: 1, skills: { 'jsk-workflow-orca': { computedHash: expected } } }))
+  assert.deepEqual(runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'd1', cwd: dir }, { cwd: dir }), {})
 })

@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const ALLOWED_RUN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed? ?out|tls handshake|http 50[0234]|bad gateway|service unavailable|gateway timeout|stream error|http2|goaway|internal_error/i
+const syncSleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 export function repoFromUrl(url) {
   const m = String(url || '').trim().match(/github\.com[:/]([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+?)(?:\.git)?$/i)
@@ -31,9 +34,18 @@ function git(cwd, ...args) {
 function ghJson(path, { paginate = false } = {}) {
   const args = ['api', path]
   if (paginate) args.push('--paginate', '--slurp')
-  const res = spawnSync('gh', args, { encoding: 'utf8', timeout: 60000, maxBuffer: 16 * 1024 * 1024 })
-  if (res.status !== 0) throw new Error((res.stderr || res.error?.message || `gh exit ${res.status}`).trim())
-  return JSON.parse(res.stdout)
+  const delays = [500, 1500]
+  for (let i = 0; ; i++) {
+    const env = i > 0 && !process.env.GODEBUG ? { ...process.env, GODEBUG: 'http2client=0' } : undefined
+    const res = spawnSync('gh', args, { encoding: 'utf8', env, timeout: 60000, maxBuffer: 16 * 1024 * 1024 })
+    if (res.status === 0) return JSON.parse(res.stdout)
+    const detail = (res.stderr || res.error?.message || `gh exit ${res.status}`).trim()
+    if (i < delays.length && (res.error?.code === 'ETIMEDOUT' || TRANSIENT_RE.test(detail))) {
+      syncSleep(delays[i])
+      continue
+    }
+    throw new Error(detail)
+  }
 }
 
 function pickNewer(prev, cur, tsFn) {
@@ -80,35 +92,42 @@ export function evaluateMergeGate({
   requiredChecks = []
 }) {
   const blocks = []
+  let hardFail = false
   const baseRef = pr?.base?.ref || 'main'
   const baseSha = pr?.base?.sha || ''
   const headSha = pr?.head?.sha || ''
   const mergeCommitSha = pr?.merge_commit_sha || ''
   const treeSha = mergeCommit?.commit?.tree?.sha || ''
+  const drift = !remoteBaseSha || baseSha !== remoteBaseSha
 
   if (pr?.state !== 'open') {
+    hardFail = true
     blocks.push(`PR #${pr?.number} 当前状态为 ${pr?.state || 'unknown'}（须为 open）；请确认目标 PR 是否已关闭或已合并。`)
   }
   if (pr?.draft) {
+    hardFail = true
     blocks.push(`PR #${pr?.number} 仍为 Draft；请先完成交付并通过 gh pr ready ${pr?.number} 转为正式 PR。`)
   }
 
   if (!remoteOnly) {
     if (dirty) {
+      hardFail = true
       blocks.push('本地工作树存在未提交变更；请先提交/清理工作树（或仅核对远端时传 --remote-only）。')
     }
     if (!localHead || localHead !== headSha) {
+      hardFail = true
       blocks.push(`本地 HEAD (${(localHead || '').slice(0, 12) || '缺失'}) 与 PR 远端 head (${headSha.slice(0, 12) || '缺失'}) 不一致；请先拉取/推送对齐分支（或仅核对远端时传 --remote-only）。`)
     }
   }
 
-  if (!remoteBaseSha || baseSha !== remoteBaseSha) {
+  if (drift) {
     blocks.push(`远端 ${baseRef} 已推进（PR base=${baseSha.slice(0, 12) || '缺失'}，remote=${(remoteBaseSha || '').slice(0, 12) || '缺失'}）；请先同步基线分支 ${baseRef} 并等待 CI 重跑。`)
   }
 
   if (pr?.mergeable === null || pr?.mergeable === undefined) {
     blocks.push('GitHub 正在计算合并树（mergeable=null）；请稍后重试 merge-gate.mjs。')
   } else if (pr?.mergeable === false) {
+    hardFail = true
     blocks.push(`PR 存在合并冲突（mergeable=false）；请先同步基线分支 ${baseRef} 解冲突并等待 CI 重跑。`)
   }
 
@@ -132,6 +151,7 @@ export function evaluateMergeGate({
     if (run.status !== 'completed') {
       blocks.push(`check-run「${run.name}」尚未完成（status=${run.status}）；请等待 CI 完成后再合并。`)
     } else if (!ALLOWED_RUN_CONCLUSIONS.has(run.conclusion)) {
+      hardFail = true
       blocks.push(`check-run「${run.name}」未通过（conclusion=${run.conclusion || 'null'}）；请排查修复或重跑 CI。`)
     }
   }
@@ -140,6 +160,7 @@ export function evaluateMergeGate({
     if (st.state === 'pending') {
       blocks.push(`status「${st.context}」仍在执行（state=pending）；请等待完成后再合并。`)
     } else if (st.state !== 'success') {
+      hardFail = true
       blocks.push(`status「${st.context}」未通过（state=${st.state || 'null'}）；请排查修复后再合并。`)
     }
   }
@@ -151,6 +172,10 @@ export function evaluateMergeGate({
     const runOk = run && run.status === 'completed' && run.conclusion === 'success'
     const stOk = st && st.state === 'success'
     if (!runOk && !stOk) {
+      if ((run && run.status === 'completed' && run.conclusion !== 'success') ||
+          (st && st.state !== 'pending' && st.state !== 'success')) {
+        hardFail = true
+      }
       const detail = run
         ? `check-run status=${run.status} conclusion=${run.conclusion || 'null'}`
         : st
@@ -160,8 +185,12 @@ export function evaluateMergeGate({
     }
   }
 
+  const ok = blocks.length === 0
   return {
-    ok: blocks.length === 0,
+    ok,
+    drift,
+    hardFail,
+    pending: !ok && !drift && !hardFail,
     pr: pr?.number,
     baseRef,
     baseSha,
@@ -181,6 +210,43 @@ export function evaluateMergeGate({
   }
 }
 
+export function classifyWatchState(result, { initialHeadSha, initialBaseSha } = {}) {
+  if (initialHeadSha && result.headSha && result.headSha !== initialHeadSha) {
+    return {
+      action: 'fail',
+      code: 1,
+      line: `[WATCH] PR #${result.pr} head changed (${initialHeadSha.slice(0, 12)} -> ${result.headSha.slice(0, 12)})`
+    }
+  }
+  // GitHub can advance both the PR base and the branch ref between two polls.
+  if (result.drift || (initialBaseSha && result.baseSha !== initialBaseSha)) {
+    return {
+      action: 'drift',
+      code: 2,
+      line: `[WATCH] PR #${result.pr} drift: initial=${(initialBaseSha || result.baseSha).slice(0, 12)} base=${result.baseSha.slice(0, 12)} remote=${result.remoteBaseSha.slice(0, 12)}`
+    }
+  }
+  if (result.ok) {
+    return {
+      action: 'pass',
+      code: 0,
+      line: `[WATCH] PR #${result.pr} pass: checks ${result.checks.passedRuns}/${result.checks.checkRuns}, statuses ${result.checks.passedStatuses}/${result.checks.statuses}`
+    }
+  }
+  if (result.hardFail) {
+    return {
+      action: 'fail',
+      code: 1,
+      line: `[WATCH] PR #${result.pr} fail: ${result.blocks[0]}`
+    }
+  }
+  return {
+    action: 'pending',
+    code: null,
+    line: `[WATCH] PR #${result.pr} pending: checks ${result.checks.passedRuns}/${result.checks.checkRuns}, statuses ${result.checks.passedStatuses}/${result.checks.statuses} (${result.blocks[0]})`
+  }
+}
+
 function fetchCheckRuns(repo, sha) {
   const pages = ghJson(`repos/${repo}/commits/${sha}/check-runs?per_page=100`, { paginate: true })
   return pages.flatMap(p => (Array.isArray(p?.check_runs) ? p.check_runs : []))
@@ -191,16 +257,49 @@ function fetchStatuses(repo, sha) {
   return pages.flat()
 }
 
-function main() {
+function inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks }) {
+  const localHead = remoteOnly ? null : git(cwd, 'rev-parse', 'HEAD')
+  const dirty = remoteOnly ? false : git(cwd, 'status', '--porcelain').length > 0
+
+  const pr = ghJson(`repos/${repo}/pulls/${prNumber}`)
+  const encodedRef = String(pr.base.ref).split('/').map(encodeURIComponent).join('/')
+  const refData = ghJson(`repos/${repo}/git/ref/heads/${encodedRef}`)
+  const remoteBaseSha = refData?.object?.sha || ''
+
+  const mergeSha = pr.mergeable === true && pr.merge_commit_sha
+  const mergeCommit = mergeSha ? ghJson(`repos/${repo}/commits/${mergeSha}`) : null
+  const checkRuns = fetchCheckRuns(repo, pr.head.sha)
+  if (mergeSha && mergeSha !== pr.head.sha) {
+    checkRuns.push(...fetchCheckRuns(repo, mergeSha))
+  }
+  const statuses = fetchStatuses(repo, pr.head.sha)
+
+  return evaluateMergeGate({
+    pr,
+    remoteBaseSha,
+    localHead,
+    dirty,
+    remoteOnly,
+    mergeCommit,
+    checkRuns,
+    statuses,
+    requiredChecks
+  })
+}
+
+async function main() {
   const args = process.argv.slice(2)
   if (!args.length || args.includes('--help') || args.includes('-h')) {
     console.log([
-      'merge-gate.mjs <pr-number> [--repo owner/repo] [--root DIR] [--remote-only] [--require-check NAME]... [--json]',
+      'merge-gate.mjs <pr-number> [--repo owner/repo] [--root DIR] [--remote-only] [--require-check NAME]... [--watch] [--interval SEC] [--timeout SEC] [--json]',
       '  校验 PR 开放非草稿、本地工作树对齐、零 base.sha 漂移、精确双父合并树及全检查绿灯无在途。',
       '  --repo owner/repo     显式指定 GitHub 仓库（默认从 origin 推断）',
       '  --root DIR            本地仓库目录（默认 cwd）',
       '  --remote-only         跳过本地 dirty 与 HEAD 对齐检查',
       '  --require-check NAME  必选检查名（可重复传入，须精确为 success，不可 skipped/neutral）',
+      '  --watch               阻塞轮询直到终态（退出码：0 通过 / 1 失败或超时 / 2 基线漂移）',
+      '  --interval SEC        --watch 轮询间隔秒数（默认 20，最小 5）',
+      '  --timeout SEC         --watch 超时秒数（默认 1800，设 0 不限时）',
       '  --json                输出结构化 JSON（失败仍返回 exit 1）'
     ].join('\n'))
     return
@@ -214,6 +313,9 @@ function main() {
       root: { type: 'string' },
       'remote-only': { type: 'boolean' },
       'require-check': { type: 'string', multiple: true },
+      watch: { type: 'boolean' },
+      interval: { type: 'string' },
+      timeout: { type: 'string' },
       json: { type: 'boolean' }
     }
   })
@@ -223,41 +325,36 @@ function main() {
   const cwd = values.root || process.cwd()
   const repo = detectRepo(cwd, values.repo)
   const remoteOnly = Boolean(values['remote-only'])
+  const requiredChecks = values['require-check'] || []
 
-  const localHead = remoteOnly ? null : git(cwd, 'rev-parse', 'HEAD')
-  const dirty = remoteOnly ? false : git(cwd, 'status', '--porcelain').length > 0
-
-  const pr = ghJson(`repos/${repo}/pulls/${prNumber}`)
-  const encodedRef = String(pr.base.ref).split('/').map(encodeURIComponent).join('/')
-  const refData = ghJson(`repos/${repo}/git/ref/heads/${encodedRef}`)
-  const remoteBaseSha = refData?.object?.sha || ''
-
-  let mergeCommit = null
-  if (pr.merge_commit_sha) {
-    try {
-      mergeCommit = ghJson(`repos/${repo}/commits/${pr.merge_commit_sha}`)
-    } catch {}
+  if (values.watch) {
+    const rawInterval = values.interval === undefined ? 20 : Number(values.interval)
+    const rawTimeout = values.timeout === undefined ? 1800 : Number(values.timeout)
+    if (!Number.isFinite(rawInterval) || rawInterval < 5) throw new Error('--interval 须为 >= 5 的秒数')
+    if (!Number.isFinite(rawTimeout) || rawTimeout < 0) throw new Error('--timeout 须为 >= 0 的秒数')
+    const deadline = rawTimeout > 0 ? Date.now() + rawTimeout * 1000 : Infinity
+    let initial
+    let lastLine = null
+    while (Date.now() < deadline) {
+      const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
+      initial ??= { initialHeadSha: result.headSha, initialBaseSha: result.baseSha }
+      const state = classifyWatchState(result, initial)
+      if (state.line !== lastLine) {
+        console.log(state.line)
+        lastLine = state.line
+      }
+      if (state.code !== null) {
+        process.exitCode = state.code
+        return
+      }
+      await delay(Math.min(rawInterval * 1000, deadline - Date.now()))
+    }
+    console.log(`[WATCH] PR #${prNumber} timeout after ${rawTimeout}s`)
+    process.exitCode = 1
+    return
   }
 
-  const checkRuns = fetchCheckRuns(repo, pr.head.sha)
-  if (pr.merge_commit_sha && pr.merge_commit_sha !== pr.head.sha) {
-    try {
-      checkRuns.push(...fetchCheckRuns(repo, pr.merge_commit_sha))
-    } catch {}
-  }
-  const statuses = fetchStatuses(repo, pr.head.sha)
-
-  const result = evaluateMergeGate({
-    pr,
-    remoteBaseSha,
-    localHead,
-    dirty,
-    remoteOnly,
-    mergeCommit,
-    checkRuns,
-    statuses,
-    requiredChecks: values['require-check'] || []
-  })
+  const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2))
@@ -282,10 +379,8 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  try {
-    main()
-  } catch (error) {
+  main().catch(error => {
     console.error(error.message)
     process.exitCode = 1
-  }
+  })
 }

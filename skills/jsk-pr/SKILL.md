@@ -46,10 +46,11 @@ Wave 交付每波复用一个 PR；普通 PR 直接复用 Matt `pr` 结构并补
 ## 5. 按授权推进与合并护栏（原生 `git` / `gh`）
 
 - 写远端前先说明目标仓库、分支、提交 SHA 与拟公开内容；更新已有 PR 前先 `gh pr view` 回读完整正文，保留人工补充与历史证据。
-- **推送 / 建 PR**：经授权后执行 `git push` 与 `gh pr create` / `gh pr edit` 并回读链接；若用户止于 PR，汇报链接、证据、未验项与阻塞后停下。
-- **推送后核实与合并门禁**：合并前**强制运行随包确定性门禁脚本**（拦截 `draft`/非 `open`、本地 `dirty`/`HEAD` 漂移、远端 `base.sha` 漂移、`mergeable` 冲突/计算中、双父合并树异常与在途/失败检查）：
+- **推送 / 建 PR**：经授权后执行 `git push` 与 `gh pr create` / `gh pr edit` 并回读链接；触发重型 CI 或并行 Wave 推进前先跑 `gh pr list --state open` 核对是否有并发 PR 即将合入 `main`；若用户止于 PR，汇报链接、证据、未验项与阻塞后停下。
+- **盯 CI 与合并门禁**：仓内无专属 watcher 时，用随包阻塞模式盯梢 CI（状态变化才输出，替代手动 `sleep` / `write_stdin` 轮询；退出码 `0` 通过 / `1` 失败或超时 / `2` 基线漂移）；合并前**强制运行合并门禁**（拦截 `draft`/非 `open`、本地 `dirty`/`HEAD` 漂移、远端 `base.sha` 漂移、`mergeable` 冲突/计算中、双父合并树异常与在途/失败检查）：
 
 ```sh
+node .agents/skills/jsk-pr/scripts/merge-gate.mjs <pr-number> --watch [--interval 20] [--require-check <name>]
 node .agents/skills/jsk-pr/scripts/merge-gate.mjs <pr-number> [--require-check <name>]
 ```
 

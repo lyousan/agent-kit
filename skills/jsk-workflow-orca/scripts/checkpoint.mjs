@@ -20,7 +20,7 @@ const FLAG_TO_COLUMN = [
   ['next', '阻塞与下一步']
 ]
 const SECRET_RE = /bearer\s+|gh[pousr]_|github_pat_|:\/\/[^/\s]+@|(?:password|token|secret|api[_-]?key)\s*[:=]/i
-const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed? ?out|tls handshake|http 50[0234]|bad gateway|service unavailable|gateway timeout/i
+const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed? ?out|tls handshake|http 50[0234]|bad gateway|service unavailable|gateway timeout|stream error|http2|goaway|internal_error/i
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 export const normalizeBody = text => String(text || '').replaceAll('\r\n', '\n')
@@ -68,7 +68,8 @@ function gh(path, { method = 'GET', body, paginate = false } = {}) {
   const delays = method === 'GET' ? [500, 1500] : []
 
   for (let i = 0; ; i++) {
-    const res = spawnSync('gh', args, { input, encoding: 'utf8', timeout: 60000, maxBuffer: 16 * 1024 * 1024 })
+    const env = i > 0 && !process.env.GODEBUG ? { ...process.env, GODEBUG: 'http2client=0' } : undefined
+    const res = spawnSync('gh', args, { input, encoding: 'utf8', env, timeout: 60000, maxBuffer: 16 * 1024 * 1024 })
     if (res.status === 0) {
       const parsed = JSON.parse(res.stdout)
       return paginate ? parsed.flat() : parsed

@@ -46,12 +46,12 @@ skills/
 │   ├── references/roles/                # Coordinator / Implementer / Reviewer / Fixer 通用指引
 │   └── scripts/
 │       ├── checkpoint.mjs               # 零依赖脚本：单次 1-call 恢复快照/活跃 Wave 行、自动 bind 与 defer resolve 闭环
-│       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、软水位提醒与 doctor 自检
+│       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、技能锁漂移检查与 config.toml 授权自检
 └── jsk-pr/
     ├── SKILL.md                         # 二次封装 Matt pr：纯交付边界、变更分布、证据折叠与 merge-gate 门禁
     └── scripts/
         ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
-        └── merge-gate.mjs               # 零依赖脚本：合并前确定性门禁（零 base 漂移、双父合并树、全检查绿灯）
+        └── merge-gate.mjs               # 零依赖脚本：合并门禁与 --watch 阻塞盯梢（零 base 漂移、双父合并树、全检查绿灯）
 ```
 
 ## 安装与验证
