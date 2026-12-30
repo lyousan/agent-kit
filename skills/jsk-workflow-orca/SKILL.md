@@ -57,10 +57,10 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 快照固定 9 字段：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
 
-- **会话绑定、软水位与压缩恢复 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：共享 `<git-common-dir>/jsk-sessions` 存储（多 worktree 不丢绑定）；Agy `SessionStart` 仅在存在 `CHECKPOINT` 或 `skills-lock.json` v2 漂移时注入（避免全新 Worker 误报），`PreInvocation` 按单调 `CHECKPOINT.step_index` 游标触发恢复并仅对**已绑定**会话开启单次软水位提醒（`JSK_SOFT_WARN_BYTES` 默认 `250_000`，设 `0` 关闭）；按端写 `last-fire-<client>.json`，`doctor` 真检 `config.toml` 授权与技能锁漂移：
+- **会话绑定、软水位、压缩恢复与 Coordinator 硬护栏 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：共享 `<git-common-dir>/jsk-sessions` 存储（多 worktree 不丢绑定）；Agy `SessionStart` 仅在存在 `CHECKPOINT` 或 `skills-lock.json` v2 漂移时注入（避免全新 Worker 误报），`PreInvocation` 按单调 `CHECKPOINT.step_index` 游标触发恢复并仅对**已绑定**会话开启单次软水位提醒（`JSK_SOFT_WARN_BYTES` 默认 `250_000`，设 `0` 关闭）；绑定 `--role coordinator`（或 `JSK_ROLE=coordinator`）时，`PreToolUse` 硬拦截重型构建/验证栈、`sleep`/`write_stdin`/轮询、直接写业务源码或 `.github/workflows/` 及压缩后/`JSK_HARD_HANDOFF_BYTES`（默认 `500_000`）超水位新派工（`JSK_COORDINATOR_GUARD=0` 临时关闭）；按端写 `last-fire-<client>.json`，`doctor` 真检 `config.toml` 授权与技能锁漂移：
 
 ```sh
-node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238'
+node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238' --role coordinator
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
 ```
@@ -68,6 +68,6 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
 - **恢复检查清单**：触发 Hook 或换会话接手时先核对：① `AGENTS.md`、执行快照与当前 Wave 行；② 用户约束、暂停状态与停止点；③ `git status`、`git diff`、`gh pr list` 与 Orca 实际现场。
 - **Hook 挂载**：
   - **Codex**：仓内 Hook 按绝对 worktree 路径授权。将下方条目合入当前账号的 `$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`），在 `/hooks` 启用。新建 linked worktree 后用 `doctor` 核对授权，并在该树启动会话核实 Codex 触发时间，再移除仓内重复的 jsk 条目。
-    `{"hooks":{"SessionStart":[{"matcher":"^(startup|compact|resume)$","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}]}}`
+    `{"hooks":{"SessionStart":[{"matcher":"^(startup|compact|resume)$","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}],"PreToolUse":[{"matcher":"Bash|exec|exec_command|shell_command|write_stdin|apply_patch","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}]}}`
   - **AGY（推荐仓内 `.agents/hooks.json`）**：自动发现（`cwd` 为 `.agents/`），无需手动放行：
-    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}}`
+    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreToolUse":[{"matcher":"run_command|edit_file|write_file|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits","hooks":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}]}}`

@@ -253,6 +253,7 @@ test('doctor verifies Codex config.toml trust, warns on repo-local .codex/hooks.
   assert.match(outEnabled, /Codex SessionStart\(compact\): PASS/)
   assert.match(outEnabled, /Agy PreInvocation\(CHECKPOINT\+5\): PASS/)
   assert.match(outEnabled, /Pi resume: PASS/)
+  assert.match(outEnabled, /Coordinator PreToolUse\(deny heavy build & post-compact dispatch\): PASS/)
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-codex.json')), false)
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-agy.json')), false)
 
@@ -304,4 +305,66 @@ test('SessionStart detects skills-lock.json v2 drift and fails open on non-v2 lo
   // Non-v2 lock fails open silently.
   writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({ version: 1, skills: { 'jsk-workflow-orca': { computedHash: expected } } }))
   assert.deepEqual(runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'd1', cwd: dir }, { cwd: dir }), {})
+})
+
+test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without blocking non-coordinators', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+
+  // Unbound and non-coordinator sessions pass freely.
+  assert.deepEqual(runHook({ hook_event_name: 'PreToolUse', session_id: 'imp-1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'cargo test' } }, { cwd: dir }), {})
+  runHook(undefined, { cwd: dir, args: ['bind', '#11', '--root', dir], env: { CODEX_SESSION_ID: 'imp-2' } })
+  assert.deepEqual(runHook({ hook_event_name: 'PreToolUse', session_id: 'imp-2', cwd: dir, tool_name: 'Bash', tool_input: { command: 'cargo test' } }, { cwd: dir }), {})
+
+  // Bind Codex coordinator.
+  const bindOut = runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'coordinator', '--root', dir], env: { CODEX_SESSION_ID: 'coord-c' } })
+  assert.match(bindOut, /role=coordinator/)
+
+  for (const [tool_name, tool_input] of [
+    ['Bash', { command: 'just verify' }],
+    ['exec_command', { cmd: 'cargo test --workspace' }],
+    ['Bash', { command: 'sleep 15' }],
+    ['write_stdin', { session_id: 1, chars: '' }],
+    ['apply_patch', { input: '*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n' }]
+  ]) {
+    const res = runHook({ hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name, tool_input }, { cwd: dir })
+    assert.equal(res?.hookSpecificOutput?.permissionDecision, 'deny', `expected deny for ${tool_name}`)
+  }
+
+  for (const [tool_name, tool_input] of [
+    ['Bash', { command: 'git status --short' }],
+    ['Bash', { command: 'just pr-preflight' }],
+    ['Bash', { command: 'node .agents/skills/jsk-pr/scripts/merge-gate.mjs 25 --watch' }],
+    ['Bash', { command: 'orca orchestration worker-start --task t1' }]
+  ]) {
+    const res = runHook({ hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name, tool_input }, { cwd: dir })
+    assert.deepEqual(res, {}, `expected allow for ${tool_input.command}`)
+  }
+
+  // Escape hatch disables guard temporarily.
+  assert.deepEqual(
+    runHook(
+      { hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name: 'Bash', tool_input: { command: 'just verify' } },
+      { cwd: dir, env: { JSK_COORDINATOR_GUARD: '0' } }
+    ),
+    {}
+  )
+
+  // Compaction increments compactionCount and blocks subsequent worker-start.
+  runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 'coord-c', cwd: dir }, { cwd: dir })
+  const postCompactDispatch = runHook(
+    { hook_event_name: 'PreToolUse', session_id: 'coord-c', cwd: dir, tool_name: 'Bash', tool_input: { command: 'orca orchestration worker-start --task t2' } },
+    { cwd: dir }
+  )
+  assert.equal(postCompactDispatch?.hookSpecificOutput?.permissionDecision, 'deny')
+  assert.match(postCompactDispatch.hookSpecificOutput.permissionDecisionReason, /compactionCount=1/)
+
+  // Agy coordinator deny / allow shapes.
+  runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'coordinator', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'coord-a' } })
+  const agyClippy = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'cargo clippy --workspace' } } }, { cwd: dir })
+  assert.equal(agyClippy.decision, 'deny')
+  const agyEditSrc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'edit_file', args: { Path: '/repo/core/crates/prismitm/src/lib.rs' } } }, { cwd: dir })
+  assert.equal(agyEditSrc.decision, 'deny')
+  const agyTmpDoc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'write_file', args: { Path: '/tmp/spec.md' } } }, { cwd: dir })
+  assert.deepEqual(agyTmpDoc, {})
 })

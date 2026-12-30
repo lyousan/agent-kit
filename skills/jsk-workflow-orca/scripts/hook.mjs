@@ -50,19 +50,31 @@ function envSessionId() {
     env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null
 }
 
-export function bindTarget(cwd, target, sessionId = envSessionId()) {
+export function bindTarget(cwd, target, sessionId = envSessionId(), { role } = {}) {
   if (!sessionId) return { bound: false, reason: '缺少会话环境变量，压缩后可手动恢复' }
   const clean = String(target || '').trim()
   if (!clean || /[\r\n]/.test(clean)) throw new Error('绑定目标必须为非空单行标识（如 #1238）')
   const file = pointerPath(cwd, sessionId)
   writeAtomic(file, clean + '\n')
-  return { bound: true, target: clean, file }
+  const cleanRole = role ? String(role).trim().toLowerCase() : null
+  if (cleanRole) {
+    if (!/^[a-z][a-z0-9_-]*$/.test(cleanRole)) throw new Error(`无效角色标识：${role}`)
+    const meta = readMeta(cwd, sessionId)
+    writeMeta(cwd, sessionId, { ...meta, role: cleanRole })
+  }
+  return { bound: true, target: clean, ...(cleanRole ? { role: cleanRole } : {}), file }
 }
 
 export function unbindTarget(cwd, sessionId = envSessionId()) {
   if (!sessionId) return { unbound: false }
   const file = pointerPath(cwd, sessionId)
   rmSync(file, { force: true })
+  const meta = readMeta(cwd, sessionId)
+  if ('role' in meta || 'compactionCount' in meta) {
+    const { role: _role, compactionCount: _compactionCount, ...rest } = meta
+    if (Object.keys(rest).length) writeMeta(cwd, sessionId, rest)
+    else rmSync(metaPath(cwd, sessionId), { force: true })
+  }
   return { unbound: true, file }
 }
 
@@ -205,6 +217,131 @@ function buildMessage(mode, bound, branch) {
   return { banner, text }
 }
 
+const SHELL_TOOLS = new Set(['Bash', 'exec', 'exec_command', 'shell_command', 'run_command', 'mcp_agy-fast_fast_run_checks'])
+const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch', 'mcp_agy-fast_fast_apply_edits'])
+const HEAVY_BUILD_RE = /\b(?:just\s+(?:verify|verify-fast|verify-mirror|verify-rc)\b|cargo\s+(?:test|clippy|check|build|doc)\b|npm\s+(?:--prefix\s+\S+\s+)?(?:test|run\s+build)\b|pytest\b)/
+const POLL_LOOP_RE = /\bsleep\s+\d+|while\s+true\b[\s\S]*\b(?:orca|gh\s+(?:run|pr))\b/
+const PROTECTED_WRITE_RE = /(?:^|\/)(?:core|src|apps|bindings|\.github\/workflows)\//
+const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
+const DEFAULT_HARD_HANDOFF_BYTES = 500_000
+
+function isCoordinatorSession(meta) {
+  return meta?.role === 'coordinator' || process.env.JSK_ROLE === 'coordinator'
+}
+
+function hardHandoffThreshold() {
+  const raw = process.env.JSK_HARD_HANDOFF_BYTES
+  if (raw === undefined || raw.trim() === '') return DEFAULT_HARD_HANDOFF_BYTES
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return DEFAULT_HARD_HANDOFF_BYTES
+  return n <= 0 ? 0 : Math.floor(n)
+}
+
+function extractCommandText(toolArgs) {
+  if (typeof toolArgs === 'string') return toolArgs
+  if (!toolArgs || typeof toolArgs !== 'object') return ''
+  const parts = [toolArgs.CommandLine, toolArgs.command, toolArgs.cmd, toolArgs.input].filter(v => typeof v === 'string' && v)
+  if (Array.isArray(toolArgs.commands)) {
+    for (const entry of toolArgs.commands) {
+      if (typeof entry === 'string') parts.push(entry)
+      else if (entry && typeof entry.command === 'string') parts.push(entry.command)
+    }
+  }
+  return parts.join('\n')
+}
+
+function extractWriteTargets(toolArgs) {
+  if (typeof toolArgs === 'string') {
+    return [...toolArgs.matchAll(PATCH_FILE_RE)].map(m => m[1].trim())
+  }
+  if (!toolArgs || typeof toolArgs !== 'object') return []
+  const targets = []
+  for (const key of ['Path', 'path', 'file_path']) {
+    if (typeof toolArgs[key] === 'string' && toolArgs[key].trim()) targets.push(toolArgs[key].trim())
+  }
+  if (Array.isArray(toolArgs.edits)) {
+    for (const edit of toolArgs.edits) {
+      if (edit && typeof edit.path === 'string' && edit.path.trim()) targets.push(edit.path.trim())
+    }
+  }
+  for (const key of ['patch', 'input', 'CommandLine', 'command']) {
+    if (typeof toolArgs[key] === 'string' && toolArgs[key].includes('*** ')) {
+      targets.push(...[...toolArgs[key].matchAll(PATCH_FILE_RE)].map(m => m[1].trim()))
+    }
+  }
+  return targets
+}
+
+function isProtectedPath(rawPath) {
+  const norm = String(rawPath || '').replace(/\\/g, '/').trim()
+  if (!norm) return false
+  if (norm.startsWith('/tmp/') || norm.includes('/chat-scratch/')) return false
+  return PROTECTED_WRITE_RE.test(norm)
+}
+
+function preToolDeny(agy, reason) {
+  if (agy) return { decision: 'deny', reason }
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: reason
+    }
+  }
+}
+
+export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, meta, dryRun = false } = {}) {
+  const agy = Boolean(event?.hookEventName)
+  const eventName = agy ? event.hookEventName : event?.hook_event_name
+  if (eventName !== 'PreToolUse') return null
+  if (process.env.JSK_COORDINATOR_GUARD === '0') return {}
+  if (!isCoordinatorSession(meta)) return {}
+
+  const toolName = String(agy ? (event?.toolCall?.name || '') : (event?.tool_name || event?.toolName || ''))
+  const toolArgs = agy ? (event?.toolCall?.args || {}) : (event?.tool_input || event?.toolInput || {})
+  const cmdText = extractCommandText(toolArgs)
+  const scope = bound ? `（当前绑定 ${bound}）` : ''
+  let reason = null
+
+  if (toolName === 'write_stdin' || ((SHELL_TOOLS.has(toolName) || cmdText) && POLL_LOOP_RE.test(cmdText))) {
+    reason = `Coordinator 硬护栏${scope}：禁止 sleep / write_stdin / 循环轮询 Worker 或 CI。请结束回合等待 Orca 唤醒，或改用 merge-gate.mjs --watch。`
+  } else if (SHELL_TOOLS.has(toolName) && HEAVY_BUILD_RE.test(cmdText)) {
+    reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证栈（just verify* / cargo test|clippy|check|build|doc / npm test|build / pytest）。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
+  } else if (WRITE_TOOLS.has(toolName) || cmdText.includes('*** Update File:') || cmdText.includes('*** Add File:') || cmdText.includes('*** Delete File:')) {
+    const protectedHit = extractWriteTargets(toolArgs).find(isProtectedPath)
+    if (protectedHit) {
+      reason = `Coordinator 硬护栏${scope}：禁止直接改写业务源码或 CI 工作流（${protectedHit}）。请派发 Implementer / Fixer 在独立 worktree 中修改。`
+    }
+  }
+
+  if (!reason && SHELL_TOOLS.has(toolName) && /\borca\s+orchestration\s+worker-start\b/.test(cmdText)) {
+    const compactions = Number(meta?.compactionCount) || 0
+    const hardBytes = hardHandoffThreshold()
+    let transcriptSize = 0
+    const transcriptPath = agy ? event?.transcriptPath : event?.transcript_path
+    if (hardBytes > 0 && transcriptPath) {
+      try {
+        transcriptSize = statSync(transcriptPath).size
+      } catch {}
+    }
+    if (compactions >= 1 || (hardBytes > 0 && transcriptSize >= hardBytes)) {
+      const trigger = compactions >= 1 ? `compactionCount=${compactions}` : `transcript=${transcriptSize}B >= ${hardBytes}B`
+      reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再换新会话接力。`
+    }
+  }
+
+  if (!dryRun) {
+    recordLastFire(cwd || process.cwd(), {
+      client: agy ? 'agy' : 'codex',
+      event: 'PreToolUse',
+      tool: toolName,
+      bound: bound || null,
+      injected: Boolean(reason)
+    })
+  }
+  return reason ? preToolDeny(agy, reason) : {}
+}
+
 export function reminder(event, { dryRun = false } = {}) {
   const agy = Boolean(event?.hookEventName)
   const pi = event?.client === 'pi' && !agy
@@ -215,29 +352,38 @@ export function reminder(event, { dryRun = false } = {}) {
   const sessionId = agy ? event.conversationId : event.session_id
   const validSessionId = typeof sessionId === 'string' && sessionId ? sessionId : null
   const bound = cwd && validSessionId ? readBound(cwd, validSessionId) : null
+  const meta = cwd && validSessionId ? readMeta(cwd, validSessionId) : {}
+
+  if (eventName === 'PreToolUse') {
+    return evaluateCoordinatorPreToolUse(event, { cwd, sessionId: validSessionId, bound, meta, dryRun }) || {}
+  }
 
   let mode = null
+  let isCompaction = false
   if (agy) {
     if (eventName === 'SessionStart') {
       const maxStep = latestCheckpointStep(event.transcriptPath)
       if (maxStep !== null) {
         if (!dryRun && cwd && validSessionId) {
-          const meta = readMeta(cwd, validSessionId)
-          writeMeta(cwd, validSessionId, { ...meta, lastCheckpointStep: maxStep })
+          writeMeta(cwd, validSessionId, { ...meta, lastCheckpointStep: maxStep, compactionCount: (Number(meta.compactionCount) || 0) + 1 })
         }
         mode = 'post'
+        isCompaction = true
       }
     } else if (eventName === 'PostCompact') {
       mode = 'post'
+      isCompaction = true
     } else if (eventName === 'PreCompact') {
       mode = 'pre'
     } else if (eventName === 'PreInvocation') {
-      const meta = !dryRun && cwd && validSessionId ? readMeta(cwd, validSessionId) : {}
       const lastStep = Number.isInteger(meta.lastCheckpointStep) ? meta.lastCheckpointStep : -1
       const maxStep = latestCheckpointStep(event.transcriptPath)
       if (maxStep !== null && maxStep > lastStep) {
-        if (!dryRun && cwd && validSessionId) writeMeta(cwd, validSessionId, { ...meta, lastCheckpointStep: maxStep })
+        if (!dryRun && cwd && validSessionId) {
+          writeMeta(cwd, validSessionId, { ...meta, lastCheckpointStep: maxStep, compactionCount: (Number(meta.compactionCount) || 0) + 1 })
+        }
         mode = 'post'
+        isCompaction = true
       } else if (bound && event.transcriptPath) {
         const warnBytes = softWarnThreshold()
         if (warnBytes > 0 && (dryRun || meta.softWarned !== true)) {
@@ -256,8 +402,14 @@ export function reminder(event, { dryRun = false } = {}) {
     mode = 'pre'
   } else if (eventName === 'PostCompact') {
     mode = 'post'
+    isCompaction = true
   } else if ((pi || event?.hook_event_name === 'SessionStart') && ['compact', 'resume'].includes(source)) {
     mode = 'post'
+    if (source === 'compact') isCompaction = true
+  }
+
+  if (!agy && isCompaction && !dryRun && cwd && validSessionId) {
+    writeMeta(cwd, validSessionId, { ...meta, compactionCount: (Number(meta.compactionCount) || 0) + 1 })
   }
 
   const isSessionStart = agy ? eventName === 'SessionStart' : (pi || event?.hook_event_name === 'SessionStart')
@@ -431,33 +583,56 @@ function runDoctor(cwd) {
   const piRes = reminder({ client: 'pi', source: 'resume', session_id: 'doctor-pi', cwd: baseDir }, { dryRun: true })
   const piOk = Boolean(piRes?.additionalContext)
 
+  const coordHeavy = evaluateCoordinatorPreToolUse(
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'just verify' } },
+    { cwd: baseDir, sessionId: 'doctor-coord', meta: { role: 'coordinator' }, dryRun: true }
+  )
+  const coordCompact = evaluateCoordinatorPreToolUse(
+    { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'orca orchestration worker-start --task t1' } } },
+    { cwd: baseDir, sessionId: 'doctor-coord', meta: { role: 'coordinator', compactionCount: 1 }, dryRun: true }
+  )
+  const nonCoordPass = evaluateCoordinatorPreToolUse(
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'cargo test' } },
+    { cwd: baseDir, sessionId: 'doctor-impl', meta: {}, dryRun: true }
+  )
+  const coordOk = Boolean(
+    coordHeavy?.hookSpecificOutput?.permissionDecision === 'deny' &&
+    coordCompact?.decision === 'deny' &&
+    Object.keys(nonCoordPass || {}).length === 0
+  )
+
   lines.push(
-    '三路内存自测:',
+    '四路内存自测:',
     `  - Codex SessionStart(compact): ${codexOk ? 'PASS' : 'FAIL'}`,
     `  - Agy PreInvocation(CHECKPOINT+5): ${agyOk ? 'PASS' : 'FAIL'}`,
-    `  - Pi resume: ${piOk ? 'PASS' : 'FAIL'}`
+    `  - Pi resume: ${piOk ? 'PASS' : 'FAIL'}`,
+    `  - Coordinator PreToolUse(deny heavy build & post-compact dispatch): ${coordOk ? 'PASS' : 'FAIL'}`
   )
   console.log(lines.join('\n'))
-  return codexOk && agyOk && piOk
+  return codexOk && agyOk && piOk && coordOk
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [cmd, ...rest] = process.argv.slice(2)
   if (cmd === '--help' || cmd === '-h') {
     console.log([
-      'hook.mjs [bind <target> | unbind | doctor] [--root DIR]',
+      'hook.mjs [bind <target> [--role <role>] | unbind | doctor] [--root DIR]',
       '  (no args)        作为 stdin Hook 运行（支持 Codex / agy / Pi，fail-open）',
-      '  bind <target>    绑定当前会话到票号（如 #1238，写入共享 git-common-dir/jsk-sessions）',
-      '  unbind           解除当前会话绑定',
-      '  doctor           检查共享目录、挂载配置、last-fire-<client>.json 与三路内存自测'
+      '  bind <target>    绑定当前会话到票号（如 #1238，加 --role coordinator 开启 PreToolUse 硬护栏）',
+      '  unbind           解除当前会话绑定并清理 role / compactionCount',
+      '  doctor           检查共享目录、挂载配置、last-fire-<client>.json 与四路内存自测'
     ].join('\n'))
   } else if (cmd === 'bind' || cmd === 'unbind' || cmd === 'doctor') {
     try {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { root: { type: 'string' } } })
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { root: { type: 'string' }, role: { type: 'string' } }
+      })
       const cwd = values.root || process.cwd()
       if (cmd === 'bind') {
-        const res = bindTarget(cwd, positionals[0])
-        console.log(res.bound ? `已绑定 ${res.target}` : res.reason)
+        const res = bindTarget(cwd, positionals[0], envSessionId(), { role: values.role })
+        console.log(res.bound ? `已绑定 ${res.target}${res.role ? ` (role=${res.role})` : ''}` : res.reason)
       } else if (cmd === 'unbind') {
         unbindTarget(cwd)
         console.log('已解除会话绑定')
