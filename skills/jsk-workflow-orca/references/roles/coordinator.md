@@ -13,6 +13,7 @@
 
 ## 交接、Worktree 与联验
 
+- Coordinator 主动交接走 `checkpoint.mjs` 同步快照 → `hook.mjs handoff --label 'W<波次>' --note '<状态与下一步>' [--rev REV]`（仅在用户显式指定非默认模型时加 `--model`/`--effort`；拉起失败仅按提示带 `--retry-launch <opId>` 重试，切勿裸重开；成功后立刻结束回合）。接棒会话首步依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（如续接原 Run）与 `hook.mjs bind '#<票号>' --role coordinator`。
 - Scout、Fixer 派工单附精确 `file:start-end` 与 1 条已跑通的本地验证命令；核心文件 >800 行或跨模块先派只读 Scout，交付 ≤1.5k token 上下文包（行号、签名、调用方、验证命令与符号检索方式）。
 - 1 票 1 Worktree：Fixer 换会话复用同票干净树，禁单树串行拆 3 个及以上冷启动 Fixer；Reviewer 不建常驻树；合波后清理已合入或废弃干净旧树并 `git worktree prune`。
 - 重型联验等并行分支全部整合后再派验证 Worker；启动前用 `gh pr list --state open` 核对同基线 PR，按合入顺序同步基线再跑。

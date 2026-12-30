@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -433,4 +433,374 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
   assert.deepEqual(agyTmpDoc, {})
   const agyScratchDoc = runHook({ hookEventName: 'PreToolUse', conversationId: 'coord-a', cwd: dir, toolCall: { name: 'write_file', args: { Path: '/Users/dev/orca/chat-scratch/c1/draft.md' } } }, { cwd: dir })
   assert.deepEqual(agyScratchDoc, {})
+})
+
+function runHookRaw(input, { cwd = rootDir, args = [], env = {} } = {}) {
+  return spawnSync(process.execPath, [hookPath, ...args], {
+    cwd,
+    env: { ...baseEnv, ...env },
+    input: input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input),
+    encoding: 'utf8'
+  })
+}
+
+function makeFakeOrca(t, dir, behavior) {
+  const logPath = join(dir, 'orca-calls.jsonl')
+  const configPath = join(dir, 'orca-config.json')
+  const binPath = join(dir, 'fake-orca')
+  writeFileSync(configPath, JSON.stringify(behavior))
+  const script = [
+    `#!${process.execPath}`,
+    "const fs = require('node:fs')",
+    "const args = process.argv.slice(2)",
+    `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n')`,
+    `const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(configPath)}, 'utf8'))`,
+    "const key = args.slice(0, 2).join(' ')",
+    "const spec = cfg[key] || { status: 0, json: { ok: true, result: {} } }",
+    "if (spec.stderr) process.stderr.write(spec.stderr)",
+    "if (spec.stdout !== undefined) process.stdout.write(spec.stdout)",
+    "else if (spec.json !== undefined) process.stdout.write(JSON.stringify(spec.json))",
+    "process.exit(spec.status ?? 0)"
+  ].join('\n') + '\n'
+  writeFileSync(binPath, script)
+  chmodSync(binPath, 0o755)
+  const readCalls = () => existsSync(logPath)
+    ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : []
+  const setBehavior = next => writeFileSync(configPath, JSON.stringify(next))
+  return { binPath, readCalls, setBehavior }
+}
+
+test('handoffCoordinator (AGY) launches focused successor before renaming tabs, updating card, unbinding, and blocking duplicate handoff', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'feat/wave')
+  const env = {
+    ANTIGRAVITY_CONVERSATION_ID: 'agy-coord-1',
+    ORCA_AGENT_SESSION_ID: 'sess-old-1',
+    ORCA_STRUCTURED_SESSION: '1'
+  }
+  const fake = makeFakeOrca(t, dir, {
+    'agent show': {
+      json: { ok: true, result: { places: [{ agent: 'antigravity', worktreeId: 'repo1::/tmp/wt-1238' }] } }
+    },
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_active', coordinator_handle: null } } }
+    },
+    'agent launch': {
+      json: {
+        ok: true,
+        result: {
+          outcome: {
+            kind: 'structured',
+            sessionId: 'sess-new-2',
+            handle: 'structured-agent-session-sess-new-2',
+            tabId: 'structured-agent-session-sess-new-2'
+          },
+          prompt: { outcome: 'journaled' },
+          operationId: 'op_ok'
+        }
+      }
+    },
+    'chat rename': { json: { ok: true } },
+    'worktree set': { json: { ok: true } }
+  })
+
+  runHook(undefined, { cwd: dir, args: ['bind', '#1238', '--role', 'coordinator', '--root', dir], env })
+  const out = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W4', '--rev', 'r99', '--note', '继续推进\n独审', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(out, /已交接至新会话: structured-agent-session-sess-new-2/)
+  assert.match(out, /新标签: ▶ W4 #1238 \| 旧标签: ✓ #1238 已交接/)
+  assert.match(out, /Run: run_active/)
+  assert.match(out, /请立即结束本回合/)
+
+  const calls = fake.readCalls()
+  const idx = prefix => calls.findIndex(c => c.slice(0, prefix.length).join(' ') === prefix.join(' '))
+  const launchIdx = idx(['agent', 'launch'])
+  const newRenameIdx = calls.findIndex(c => c[0] === 'chat' && c[1] === 'rename' && c.includes('--session'))
+  const selfRenameIdx = calls.findIndex(c => c[0] === 'chat' && c[1] === 'rename' && !c.includes('--session'))
+  const cardIdx = idx(['worktree', 'set'])
+  assert.ok(launchIdx >= 0 && newRenameIdx > launchIdx && selfRenameIdx > launchIdx && cardIdx > launchIdx)
+
+  const launchArgs = calls[launchIdx]
+  assert.ok(launchArgs.includes('--focus'))
+  assert.equal(launchArgs[launchArgs.indexOf('--agent') + 1], 'antigravity')
+  const prompt = launchArgs[launchArgs.indexOf('--prompt') + 1]
+  assert.match(prompt, /^\/jsk-workflow-orca 续接 W4 #1238：/)
+  assert.match(prompt, /checkpoint\.mjs summary 1238（预期 rev r99）/)
+  assert.match(prompt, /orca orchestration run-use --id run_active 接管原 Run/)
+  assert.match(prompt, /hook\.mjs bind '#1238' --role coordinator/)
+  assert.match(prompt, /继续推进 独审/)
+  assert.equal(calls[newRenameIdx][calls[newRenameIdx].indexOf('--session') + 1], 'sess-new-2')
+  assert.equal(calls[newRenameIdx][calls[newRenameIdx].indexOf('--name') + 1], '▶ W4 #1238')
+  assert.equal(calls[selfRenameIdx][calls[selfRenameIdx].indexOf('--name') + 1], '✓ #1238 已交接')
+  assert.equal(calls[cardIdx][calls[cardIdx].indexOf('--worktree') + 1], 'id:repo1::/tmp/wt-1238')
+  assert.equal(calls[cardIdx][calls[cardIdx].indexOf('--comment') + 1], '活跃: W4 #1238 · run_active')
+
+  // Session is unbound after handoff (no PreToolUse coordinator block).
+  assert.deepEqual(
+    runHook({ hookEventName: 'PreToolUse', conversationId: 'agy-coord-1', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'cargo test' } } }, { cwd: dir }),
+    {}
+  )
+
+  // Duplicate handoff is blocked and names the successor handle.
+  const dup = runHookRaw(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W4', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.equal(dup.status, 1)
+  assert.match(dup.stderr, /structured-agent-session-sess-new-2/)
+
+  // --force overrides duplicate guard.
+  const forced = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W4', '--force', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(forced, /已交接至新会话: structured-agent-session-sess-new-2/)
+})
+
+test('handoffCoordinator (Codex fallback) ignores foreign/absent Run, honors --no-run, and supports --dry-run without mutating state', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const env = { CODEX_SESSION_ID: 'codex-1' }
+  const fake = makeFakeOrca(t, dir, {
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_foreign', coordinator_handle: 'term_other' } } }
+    },
+    'worktree current': {
+      json: { ok: true, result: { worktree: { address: { worktree: 'identity:wt2:local:abc' } } } }
+    }
+  })
+
+  runHook(undefined, { cwd: dir, args: ['bind', '#99', '--role', 'coordinator', '--root', dir], env })
+  const dryForeign = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W2', '--dry-run', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(dryForeign, /\[dry-run\] agent=codex target=#99 run=\(无活跃 Run\)/)
+  assert.match(dryForeign, /\$jsk-workflow-orca 续接 W2 #99：/)
+  assert.doesNotMatch(dryForeign, /run_foreign|run-use/)
+
+  fake.setBehavior({
+    'orchestration run-current': { status: 1, json: { ok: false, error: { message: 'no bound run' } } },
+    'worktree current': {
+      json: { ok: true, result: { worktree: { address: { worktree: 'identity:wt2:local:abc' } } } }
+    }
+  })
+  const dryAbsent = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W2', '--dry-run', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(dryAbsent, /\[dry-run\] agent=codex target=#99 run=\(无活跃 Run\)/)
+  assert.doesNotMatch(dryAbsent, /run-use/)
+
+  fake.setBehavior({
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_bound', coordinator_handle: null } } }
+    },
+    'worktree current': {
+      json: { ok: true, result: { worktree: { address: { worktree: 'identity:wt2:local:abc' } } } }
+    }
+  })
+  const dryNoRun = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W2', '--no-run', '--dry-run', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(dryNoRun, /\[dry-run\] agent=codex target=#99 run=\(无活跃 Run\)/)
+  assert.doesNotMatch(dryNoRun, /run_bound|run-use/)
+
+  const calls = fake.readCalls()
+  assert.ok(!calls.some(c => c[0] === 'agent' && c[1] === 'launch'))
+  assert.ok(!calls.some(c => c[0] === 'chat' && c[1] === 'rename'))
+  assert.ok(!calls.some(c => c[0] === 'worktree' && c[1] === 'set'))
+
+  // Session remains bound with coordinator role after dry-run.
+  const guard = runHook(
+    { hook_event_name: 'PreToolUse', session_id: 'codex-1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'cargo test' } },
+    { cwd: dir }
+  )
+  assert.equal(guard?.hookSpecificOutput?.permissionDecision, 'deny')
+})
+
+test('handoffCoordinator keeps state untouched on launch failure and succeeds via --retry-launch', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const env = {
+    ANTIGRAVITY_CONVERSATION_ID: 'agy-fail-1',
+    ORCA_AGENT_SESSION_ID: 'sess-fail-1',
+    ORCA_STRUCTURED_SESSION: '1'
+  }
+  const fake = makeFakeOrca(t, dir, {
+    'agent show': {
+      json: { ok: true, result: { places: [{ agent: 'antigravity', worktreeId: 'repo1::/tmp/wt-fail' }] } }
+    },
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_1', coordinator_handle: 'orca_session_id:sess-fail-1' } } }
+    },
+    'agent launch': {
+      status: 1,
+      json: { ok: false, error: { message: 'transport timeout', operationId: 'op_123' } }
+    }
+  })
+
+  runHook(undefined, { cwd: dir, args: ['bind', '#77', '--role', 'coordinator', '--root', dir], env })
+  const failed = runHookRaw(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W1', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /transport timeout/)
+  assert.match(failed.stderr, /--retry-launch op_123/)
+
+  const failedCalls = fake.readCalls()
+  assert.ok(!failedCalls.some(c => c[0] === 'chat' && c[1] === 'rename'))
+  assert.ok(!failedCalls.some(c => c[0] === 'worktree' && c[1] === 'set'))
+
+  // Coordinator binding stays intact after failed launch.
+  const stillGuarded = runHook(
+    { hookEventName: 'PreToolUse', conversationId: 'agy-fail-1', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'cargo test' } } },
+    { cwd: dir }
+  )
+  assert.equal(stillGuarded.decision, 'deny')
+
+  fake.setBehavior({
+    'agent show': {
+      json: { ok: true, result: { places: [{ agent: 'antigravity', worktreeId: 'repo1::/tmp/wt-fail' }] } }
+    },
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_1', coordinator_handle: 'orca_session_id:sess-fail-1' } } }
+    },
+    'agent launch': {
+      json: {
+        ok: true,
+        result: {
+          outcome: {
+            kind: 'structured',
+            sessionId: 'sess-retried',
+            handle: 'structured-agent-session-sess-retried',
+            tabId: 'structured-agent-session-sess-retried'
+          },
+          prompt: { outcome: 'journaled' },
+          operationId: 'op_123'
+        }
+      }
+    },
+    'chat rename': { json: { ok: true } },
+    'worktree set': { json: { ok: true } }
+  })
+  const retried = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W1', '--retry-launch', 'op_123', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(retried, /已交接至新会话: structured-agent-session-sess-retried/)
+  const retryLaunchArgs = fake.readCalls().filter(c => c[0] === 'agent' && c[1] === 'launch').at(-1)
+  assert.equal(retryLaunchArgs[retryLaunchArgs.indexOf('--retry-launch') + 1], 'op_123')
+})
+
+test('handoffCoordinator skips settled Runs automatically while keeping explicit --run, empty, active, and live/unverifiable Runs', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const env = { CODEX_SESSION_ID: 'codex-settled' }
+  const baseRun = {
+    'orchestration run-current': {
+      json: { ok: true, result: { run: { id: 'run_settled', coordinator_handle: null } } }
+    },
+    'worktree current': {
+      json: { ok: true, result: { worktree: { address: { worktree: 'identity:wt2:local:s1' } } } }
+    }
+  }
+  const fake = makeFakeOrca(t, dir, {
+    ...baseRun,
+    'orchestration task-list': {
+      json: { ok: true, result: { tasks: [{ id: 't1', status: 'completed' }] } }
+    },
+    'orchestration worker-list': {
+      json: { ok: true, result: { workers: [{ state: 'succeeded', liveness: 'exited' }] } }
+    }
+  })
+
+  const skipped = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W3', '--target', '#10', '--dry-run', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(skipped, /run=\(无活跃 Run\)/)
+  assert.doesNotMatch(skipped, /run_settled|run-use/)
+
+  const explicit = runHook(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W3', '--target', '#10', '--run', 'run_settled', '--dry-run', '--root', dir],
+    env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.match(explicit, /run=run_settled/)
+  assert.match(explicit, /orca orchestration run-use --id run_settled/)
+
+  for (const [label, tasks, workers] of [
+    ['empty tasks', [], []],
+    ['active task', [{ id: 't1', status: 'in_progress' }], []],
+    ['live worker', [{ id: 't1', status: 'completed' }], [{ state: 'succeeded', liveness: 'live' }]],
+    ['unverifiable worker', [{ id: 't1', status: 'completed' }], [{ state: 'succeeded', liveness: 'unverifiable' }]]
+  ]) {
+    fake.setBehavior({
+      ...baseRun,
+      'orchestration task-list': { json: { ok: true, result: { tasks } } },
+      'orchestration worker-list': { json: { ok: true, result: { workers } } }
+    })
+    const kept = runHook(undefined, {
+      cwd: dir,
+      args: ['handoff', '--label', 'W3', '--target', '#10', '--dry-run', '--root', dir],
+      env: { ...env, ORCA_CLI_COMMAND: fake.binPath }
+    })
+    assert.match(kept, /run=run_settled/, `expected kept run for ${label}`)
+    assert.match(kept, /orca orchestration run-use --id run_settled/, `expected run-use for ${label}`)
+  }
+})
+
+test('handoffCoordinator fails closed when agent cannot be identified', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const fake = makeFakeOrca(t, dir, {})
+  const res = runHookRaw(undefined, {
+    cwd: dir,
+    args: ['handoff', '--label', 'W1', '--root', dir],
+    env: { ORCA_CLI_COMMAND: fake.binPath }
+  })
+  assert.equal(res.status, 1)
+  assert.match(res.stderr, /无法识别当前执行端/)
+  assert.ok(!fake.readCalls().some(c => c[0] === 'agent' && c[1] === 'launch'))
+})
+
+test('softwarn and hard-handoff reminders point to hook.mjs handoff while unbound PreCompact stays neutral', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const transcript = join(dir, 'big.jsonl')
+  writeFileSync(transcript, 'x'.repeat(200) + '\n')
+
+  runHook(undefined, { cwd: dir, args: ['bind', '#1238', '--role', 'coordinator', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'msg-a' } })
+  const soft = runHook(
+    { hookEventName: 'PreInvocation', conversationId: 'msg-a', cwd: dir, transcriptPath: transcript },
+    { cwd: dir, env: { JSK_SOFT_WARN_BYTES: '100' } }
+  )
+  assert.match(soft.injectSteps[0].systemMessage.systemMessage, /hook\.mjs handoff/)
+
+  writeFileSync(transcript, 'x'.repeat(200) + '\n' + JSON.stringify({ type: 'CHECKPOINT', step_index: 1 }) + '\n')
+  runHook({ hookEventName: 'PreInvocation', conversationId: 'msg-a', cwd: dir, transcriptPath: transcript }, { cwd: dir })
+  const hard = runHook(
+    { hookEventName: 'PreToolUse', conversationId: 'msg-a', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'orca orchestration worker-start --task t9' } } },
+    { cwd: dir }
+  )
+  assert.equal(hard.decision, 'deny')
+  assert.match(hard.reason, /hook\.mjs handoff/)
+
+  const unboundPre = runHook({ hookEventName: 'PreCompact', conversationId: 'msg-unbound', cwd: dir }, { cwd: dir })
+  assert.doesNotMatch(unboundPre.injectSteps[0].systemMessage.systemMessage, /checkpoint\.mjs|Wave|交接|handoff/)
 })

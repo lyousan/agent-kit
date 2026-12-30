@@ -44,8 +44,7 @@ function writeAtomic(file, content) {
   renameSync(tmp, file)
 }
 
-function envSessionId() {
-  const env = process.env
+function envSessionId(env = process.env) {
   return env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.ANTIGRAVITY_CONVERSATION_ID ||
     env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null
 }
@@ -201,13 +200,13 @@ function buildMessage(mode, bound, branch) {
   if (mode === 'pre') {
     const banner = 'jsk · 会话即将压缩' + (scope ? ` · ${scope}` : '')
     const text = bound
-      ? `压缩前请尽快：1) 用 checkpoint.mjs 同步 ${bound} 执行快照与当前 Wave 行；2) 核对未决约束、停止点与在途任务 ID；3) 如接近上限且当前波次已收口，建议主动交接新会话。`
+      ? `压缩前请尽快：1) 用 checkpoint.mjs 同步 ${bound} 执行快照与当前 Wave 行；2) 核对未决约束、停止点与在途任务 ID；3) 如接近上限且当前波次已收口，建议主动执行 hook.mjs handoff 自动交接新会话。`
       : '压缩前请记录当前任务的进度、未决约束、验证结果与停止点。'
     return { banner, text }
   }
   if (mode === 'softwarn') {
     const banner = 'jsk · 上下文接近压缩水位' + (scope ? ` · ${scope}` : '')
-    const text = `transcript 已达软水位阈值。建议立即：1) 用 checkpoint.mjs 同步 ${bound} 执行快照与当前 Wave 行；2) 在自动压缩前于当前收口点主动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_BYTES=0 可关闭）。`
+    const text = `transcript 已达软水位阈值。建议立即：1) 用 checkpoint.mjs 同步 ${bound} 执行快照与当前 Wave 行；2) 在自动压缩前于当前收口点用 hook.mjs handoff 自动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_BYTES=0 可关闭）。`
     return { banner, text }
   }
   const banner = 'jsk · 会话已压缩或续接' + (scope ? ` · ${scope}` : '')
@@ -368,7 +367,7 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
     }
     if (compactions >= 1 || (hardBytes > 0 && transcriptSize >= hardBytes)) {
       const trigger = compactions >= 1 ? `compactionCount=${compactions}` : `transcript=${transcriptSize}B >= ${hardBytes}B`
-      reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再换新会话接力。`
+      reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再执行 hook.mjs handoff 自动交接新会话。`
     }
   }
 
@@ -718,16 +717,279 @@ function runDoctor(cwd) {
   return codexOk && agyOk && piOk && coordOk
 }
 
+function runOrca(args, { cwd, env = process.env, timeout = 15_000 } = {}) {
+  const bin = env.ORCA_CLI_COMMAND || 'orca'
+  const res = spawnSync(bin, args, { cwd, env, encoding: 'utf8', timeout })
+  const stdout = res.stdout || ''
+  const stderr = res.stderr || ''
+  let json = null
+  if (stdout.trim()) {
+    try {
+      json = JSON.parse(stdout)
+    } catch {}
+  }
+  return {
+    ok: res.status === 0 && !res.error,
+    status: res.status,
+    stdout,
+    stderr,
+    json,
+    error: res.error?.message || null
+  }
+}
+
+function matchesCurrentCoordinator(coordHandle, env = process.env) {
+  if (typeof coordHandle !== 'string' || !coordHandle) return false
+  const candidates = [
+    env.ORCA_TERMINAL_HANDLE,
+    env.ORCA_AGENT_SESSION_ID,
+    env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${env.ORCA_AGENT_SESSION_ID}` : null
+  ].filter(Boolean)
+  return candidates.includes(coordHandle)
+}
+
+function cleanSingleLine(value, fieldName) {
+  if (value === undefined || value === null) return ''
+  const str = String(value).trim()
+  if (/[\r\n]/.test(str)) throw new Error(`--${fieldName} 不能包含换行符`)
+  return str
+}
+
+const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled'])
+const TERMINAL_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'abandoned', 'cancelled', 'canceled'])
+
+function isSettledRun(runId, { cwd, env }) {
+  const taskRes = runOrca(['orchestration', 'task-list', '--run', runId, '--json'], { cwd, env })
+  const tasks = taskRes.ok && taskRes.json?.ok !== false ? taskRes.json?.result?.tasks : null
+  if (!Array.isArray(tasks) || tasks.length === 0) return false
+  if (!tasks.every(t => TERMINAL_TASK_STATUSES.has(t?.status))) return false
+  const workerRes = runOrca(['orchestration', 'worker-list', '--run', runId, '--json'], { cwd, env })
+  const workers = workerRes.ok && workerRes.json?.ok !== false ? workerRes.json?.result?.workers : null
+  if (!Array.isArray(workers)) return false
+  return workers.every(w => w?.liveness === 'exited' && TERMINAL_WORKER_STATES.has(w?.state))
+}
+
+export function handoffCoordinator(cwd, options = {}, env = process.env) {
+  const baseDir = resolve(cwd || process.cwd())
+  const explicitTarget = cleanSingleLine(options.target, 'target')
+  const label = cleanSingleLine(options.label, 'label')
+  const explicitRun = cleanSingleLine(options.run, 'run')
+  const rev = cleanSingleLine(options.rev, 'rev')
+  const explicitAgent = cleanSingleLine(options.agent, 'agent')
+  const model = cleanSingleLine(options.model, 'model')
+  const effort = cleanSingleLine(options.effort, 'effort')
+  const retryLaunch = cleanSingleLine(options.retryLaunch, 'retry-launch')
+  const cleanNote = options.note === undefined || options.note === null ? '' : String(options.note).replace(/\s+/g, ' ').trim()
+
+  if (effort && !model) throw new Error('--effort 需要配合 --model 使用')
+
+  const sessionId = envSessionId(env)
+  const meta = sessionId ? readMeta(baseDir, sessionId) : {}
+  if (meta.handedOffTo && !options.force && !options.dryRun && !retryLaunch) {
+    throw new Error(`当前会话已交接至 ${meta.handedOffTo}（如需强行重开请加 --force）`)
+  }
+
+  const target = (explicitTarget || (sessionId ? readBound(baseDir, sessionId) : '') || '').trim()
+
+  let detectedAgent = null
+  let detectedWorktreeId = null
+  if (env.ORCA_AGENT_SESSION_ID) {
+    const showRes = runOrca(['agent', 'show', `orca_session_id:${env.ORCA_AGENT_SESSION_ID}`, '--json'], { cwd: baseDir, env })
+    const place = showRes.ok ? showRes.json?.result?.places?.[0] : null
+    detectedAgent = place?.agent || null
+    detectedWorktreeId = place?.worktreeId || null
+  }
+
+  const envAgent =
+    env.ANTIGRAVITY_CONVERSATION_ID ? 'antigravity' :
+      (env.CODEX_SESSION_ID || env.CODEX_THREAD_ID) ? 'codex' :
+        env.PI_SESSION_ID ? 'pi' :
+          (env.CLAUDE_SESSION_ID || env.CLAUDECODE) ? 'claude' : null
+  const agent = explicitAgent || detectedAgent || envAgent
+  if (!agent) {
+    throw new Error('无法识别当前执行端，请显式传入 --agent <id>（如 antigravity / codex）')
+  }
+
+  let runId = null
+  if (!options.noRun) {
+    if (explicitRun) {
+      runId = explicitRun
+    } else {
+      const runRes = runOrca(['orchestration', 'run-current', '--full', '--json'], { cwd: baseDir, env })
+      const runOk = runRes.ok && runRes.json?.ok !== false
+      const run = runOk ? runRes.json?.result?.run : null
+      const candidateRunId = run?.id || (runOk ? runRes.json?.result?.runId : null)
+      if (candidateRunId && (!run?.coordinator_handle || matchesCurrentCoordinator(run.coordinator_handle, env))) {
+        if (!isSettledRun(candidateRunId, { cwd: baseDir, env })) {
+          runId = candidateRunId
+        }
+      }
+    }
+  }
+
+  let worktreeSelector = null
+  if (detectedWorktreeId) {
+    worktreeSelector = detectedWorktreeId.startsWith('folder:') ? detectedWorktreeId : `id:${detectedWorktreeId}`
+  } else {
+    const wtRes = runOrca(['worktree', 'current', '--json'], { cwd: baseDir, env })
+    worktreeSelector = wtRes.ok ? wtRes.json?.result?.worktree?.address?.worktree || null : null
+    if (!worktreeSelector) {
+      worktreeSelector = `path:${git(baseDir, 'rev-parse', '--show-toplevel') || baseDir}`
+    }
+  }
+
+  const shortScope = [label, target].filter(Boolean).join(' ') || 'Coordinator'
+  const newTitle = `▶ ${shortScope}`
+  const oldTitle = target ? `✓ ${target} 已交接` : '✓ Coordinator 已交接'
+  const skillPrefix = agent === 'codex' ? '$jsk-workflow-orca' : '/jsk-workflow-orca'
+
+  const clauses = []
+  const issueNum = target.replace(/^#/, '')
+  if (/^\d+$/.test(issueNum)) {
+    clauses.push(`先运行 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs summary ${issueNum}${rev ? `（预期 rev ${rev}）` : ''}`)
+  }
+  if (runId) {
+    clauses.push(`执行 orca orchestration run-use --id ${runId} 接管原 Run`)
+  }
+  if (target) {
+    clauses.push(`执行 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '${target}' --role coordinator`)
+  }
+  clauses.push(cleanNote || '按最新快照与当前 Wave 行继续推进')
+  const prompt = `${skillPrefix} 续接 ${shortScope}：${clauses.join('；')}`
+
+  const launchArgs = ['agent', 'launch', '--agent', agent, '--focus', '--prompt', prompt, '--json']
+  if (model) launchArgs.push('--model', model)
+  if (effort) launchArgs.push('--effort', effort)
+  if (retryLaunch) launchArgs.push('--retry-launch', retryLaunch)
+
+  if (options.dryRun) {
+    return { dryRun: true, agent, target: target || null, runId, newTitle, oldTitle, worktreeSelector, prompt, launchArgs }
+  }
+
+  const launchRes = runOrca(launchArgs, { cwd: baseDir, env, timeout: 30_000 })
+  const launch = launchRes.json?.result?.launch || launchRes.json?.result
+  const outcomeKind = launch?.outcome?.kind || (launchRes.json?.result?.agentTerminalHandle ? 'terminal' : null)
+  const newSessionId = launch?.outcome?.sessionId || null
+  const newHandle = launch?.outcome?.handle || newSessionId || launchRes.json?.result?.agentTerminalHandle || null
+  const promptOutcome = launch?.prompt?.outcome || (launchRes.json?.result?.agentTerminalHandle ? 'unconfirmed' : null)
+  if (!launchRes.ok || launchRes.json?.ok === false || !newHandle) {
+    const opId = launchRes.json?.error?.operationId || launchRes.json?.result?.operationId || launchRes.json?.operationId || launch?.operationId || null
+    const msg = launchRes.json?.error?.message || launchRes.stderr.trim() || launchRes.stdout.trim() || launchRes.error || 'orca agent launch 失败'
+    throw new Error(`交接拉起新会话失败：${msg}${opId ? `；请用 --retry-launch ${opId} 重试，切勿裸重开` : ''}`)
+  }
+
+  const warnings = []
+  const newRenameArgs = outcomeKind === 'terminal'
+    ? ['terminal', 'rename', '--terminal', newHandle, '--title', newTitle, '--json']
+    : ['chat', 'rename', '--session', newSessionId || newHandle, '--name', newTitle, '--json']
+  const newRenameRes = runOrca(newRenameArgs, { cwd: baseDir, env })
+  if (!newRenameRes.ok || newRenameRes.json?.ok === false) {
+    warnings.push(`新标签改名失败：${newRenameRes.json?.error?.message || newRenameRes.stderr.trim() || newRenameRes.error || 'unknown'}`)
+  }
+
+  let selfRenameArgs = null
+  if (env.ORCA_AGENT_SESSION_ID || env.ORCA_STRUCTURED_SESSION === '1') {
+    selfRenameArgs = ['chat', 'rename', '--name', oldTitle, '--json']
+  } else if (env.ORCA_TERMINAL_HANDLE) {
+    selfRenameArgs = ['terminal', 'rename', '--terminal', env.ORCA_TERMINAL_HANDLE, '--title', oldTitle, '--json']
+  }
+  if (selfRenameArgs) {
+    const selfRenameRes = runOrca(selfRenameArgs, { cwd: baseDir, env })
+    if (!selfRenameRes.ok || selfRenameRes.json?.ok === false) {
+      warnings.push(`旧标签改名失败：${selfRenameRes.json?.error?.message || selfRenameRes.stderr.trim() || selfRenameRes.error || 'unknown'}`)
+    }
+  }
+
+  const comment = `活跃: ${shortScope}${runId ? ` · ${runId}` : ''}`
+  const cardRes = runOrca(['worktree', 'set', '--worktree', worktreeSelector, '--comment', comment, '--json'], { cwd: baseDir, env })
+  if (!cardRes.ok || cardRes.json?.ok === false) {
+    warnings.push(`Worktree 卡片更新失败：${cardRes.json?.error?.message || cardRes.stderr.trim() || cardRes.error || 'unknown'}`)
+  }
+
+  if (sessionId) {
+    writeMeta(baseDir, sessionId, { ...readMeta(baseDir, sessionId), handedOffTo: newHandle, handedOffAt: new Date().toISOString() })
+    unbindTarget(baseDir, sessionId)
+  }
+
+  return { dryRun: false, agent, target: target || null, runId, newHandle, outcomeKind, promptOutcome, newTitle, oldTitle, worktreeSelector, warnings }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [cmd, ...rest] = process.argv.slice(2)
   if (cmd === '--help' || cmd === '-h') {
     console.log([
-      'hook.mjs [bind <target> [--role <role>] | unbind | doctor] [--root DIR]',
+      'hook.mjs [bind <target> [--role <role>] | unbind | handoff [options] | doctor] [--root DIR]',
       '  (no args)        作为 stdin Hook 运行（支持 Codex / agy / Pi，fail-open）',
       '  bind <target>    绑定当前会话到票号（如 #1238，加 --role coordinator 开启 PreToolUse 硬护栏）',
       '  unbind           解除当前会话绑定并清理 role / compactionCount',
+      '  handoff          自动拉起并聚焦新 Coordinator 会话、双改名标签、刷新卡片并解绑当前会话',
       '  doctor           检查共享目录、挂载配置、last-fire-<client>.json 与四路内存自测'
     ].join('\n'))
+  } else if (cmd === 'handoff' && (rest.includes('--help') || rest.includes('-h'))) {
+    console.log([
+      'hook.mjs handoff [--label <wave>] [--note <text>] [--target <#issue>] [--rev <rev>]',
+      '                 [--run <run_id> | --no-run] [--agent <id>] [--model <m> [--effort <e>]]',
+      '                 [--retry-launch <opId>] [--dry-run] [--force] [--root DIR]',
+      '  先用 checkpoint.mjs 同步快照，再调用本命令自动交接；成功后立即结束当前回合。'
+    ].join('\n'))
+  } else if (cmd === 'handoff') {
+    try {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          root: { type: 'string' },
+          target: { type: 'string' },
+          label: { type: 'string' },
+          note: { type: 'string' },
+          rev: { type: 'string' },
+          run: { type: 'string' },
+          'no-run': { type: 'boolean' },
+          agent: { type: 'string' },
+          model: { type: 'string' },
+          effort: { type: 'string' },
+          'retry-launch': { type: 'string' },
+          'dry-run': { type: 'boolean' },
+          force: { type: 'boolean' }
+        }
+      })
+      const cwd = values.root || process.cwd()
+      const res = handoffCoordinator(cwd, {
+        target: values.target,
+        label: values.label,
+        note: values.note,
+        rev: values.rev,
+        run: values.run,
+        noRun: values['no-run'],
+        agent: values.agent,
+        model: values.model,
+        effort: values.effort,
+        retryLaunch: values['retry-launch'],
+        dryRun: values['dry-run'],
+        force: values.force
+      })
+      if (res.dryRun) {
+        console.log([
+          `[dry-run] agent=${res.agent} target=${res.target || '(未绑定)'} run=${res.runId || '(无活跃 Run)'}`,
+          `新标签: ${res.newTitle} | 旧标签: ${res.oldTitle}`,
+          `Worktree: ${res.worktreeSelector}`,
+          `Prompt: ${res.prompt}`,
+          `Args: ${JSON.stringify(res.launchArgs)}`
+        ].join('\n'))
+      } else {
+        const lines = [
+          `已交接至新会话: ${res.newHandle} (${res.outcomeKind || 'unknown'}, prompt=${res.promptOutcome || 'unknown'})`,
+          `新标签: ${res.newTitle} | 旧标签: ${res.oldTitle}${res.runId ? ` | Run: ${res.runId}` : ''}`,
+          `Worktree: ${res.worktreeSelector}`
+        ]
+        if (res.warnings.length) lines.push(...res.warnings.map(w => `[WARN] ${w}`))
+        lines.push('旧会话已解绑，请立即结束本回合，不再派工或操作。')
+        console.log(lines.join('\n'))
+      }
+    } catch (error) {
+      console.error(error.message)
+      process.exitCode = 1
+    }
   } else if (cmd === 'bind' || cmd === 'unbind' || cmd === 'doctor') {
     try {
       const { values, positionals } = parseArgs({

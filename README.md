@@ -46,7 +46,7 @@ skills/
 │   ├── references/roles/                # Coordinator / Implementer / Reviewer / Fixer 通用指引
 │   └── scripts/
 │       ├── checkpoint.mjs               # 零依赖脚本：单次 1-call 恢复快照/活跃 Wave 行、自动 bind 与 defer resolve 闭环
-│       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、Coordinator PreToolUse 硬护栏、技能锁漂移与 config.toml 自检
+│       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、Coordinator 硬护栏、handoff 自动交接与 doctor 自检
 └── jsk-pr/
     ├── SKILL.md                         # 二次封装 Matt pr：纯交付边界、变更分布、证据折叠与 merge-gate 门禁
     └── scripts/

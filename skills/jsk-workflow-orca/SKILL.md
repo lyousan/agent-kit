@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 - **纯调度器三不碰**：Coordinator 不跑全量构建/重型集成验证栈、不亲自解多文件合并冲突、不直接调用 `view_image` 看图（截图交只读子代理返纯文本）。
 - **回执瘦身 & 禁贴长聊天**：Worker 日志落盘，仅回传 ≤20 行结构化回执；派工严禁粘贴历史长聊天。
-- **Coordinator 主动交接**：到达 Wave 边界、水位达 `150k`（或 `usedPct >= 55%`）、收到软水位提醒或 `compactionCount >= 1`，任一命中即同步快照，后续工作换新会话。查 `insight_run` 时核对 `coordinatorLink`，绑定不明时用当前会话 ID 查 `insight_session_context`。
+- **Coordinator 主动交接**：到达 Wave 边界、水位达 `150k`（或 `usedPct >= 55%`）、收到软水位提醒或 `compactionCount >= 1`，任一命中即先同步快照再执行 `hook.mjs handoff` 自动拉起并聚焦新会话、标活/归档标签、刷新卡片并解绑后立刻停手。接棒首步依次运行 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（如续接原 Run）与 `hook.mjs bind ... --role coordinator`。查 `insight_run` 时核对 `coordinatorLink`，绑定不明时用当前会话 ID 查 `insight_session_context`。
 - **事件等待**：派工成功即结束回合等 `worker_done` / `ask` 唤醒，禁 `sleep` 或脚本轮询 `inbox` / `worker-read` / `worker-show`。
 - **用户停止点 & 3 轮熔断**：到达停止点或收到暂停立刻停写汇报；自动独审上限 **3 轮**（首审 + 2 轮增量复审），禁自动第 3 次返修或第 4 轮独审。
 - **阶段会话隔离**：单会话不串跑 `/jsk-spec` → `/jsk-workflow-orca` → `/jsk-pr`，防多套 Skill 正文在压缩后永久重注。
@@ -57,10 +57,11 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 快照固定 9 字段：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
 
-- **会话绑定、软水位、压缩恢复与 Coordinator 硬护栏 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：共享 `<git-common-dir>/jsk-sessions` 存储（多 worktree 不丢绑定）；Agy `SessionStart` 仅在存在 `CHECKPOINT` 或 `skills-lock.json` v2 漂移时注入，`PreInvocation` 按单调 `CHECKPOINT.step_index` 游标触发恢复并仅对**已绑定**会话开启单次软水位提醒（`JSK_SOFT_WARN_BYTES` 默认 `250_000`，设 `0` 关闭）；绑定 `--role coordinator`（或 `JSK_ROLE=coordinator`）时，`PreToolUse` 硬拦截重型构建/验证命令、`sleep`/`write_stdin`/轮询、当前 worktree/仓内文件写入（仅放行 `/tmp/` 与 `/chat-scratch/`）及压缩后/`JSK_HARD_HANDOFF_BYTES`（默认 `500_000`）超水位新派工（`JSK_COORDINATOR_GUARD=0` 临时关闭）；按端写 `last-fire-<client>.json`，`doctor` 实查 Codex `config.toml`（`SessionStart` / `PreToolUse`）与仓内 `.agents/hooks.json` 挂载及技能锁漂移：
+- **会话绑定、软水位、压缩恢复与 Coordinator 硬护栏 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：共享 `<git-common-dir>/jsk-sessions` 存储（多 worktree 不丢绑定）；Agy `SessionStart` 仅在存在 `CHECKPOINT` 或 `skills-lock.json` v2 漂移时注入，`PreInvocation` 按单调 `CHECKPOINT.step_index` 游标触发恢复并仅对**已绑定**会话开启单次软水位提醒（`JSK_SOFT_WARN_BYTES` 默认 `250_000`，设 `0` 关闭）；绑定 `--role coordinator`（或 `JSK_ROLE=coordinator`）时，`PreToolUse` 硬拦截重型构建/验证命令、`sleep`/`write_stdin`/轮询、当前 worktree/仓内文件写入（仅放行 `/tmp/` 与 `/chat-scratch/`）及压缩后/`JSK_HARD_HANDOFF_BYTES`（默认 `500_000`）超水位新派工（`JSK_COORDINATOR_GUARD=0` 临时关闭）；`handoff` 自动拉起并聚焦同端新会话、写入 `▶ <波次> <票号>` / `✓ <票号> 已交接` 双标签、刷新卡片评论、记录 `handedOffTo` 防重并解绑；按端写 `last-fire-<client>.json`，`doctor` 实查 Codex `config.toml`（`SessionStart` / `PreToolUse`）与仓内 `.agents/hooks.json` 挂载及技能锁漂移：
 
 ```sh
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238' --role coordinator
+node .agents/skills/jsk-workflow-orca/scripts/hook.mjs handoff --label 'W4' --note '当前状态与下一步' [--rev REV]
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
 ```
