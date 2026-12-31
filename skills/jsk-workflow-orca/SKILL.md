@@ -36,6 +36,7 @@ disable-model-invocation: true
 - 实施者、修复者与冲突改写者不终审自己的候选；独审与 `Must fix` 三项闭集、测试真实性 4 点审计、`Sibling Sweep Receipt` 见 [reviewer.md](references/roles/reviewer.md) 与 [fixer.md](references/roles/fixer.md)。
 - 未命中闭集项直接 `checkpoint.mjs defer add` 暂存；全部子票合入与 `P` 场景核销后用 `defer list` + `defer resolve` 闭环，经用户裁决后再关父票。
 - 移交 `/retro` 按 **Retro-to-Guard** 三类分诊：① 同类机械违规复发 `≥2` 波/票 → 沉淀为目标仓 1 秒确定性守卫；② 纯判断类 → 归 Reviewer 标准文档；③ 过时散文 → 删减。
+- 收官后可按需使用 `/jsk-tidy-workspace` 盘点并清理已合入的 worktree 与临时栈。
 
 ## 4. 上下文恢复与非阻塞暂存机制
 

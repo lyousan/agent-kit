@@ -20,6 +20,8 @@ PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首
 收官与复盘沉淀     Spec 收官整理暂存非阻塞项（决定丢弃/沉淀/低优先级清单票）→ Matt /retro + insighter-for-orca
                   ├─ 通用、可机械化、确定性的经验 → 持续迭代回 jsk
                   └─ 特定、领域内的经验           → 沉淀到项目内（AGENTS.md / docs/agents/）
+   ↓
+按需清理工作区     /jsk-tidy-workspace（只读盘点 worktree、Docker 临时栈与大目录，分级确认后清理）
 ```
 
 ## Kickstart 工具链
@@ -32,7 +34,7 @@ PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首
 | 工程方法论 | **Matt skills**（`npx skills@latest add mattpocock/skills`） | `setup-matt-pocock-skills`、`grill-me`、`tdd`、`codebase-design`、`diagnosing-bugs`、`retro` 等 |
 | 防膨胀纪律 | **Ponytail** | 审视需求、设计与实现，砍掉多余复杂度 |
 | 效率与复盘 | **rtk** / **codegraph** / **MCP** / **insighter-for-orca** | 压缩输出、代码图谱探索、文档检索与 Orca 会话复盘 |
-| 实战增强层 | **jsk（本仓库）**（`npx skills@latest add lyousan/agent-kit`） | `/jsk-spec`、`/jsk-workflow-orca`、`/jsk-pr` 与确定性小脚本 |
+| 实战增强层 | **jsk（本仓库）**（`npx skills@latest add lyousan/agent-kit`） | `/jsk-spec`、`/jsk-workflow-orca`、`/jsk-pr`、`/jsk-tidy-workspace` 与确定性小脚本 |
 
 ## 本仓库内容
 
@@ -47,11 +49,15 @@ skills/
 │   └── scripts/
 │       ├── checkpoint.mjs               # 零依赖脚本：单次 1-call 恢复快照/活跃 Wave 行、自动 bind 与 defer resolve 闭环
 │       └── hook.mjs                     # 零依赖脚本：共享 common-dir 会话绑定、游标恢复、Coordinator 硬护栏、handoff 自动交接与 doctor 自检
-└── jsk-pr/
-    ├── SKILL.md                         # 二次封装 Matt pr：纯交付边界、变更分布、证据折叠与 merge-gate 门禁
-    └── scripts/
-        ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
-        └── merge-gate.mjs               # 零依赖脚本：合并门禁与 --watch 阻塞盯梢（零 base 漂移、双父合并树、全检查绿灯）
+├── jsk-pr/
+│   ├── SKILL.md                         # 二次封装 Matt pr：纯交付边界、变更分布、证据折叠与 merge-gate 门禁
+│   └── scripts/
+│       ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
+│       └── merge-gate.mjs               # 零依赖脚本：合并门禁与 --watch 阻塞盯梢（零 base 漂移、双父合并树、全检查绿灯）
+└── jsk-tidy-workspace/
+    ├── SKILL.md                         # 工作区分级清理与验收
+    ├── references/machine-disk-macos.md # macOS 整机磁盘专项巡检
+    └── scripts/audit-workspace.mjs      # 零依赖只读盘点 worktree、Docker 与临时目录
 ```
 
 ## 安装与验证
