@@ -23,7 +23,7 @@ disable-model-invocation: true
 - [coordinator.md](references/roles/coordinator.md) · [implementer.md](references/roles/implementer.md) · [reviewer.md](references/roles/reviewer.md) · [fixer.md](references/roles/fixer.md)
 - 多分支写入、DB 加外部副作用或跨票并行对接时，派工前参考 [pre-design.md](references/pre-design.md)。
 
-派工前用 `orca agent installed --json` 核对执行端，默认省略 `--model`，指定前用 `orca agent models <agent> --json` 核验。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
+派工前用 `orca agent installed --json` 核对执行端，首次派工默认省略 `--model`（Implementer / Fixer 交接或返修按 [Coordinator 指引](references/roles/coordinator.md) 默认沿用原 `--agent` 与 `model` / `effort`），显式指定模型前用 `orca agent models --agent <agent> --json` 核验。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
 - Orca worktree 初始化优先从主 worktree 离线复用已校验的 `.agents/skills/*`，缺失时再回退 `npx skills install --frozen-lockfile`。
 - 查编排用法走 `orca skills get orchestration`；盯 CI 优先项目单命令阻塞器或 `merge-gate.mjs --watch`。
 
