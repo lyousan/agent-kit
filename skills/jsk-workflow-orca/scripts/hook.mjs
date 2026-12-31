@@ -205,7 +205,7 @@ function transcriptUsage(path, agy) {
     const stat = statSync(path)
     if (!stat.isFile()) return {}
     bytes = stat.size
-    const tail = Buffer.alloc(Math.min(bytes, 32 * 1024))
+    const tail = Buffer.alloc(Math.min(bytes, 256 * 1024))
     const fd = openSync(path, 'r')
     let length
     try {
@@ -244,12 +244,37 @@ function handoffTrigger({ tokens, window, bytes }, agy) {
     return limit > 0 && bytes >= limit ? `transcript=${bytes}B >= ${limit}B` : null
   }
   const limit = threshold('JSK_HARD_HANDOFF_TOKENS', 150_000)
-  if (limit > 0 && tokens >= limit) return `tokens=${tokens} >= ${limit}`
+  if (limit === 0) return null
+  if (tokens >= limit) return `tokens=${tokens} >= ${limit}`
   if (Number.isSafeInteger(window) && window > 0 && tokens * 100 >= window * 55) return `tokens=${tokens}/${window} >= 55%`
   return null
 }
 
-function buildMessage(mode, bound, branch) {
+function softTrigger({ tokens, bytes }, agy) {
+  if (tokens !== undefined) {
+    const limit = threshold('JSK_SOFT_WARN_TOKENS', 120_000)
+    return limit > 0 && tokens >= limit ? `tokens=${tokens} >= ${limit}` : null
+  }
+  if (!agy) return null
+  const limit = threshold('JSK_SOFT_WARN_BYTES', 250_000)
+  return limit > 0 && bytes >= limit ? `transcript=${bytes}B >= ${limit}B` : null
+}
+
+function evaluateWorkerWatermark(usage, agy, meta, { cwd, sessionId, dryRun }) {
+  const wrap = handoffTrigger(usage, agy)
+  if (wrap) {
+    if (!dryRun && meta?.wrapWarned === true) return null
+    if (!dryRun && cwd && sessionId) writeMeta(cwd, sessionId, { ...meta, softWarned: true, wrapWarned: true })
+    return { mode: 'worker-wrap', trigger: wrap }
+  }
+  if (!dryRun && meta?.softWarned === true) return null
+  const soft = softTrigger(usage, agy)
+  if (!soft) return null
+  if (!dryRun && cwd && sessionId) writeMeta(cwd, sessionId, { ...meta, softWarned: true })
+  return { mode: 'worker-soft', trigger: soft }
+}
+
+function buildMessage(mode, bound, branch, trigger = null) {
   const scope = [bound && `任务 ${bound}`, branch && `(${branch})`].filter(Boolean).join(' ')
   if (mode === 'pre') {
     const banner = 'jsk · 会话即将压缩' + (scope ? ` · ${scope}` : '')
@@ -260,7 +285,19 @@ function buildMessage(mode, bound, branch) {
   }
   if (mode === 'softwarn') {
     const banner = 'jsk · 上下文接近压缩水位' + (scope ? ` · ${scope}` : '')
-    const text = `transcript 已达软水位阈值。建议立即：1) 用 checkpoint.mjs 同步 ${bound} 执行快照与当前 Wave 行；2) 在自动压缩前于当前收口点用 hook.mjs handoff 自动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_BYTES=0 可关闭）。`
+    const triggerNote = trigger ? `（${trigger}）` : ''
+    const targetScope = bound ? `${bound} ` : ''
+    const text = `上下文已达软水位阈值${triggerNote}。建议立即：1) 用 checkpoint.mjs 同步 ${targetScope}执行快照与当前 Wave 行；2) 在自动压缩前于当前收口点用 hook.mjs handoff 自动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_TOKENS=0 / JSK_SOFT_WARN_BYTES=0 可关闭）。`
+    return { banner, text }
+  }
+  if (mode === 'worker-wrap') {
+    const banner = `jsk · 上下文逼近压缩区（${trigger}）`
+    const text = '请立即停止新排错与扩面改动：1) 保留干净现场（必要时做阶段性 commit）；2) 记录已验/未验命令与当前卡点；3) 若为受托子任务，在回执首行标注 HANDOFF_NEEDED 并尽早交回换新 Fixer 接力，普通会话建议整理现状后开新会话（单会话仅提醒一次，设 JSK_HARD_HANDOFF_TOKENS=0 可关闭）。'
+    return { banner, text }
+  }
+  if (mode === 'worker-soft') {
+    const banner = `jsk · 上下文已达软水位（${trigger}）`
+    const text = '请停止宽范围探索与大文件整读，优先收敛当前改动并完成定向验证（单会话仅提醒一次，设 JSK_SOFT_WARN_TOKENS=0 可关闭）。'
     return { banner, text }
   }
   const banner = 'jsk · 会话已压缩或续接' + (scope ? ` · ${scope}` : '')
@@ -386,8 +423,26 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   const agy = Boolean(event?.hookEventName)
   const eventName = agy ? event.hookEventName : event?.hook_event_name
   if (eventName !== 'PreToolUse') return null
+  if (!isCoordinatorSession(meta)) {
+    if (agy || !event.transcript_path || (!dryRun && meta?.softWarned === true && meta?.wrapWarned === true)) return {}
+    const usage = transcriptUsage(event.transcript_path, false)
+    if (usage.tokens === undefined) return {}
+    const hit = evaluateWorkerWatermark(usage, false, meta, { cwd, sessionId, dryRun })
+    if (!hit) return {}
+    const toolName = String(event?.tool_name || event?.toolName || '')
+    if (!dryRun) {
+      recordLastFire(cwd || process.cwd(), {
+        client: 'codex',
+        event: 'PreToolUse',
+        tool: toolName,
+        bound: bound || null,
+        injected: true
+      })
+    }
+    const { banner, text } = buildMessage(hit.mode, bound, null, hit.trigger)
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: `${banner}\n${text}` } }
+  }
   if (process.env.JSK_COORDINATOR_GUARD === '0') return {}
-  if (!isCoordinatorSession(meta)) return {}
 
   const toolName = String(agy ? (event?.toolCall?.name || '') : (event?.tool_name || event?.toolName || ''))
   const toolArgs = agy ? (event?.toolCall?.args || {}) : (event?.tool_input || event?.toolInput || {})
@@ -455,6 +510,7 @@ export function reminder(event, { dryRun = false } = {}) {
   }
 
   let mode = null
+  let watermarkTrigger = null
   let isCompaction = false
   if (agy) {
     if (eventName === 'SessionStart') {
@@ -480,16 +536,23 @@ export function reminder(event, { dryRun = false } = {}) {
         }
         mode = 'post'
         isCompaction = true
-      } else if (bound && event.transcriptPath) {
-        const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
-        if (warnBytes > 0 && (dryRun || meta.softWarned !== true)) {
-          let size = 0
-          try {
-            size = statSync(event.transcriptPath).size
-          } catch {}
-          if (size >= warnBytes) {
-            if (!dryRun && cwd && validSessionId) writeMeta(cwd, validSessionId, { ...meta, softWarned: true })
-            mode = 'softwarn'
+      } else if (event.transcriptPath) {
+        if (bound || isCoordinatorSession(meta)) {
+          if (dryRun || meta.softWarned !== true) {
+            const usage = transcriptUsage(event.transcriptPath, true)
+            const soft = softTrigger(usage, true)
+            if (soft) {
+              if (!dryRun && cwd && validSessionId) writeMeta(cwd, validSessionId, { ...meta, softWarned: true })
+              mode = 'softwarn'
+              watermarkTrigger = soft
+            }
+          }
+        } else if (dryRun || meta.softWarned !== true || meta.wrapWarned !== true) {
+          const usage = transcriptUsage(event.transcriptPath, true)
+          const hit = evaluateWorkerWatermark(usage, true, meta, { cwd, sessionId: validSessionId, dryRun })
+          if (hit) {
+            mode = hit.mode
+            watermarkTrigger = hit.trigger
           }
         }
       }
@@ -519,8 +582,8 @@ export function reminder(event, { dryRun = false } = {}) {
   let banner
   let text
   if (mode) {
-    const branch = cwd ? git(cwd, 'branch', '--show-current') : null
-    ;({ banner, text } = buildMessage(mode, bound, branch))
+    const branch = cwd && mode !== 'worker-soft' && mode !== 'worker-wrap' ? git(cwd, 'branch', '--show-current') : null
+    ;({ banner, text } = buildMessage(mode, bound, branch, watermarkTrigger))
     if (drift) text = `${text}\n${drift}`
   } else {
     banner = 'jsk · 技能漂移提醒'
@@ -649,7 +712,9 @@ function runDoctor(cwd) {
   const sessionId = envSessionId(process.env, { doctor: true })
   const { role } = readMeta(baseDir, sessionId)
   const bound = sessionId ? readBound(baseDir, sessionId) : null
+  const softTokens = threshold('JSK_SOFT_WARN_TOKENS', 120_000)
   const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
+  const hardTokens = threshold('JSK_HARD_HANDOFF_TOKENS', 150_000)
 
   const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
   const globalCodexFile = join(codexHome, 'hooks.json')
@@ -697,8 +762,8 @@ function runDoctor(cwd) {
     `当前会话 ID: ${sessionId || '(未检测到环境变量)'}`,
     `绑定票号: ${bound || '(未绑定)'}`,
     `绑定角色 (role): ${role || '(未绑定)'}${process.env.JSK_ROLE ? ` · JSK_ROLE=${process.env.JSK_ROLE}` : ''}`,
-    `Codex 软水位 (JSK_SOFT_WARN_TOKENS): ${threshold('JSK_SOFT_WARN_TOKENS', 120_000)} tokens`,
-    `Agy 软水位 (JSK_SOFT_WARN_BYTES): ${warnBytes > 0 ? `${warnBytes} bytes` : '已关闭 (0)'}`,
+    `软水位 (JSK_SOFT_WARN_TOKENS): ${softTokens > 0 ? `${softTokens} tokens` : '已关闭 (0)'}（缺 token 时 AGY 字节兜底 JSK_SOFT_WARN_BYTES=${warnBytes > 0 ? `${warnBytes} bytes` : '0'}）`,
+    `高水位 / 硬交接 (JSK_HARD_HANDOFF_TOKENS): ${hardTokens > 0 ? `${hardTokens} tokens / 55%` : '已关闭 (0)'}`,
     `技能锁一致性 (skills-lock.json): ${lockStatus}`,
     'Hook 挂载检查:',
     `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexSession, globalCodexPreTool)}`,

@@ -59,8 +59,8 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 **[会话 Hook](scripts/hook.mjs)** 跨 worktree 共享 `<git-common-dir>/jsk-sessions`。Agy 的 `bind`、`unbind`、`handoff` 须用内置 `run_command`，MCP `run_checks` 可能缺失会话 ID。
 
-- Agy 在 `SessionStart` 检查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增的 `step_index` 恢复。已绑定会话软提醒默认 `JSK_SOFT_WARN_BYTES=250000`。Codex Coordinator 经 `PreToolUse` 放行并提醒（`JSK_SOFT_WARN_TOKENS=120000`）。每会话一次，设对应阈值为 `0` 关闭。
-- `--role coordinator` 或 `JSK_ROLE=coordinator` 启用硬护栏，拦截重型构建、轮询和文件写入（仅放行仓外 `/tmp/`、`/chat-scratch/`）。压缩后或达到 `JSK_HARD_HANDOFF_TOKENS=150000` 或窗口 55% 时禁新派工。尾部缺 token 才按字节兜底（Codex 1,500,000，Agy 500,000）。临时关闭用 `JSK_COORDINATOR_GUARD=0`。
+- Agy 在 `SessionStart` 检查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增的 `step_index` 恢复。AGY `PreInvocation` 与 Codex `PreToolUse` 水位检测均优先按真实 token 触发：Coordinator / 已绑定会话走 `JSK_SOFT_WARN_TOKENS=120000` 软提醒 + `JSK_HARD_HANDOFF_TOKENS=150000`（或窗口 55%）硬禁派工；非 Coordinator（Implementer/Fixer 等）走 `120k` 收敛 + `150k/55%` 非阻塞收口提醒（每档每会话一次，设对应阈值为 `0` 可关闭；尾部缺 token 时 AGY 仍以 `JSK_SOFT_WARN_BYTES=250000` / `JSK_HARD_HANDOFF_BYTES=500000` 字节兜底，Codex Coordinator 硬禁派工以 `1500000` 字节兜底）。
+- `--role coordinator` 或 `JSK_ROLE=coordinator` 启用硬护栏，拦截重型构建、轮询和文件写入（仅放行仓外 `/tmp/`、`/chat-scratch/`），压缩后或命中硬水位时禁新派工；临时关闭用 `JSK_COORDINATOR_GUARD=0`。
 - `handoff` 聚焦同端新会话、更新双标签与卡片、记录 `handedOffTo` 防重并解绑。`doctor` 核对角色、授权、matcher、技能锁与最近触发。测试设 `JSK_HOOK_NO_RECORD=1` 跳过 `last-fire-<client>.json` 与 meta 写入。
 
 ```sh

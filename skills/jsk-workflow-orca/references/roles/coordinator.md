@@ -21,8 +21,7 @@
 ## 裁决与水位探测
 
 - 按 [reviewer.md](reviewer.md) `Must fix` 三项闭集裁决，恢复后无主路径反例绝不升级；首轮暴露需提前建下游状态机时先裁决是否收窄为 fail-fast。
-- 返修前用 `insight_run` 核对 `coordinatorLink` 与目标 Worker 水位，绑定不明时用当前会话 ID 查 `insight_session_context`，区分 SSE 抖动与 TDD 红灯。
-- 命中 `compactionCount >= 1` / `usedPct >= 60%` / `currentContextUsed >= 180k` / `consecutiveToolErrorMax >= 3` / `followUp` 满 2 轮或 ≥3 阻塞/跨多文件，直接新开干净 [Fixer](fixer.md)（标 `"role":"fixer"`、递增 `round`、`--deps <review_task_id>`）。
+- 审查驳回（`REQUEST_CHANGES`）或收到 Worker `HANDOFF_NEEDED` 回执，一律复用同票干净 Worktree 新开干净 [Fixer](fixer.md)（标 `"role":"fixer"`、递增 `round`、`--deps <review_task_id>`），不再向已完工 Implementer 走 `followUp` 返修（`orca orchestration send` 仅用于回答 `ask` 或运行中纠偏）；`insight_run` / `insight_session_context` 仅按需用于排障或核对 Coordinator 绑定。
 - **Round 2 Ponytail**：同票连续两轮 `REQUEST_CHANGES` 未收敛或同根问题满两轮，停派升级，选项必须包含「砍掉或延后非阻塞子功能」及验收影响，禁止反复索要「确认」。
 - 决策或熔断升级时，优先以「阻塞证据、选项与代价、建议、待裁决项」结束回合，避免长时间阻塞 `ask_question`。
 - 上轮已过且零生产代码的机械 CI 失败，核对 diff 与红绿证据后可轻量核销。
