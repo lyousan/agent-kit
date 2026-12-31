@@ -19,10 +19,23 @@ function detectRepo(cwd, explicit) {
     if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i.test(explicit)) throw new Error(`无效仓库名: ${explicit}`)
     return explicit
   }
-  const res = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' })
-  const repo = res.status === 0 && repoFromUrl(res.stdout)
-  if (!repo) throw new Error('无法从 origin 推断 GitHub 仓库，请传入 --repo owner/repo')
-  return repo
+  const origin = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' })
+  const fromOrigin = origin.status === 0 && repoFromUrl(origin.stdout)
+  if (fromOrigin) return fromOrigin
+
+  const list = spawnSync('git', ['remote', '-v'], { cwd, encoding: 'utf8' })
+  if (list.status === 0) {
+    let pushFallback = null
+    for (const line of list.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^\S+\s+(\S+)(?:\s+\((fetch|push)\))?$/)
+      const repo = m && repoFromUrl(m[1])
+      if (!repo) continue
+      if (m[2] !== 'push') return repo
+      if (!pushFallback) pushFallback = repo
+    }
+    if (pushFallback) return pushFallback
+  }
+  throw new Error('无法从 git remote 推断 GitHub 仓库，请传入 --repo owner/repo')
 }
 
 function git(cwd, ...args) {
@@ -293,7 +306,7 @@ async function main() {
     console.log([
       'merge-gate.mjs <pr-number> [--repo owner/repo] [--root DIR] [--remote-only] [--require-check NAME]... [--watch] [--interval SEC] [--timeout SEC] [--json]',
       '  校验 PR 开放非草稿、本地工作树对齐、零 base.sha 漂移、精确双父合并树及全检查绿灯无在途。',
-      '  --repo owner/repo     显式指定 GitHub 仓库（默认从 origin 推断）',
+      '  --repo owner/repo     显式指定 GitHub 仓库（默认优先 origin，再查 git remote -v）',
       '  --root DIR            本地仓库目录（默认 cwd）',
       '  --remote-only         跳过本地 dirty 与 HEAD 对齐检查',
       '  --require-check NAME  必选检查名（可重复传入，须精确为 success，不可 skipped/neutral）',

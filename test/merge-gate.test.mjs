@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { classifyWatchState, dedupeCheckRuns, dedupeStatuses, evaluateMergeGate } from '../skills/jsk-pr/scripts/merge-gate.mjs'
@@ -12,6 +14,24 @@ const BASE = '1111111111111111111111111111111111111111'
 const HEAD = '2222222222222222222222222222222222222222'
 const MERGE = '3333333333333333333333333333333333333333'
 const TREE = '4444444444444444444444444444444444444444'
+
+test('merge-gate discovers a GitHub remote without origin and prefers a GitHub origin', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'jsk-merge-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+  }
+  git('init')
+  git('remote', 'add', 'github', 'git@github.com:org/project.git')
+  writeFileSync(join(cwd, 'gh'), '#!/bin/sh\necho "$2" >&2\nexit 1\n', { mode: 0o755 })
+  const firstRequest = () => spawnSync(process.execPath, [script, '42', '--remote-only'], {
+    cwd, encoding: 'utf8', env: { ...process.env, PATH: cwd + ':' + process.env.PATH }
+  }).stderr
+  assert.match(firstRequest(), /repos\/org\/project\/pulls\/42/)
+  git('remote', 'add', 'origin', 'https://github.com/org/primary.git')
+  assert.match(firstRequest(), /repos\/org\/primary\/pulls\/42/)
+})
 
 function makeSnapshot(overrides = {}) {
   return {

@@ -73,7 +73,7 @@ function markerSet(repo) {
   }
 }
 
-function gh(path, { method = 'GET', body, paginate = false } = {}) {
+function gh(path, { method = 'GET', body, paginate = false, http1 = false } = {}) {
   const args = ['api', path, '--method', method]
   if (paginate) args.push('--paginate', '--slurp')
   const input = body === undefined ? undefined : JSON.stringify({ body })
@@ -81,7 +81,9 @@ function gh(path, { method = 'GET', body, paginate = false } = {}) {
   const delays = method === 'GET' ? [500, 1500] : []
 
   for (let i = 0; ; i++) {
-    const env = i > 0 && !process.env.GODEBUG ? { ...process.env, GODEBUG: 'http2client=0' } : undefined
+    const env = http1 || (i > 0 && !process.env.GODEBUG)
+      ? { ...process.env, GODEBUG: [process.env.GODEBUG, 'http2client=0'].filter(Boolean).join(',') }
+      : undefined
     const res = spawnSync('gh', args, { input, encoding: 'utf8', env, timeout: 60000, maxBuffer: 16 * 1024 * 1024 })
     if (res.status === 0) {
       const parsed = JSON.parse(res.stdout)
@@ -142,18 +144,20 @@ function writeVerified(repo, issue, expected, body, reader, { createAllowed = tr
     ? `repos/${repo}/issues/comments/${before.comment.id}`
     : `repos/${repo}/issues/${issue}/comments`
   const method = before.comment ? 'PATCH' : 'POST'
-  let writeErr = null
-  try {
-    gh(path, { method, body: normalized })
-  } catch (err) {
-    writeErr = err
-    console.error(`写入响应异常，正在回读核实: ${err.message}`)
-  }
-  const after = reader()
-  if (!after.comment || normalizeBody(after.comment.body) !== normalized) {
+  for (let attempt = 0; ; attempt++) {
+    let writeErr
+    try {
+      gh(path, { method, body: normalized, http1: attempt > 0 })
+    } catch (err) {
+      writeErr = err
+      console.error(`写入响应异常，正在回读核实: ${err.message}`)
+    }
+    const after = reader()
+    if (after.comment && normalizeBody(after.comment.body) === normalized) return after
+    if (attempt === 0 && method === 'PATCH' && writeErr && TRANSIENT_RE.test(writeErr.message) &&
+        after.revision === before.revision) continue
     throw new Error(`回读不一致，请先重读核对现场，禁止盲目重发${writeErr ? `（${writeErr.message}）` : ''}`)
   }
-  return after
 }
 
 export function parseSnapshotFields(body) {

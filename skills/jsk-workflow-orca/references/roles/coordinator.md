@@ -13,14 +13,16 @@
 
 ## 交接、Worktree 与联验
 
-- Coordinator 主动交接走 `checkpoint.mjs` 同步快照 → `hook.mjs handoff --label 'W<波次>' --note '<状态与下一步>' [--rev REV]`（仅在用户显式指定非默认模型时加 `--model`/`--effort`；拉起失败仅按提示带 `--retry-launch <opId>` 重试，切勿裸重开；成功后立刻结束回合）。接棒会话首步依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（如续接原 Run）与 `hook.mjs bind '#<票号>' --role coordinator`。
+- Agy 用内置 `run_command` 执行 `hook.mjs bind / unbind / handoff`。交接按主技能执行，附 `--label 'W<波次>' --note '<状态与下一步>' [--rev REV]`。仅用户指定模型时核验后传 `--model` / `--effort`。拉起失败按提示带 `--retry-launch <opId>` 重试。
 - Scout、Fixer 派工单附精确 `file:start-end` 与 1 条已跑通的本地验证命令；核心文件 >800 行或跨模块先派只读 Scout，交付 ≤1.5k token 上下文包（行号、签名、调用方、验证命令与符号检索方式）。
 - 1 票 1 Worktree：Fixer 换会话复用同票干净树，禁单树串行拆 3 个及以上冷启动 Fixer；Reviewer 不建常驻树；合波后清理已合入或废弃干净旧树并 `git worktree prune`。
-- 重型联验等并行分支全部整合后再派验证 Worker；启动前用 `gh pr list --state open` 核对同基线 PR，按合入顺序同步基线再跑。
+- 先做低成本独审。独审通过、并行分支整合后，用 `gh pr list --state open` 核对同基线 PR，按合入顺序同步基线再派全栈或浏览器联验。禁止与 5 分钟 Codex 独审并跑。
 
 ## 裁决与水位探测
 
 - 按 [reviewer.md](reviewer.md) `Must fix` 三项闭集裁决，恢复后无主路径反例绝不升级；首轮暴露需提前建下游状态机时先裁决是否收窄为 fail-fast。
-- 返修派工前用 `orca-insighter`（`insight_run` / `insight_session_context` 或 CLI）同时核查 `coordinatorLink` 与目标 Worker 水位（区分 SSE 抖动与 TDD 红灯）。
+- 返修前用 `insight_run` 核对 `coordinatorLink` 与目标 Worker 水位，绑定不明时用当前会话 ID 查 `insight_session_context`，区分 SSE 抖动与 TDD 红灯。
 - 命中 `compactionCount >= 1` / `usedPct >= 60%` / `currentContextUsed >= 180k` / `consecutiveToolErrorMax >= 3` / `followUp` 满 2 轮或 ≥3 阻塞/跨多文件，直接新开干净 [Fixer](fixer.md)（标 `"role":"fixer"`、递增 `round`、`--deps <review_task_id>`）。
-- 同根问题满 2 轮停派报用户；上轮已过且零生产代码的机械 CI 失败，核对 diff 与红绿证据后可轻量核销。
+- **Round 2 Ponytail**：同票连续两轮 `REQUEST_CHANGES` 未收敛或同根问题满两轮，停派升级，选项必须包含「砍掉或延后非阻塞子功能」及验收影响，禁止反复索要「确认」。
+- 决策或熔断升级时，优先以「阻塞证据、选项与代价、建议、待裁决项」结束回合，避免长时间阻塞 `ask_question`。
+- 上轮已过且零生产代码的机械 CI 失败，核对 diff 与红绿证据后可轻量核销。

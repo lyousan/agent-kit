@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const DEFAULT_SOFT_WARN_BYTES = 250_000
+const HOOK_PATH = fileURLToPath(import.meta.url)
 const SKILL_LOCK_IGNORED_RE = /(^|[/\\])(?:metadata\.json|\.git|__pycache__|__pypackages__)(?:[/\\]|$)/
 
 function git(cwd, ...args) {
@@ -44,7 +44,12 @@ function writeAtomic(file, content) {
   renameSync(tmp, file)
 }
 
-function envSessionId(env = process.env) {
+function envSessionId(env = process.env, { doctor = false } = {}) {
+  if (env.ORCA_ACP_DIRECT_MCP_AGENT === 'antigravity') {
+    if (env.ANTIGRAVITY_CONVERSATION_ID) return env.ANTIGRAVITY_CONVERSATION_ID
+    if (doctor) return null
+    throw new Error('Agy MCP 缺少 ANTIGRAVITY_CONVERSATION_ID，请用内置 run_command 执行 bind / unbind / handoff，勿用 MCP run_checks。')
+  }
   return env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.ANTIGRAVITY_CONVERSATION_ID ||
     env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null
 }
@@ -69,7 +74,7 @@ export function unbindTarget(cwd, sessionId = envSessionId()) {
   const file = pointerPath(cwd, sessionId)
   rmSync(file, { force: true })
   const meta = readMeta(cwd, sessionId)
-  if ('role' in meta || 'compactionCount' in meta) {
+  if (process.env.JSK_HOOK_NO_RECORD !== '1' && ('role' in meta || 'compactionCount' in meta)) {
     const { role: _role, compactionCount: _compactionCount, ...rest } = meta
     if (Object.keys(rest).length) writeMeta(cwd, sessionId, rest)
     else rmSync(metaPath(cwd, sessionId), { force: true })
@@ -96,13 +101,14 @@ function readMeta(cwd, sessionId) {
 }
 
 function writeMeta(cwd, sessionId, meta) {
-  if (!cwd || !sessionId) return
+  if (!cwd || !sessionId || process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
     writeAtomic(metaPath(cwd, sessionId), JSON.stringify(meta) + '\n')
   } catch {}
 }
 
 function recordLastFire(cwd, entry) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
     writeAtomic(lastFirePath(cwd || process.cwd(), entry.client || 'unknown'), JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n')
   } catch {}
@@ -187,12 +193,60 @@ export function latestCheckpointStep(transcriptPath) {
   return maxStep
 }
 
-function softWarnThreshold() {
-  const raw = process.env.JSK_SOFT_WARN_BYTES
-  if (raw === undefined || raw.trim() === '') return DEFAULT_SOFT_WARN_BYTES
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return DEFAULT_SOFT_WARN_BYTES
-  return n <= 0 ? 0 : Math.floor(n)
+function threshold(name, fallback) {
+  const value = Number(process.env[name]?.trim() || fallback)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+}
+
+function transcriptUsage(path, agy) {
+  if (!path) return {}
+  let bytes
+  try {
+    const stat = statSync(path)
+    if (!stat.isFile()) return {}
+    bytes = stat.size
+    const tail = Buffer.alloc(Math.min(bytes, 32 * 1024))
+    const fd = openSync(path, 'r')
+    let length
+    try {
+      length = readSync(fd, tail, 0, tail.length, bytes - tail.length)
+    } finally {
+      closeSync(fd)
+    }
+    for (const line of tail.toString('utf8', 0, length).split('\n').reverse()) {
+      if (!line.includes(agy ? 'PLANNER_RESPONSE' : 'token_count')) continue
+      let record
+      try {
+        record = JSON.parse(line)
+      } catch {
+        continue // The tail may start or end mid-record.
+      }
+      if (agy) {
+        if (record.type !== 'PLANNER_RESPONSE') continue
+        const { input_tokens, cache_read_tokens = 0 } = record
+        if (Number.isSafeInteger(input_tokens) && input_tokens >= 0 &&
+            Number.isSafeInteger(cache_read_tokens) && cache_read_tokens >= 0) {
+          return { tokens: input_tokens + cache_read_tokens }
+        }
+      } else if (record.type === 'event_msg' && record.payload?.type === 'token_count') {
+        const info = record.payload.info
+        const tokens = info?.last_token_usage?.input_tokens
+        if (Number.isSafeInteger(tokens) && tokens >= 0) return { tokens, window: info.model_context_window }
+      }
+    }
+  } catch {}
+  return { bytes }
+}
+
+function handoffTrigger({ tokens, window, bytes }, agy) {
+  if (tokens === undefined) {
+    const limit = threshold('JSK_HARD_HANDOFF_BYTES', agy ? 500_000 : 1_500_000)
+    return limit > 0 && bytes >= limit ? `transcript=${bytes}B >= ${limit}B` : null
+  }
+  const limit = threshold('JSK_HARD_HANDOFF_TOKENS', 150_000)
+  if (limit > 0 && tokens >= limit) return `tokens=${tokens} >= ${limit}`
+  if (Number.isSafeInteger(window) && window > 0 && tokens * 100 >= window * 55) return `tokens=${tokens}/${window} >= 55%`
+  return null
 }
 
 function buildMessage(mode, bound, branch) {
@@ -232,21 +286,21 @@ const HEAVY_BUILD_RE = new RegExp(
   `)`
 )
 const POLL_LOOP_RE = new RegExp(
-  `${CMD_PREFIX}(?:sleep\\s+\\d+|while\\s+true\\b[\\s\\S]*\\b(?:orca|gh\\s+(?:run|pr))\\b)`
+  `${CMD_PREFIX}(?:sleep\\s+\\d+|orca\\s+orchestration\\s+(?:worker-read|worker-show|inbox)${CMD_SUFFIX}|while\\s+true\\b[\\s\\S]*\\b(?:orca|gh\\s+(?:run|pr))\\b)`
 )
 const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
-const DEFAULT_HARD_HANDOFF_BYTES = 500_000
 
 function isCoordinatorSession(meta) {
   return meta?.role === 'coordinator' || process.env.JSK_ROLE === 'coordinator'
 }
 
-function hardHandoffThreshold() {
-  const raw = process.env.JSK_HARD_HANDOFF_BYTES
-  if (raw === undefined || raw.trim() === '') return DEFAULT_HARD_HANDOFF_BYTES
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return DEFAULT_HARD_HANDOFF_BYTES
-  return n <= 0 ? 0 : Math.floor(n)
+// Keep shell -c payloads executable while masking quoted arguments such as rg patterns.
+function maskLiterals(command) {
+  return command.replace(/(\b(?:ba|z)?sh\s+-\w*c\s+)?('[^']*'|"(?:\\.|[^"\\])*")/g, (_, shell, quoted) => {
+    if (!shell) return '_'
+    const payload = quoted.slice(1, -1)
+    return shell + maskLiterals(quoted.startsWith('"') ? payload.replace(/\\"/g, '"') : payload)
+  })
 }
 
 function extractCommandText(toolArgs) {
@@ -337,15 +391,16 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
 
   const toolName = String(agy ? (event?.toolCall?.name || '') : (event?.tool_name || event?.toolName || ''))
   const toolArgs = agy ? (event?.toolCall?.args || {}) : (event?.tool_input || event?.toolInput || {})
-  const cmdText = extractCommandText(toolArgs)
+  const rawCommand = extractCommandText(toolArgs)
+  const cmdText = maskLiterals(rawCommand)
   const scope = bound ? `（当前绑定 ${bound}）` : ''
   let reason = null
 
-  if (toolName === 'write_stdin' || ((SHELL_TOOLS.has(toolName) || cmdText) && POLL_LOOP_RE.test(cmdText))) {
-    reason = `Coordinator 硬护栏${scope}：禁止 sleep / write_stdin / 循环轮询 Worker 或 CI。请结束回合等待 Orca 唤醒，或改用 merge-gate.mjs --watch。`
+  if (toolName === 'write_stdin' || POLL_LOOP_RE.test(cmdText)) {
+    reason = `Coordinator 硬护栏${scope}：禁止 sleep / write_stdin / worker-read / worker-show / inbox 或轮询 CI。请结束回合等待 Orca 唤醒，或改用 merge-gate.mjs --watch。`
   } else if (SHELL_TOOLS.has(toolName) && HEAVY_BUILD_RE.test(cmdText)) {
     reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证命令。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
-  } else if (WRITE_TOOLS.has(toolName) || cmdText.includes('*** Update File:') || cmdText.includes('*** Add File:') || cmdText.includes('*** Delete File:')) {
+  } else if (WRITE_TOOLS.has(toolName) || /\*\*\* (?:Update|Add|Delete) File:/.test(rawCommand)) {
     const targetBase = resolve((typeof toolArgs?.cwd === 'string' && toolArgs.cwd.trim()) || cwd || process.cwd())
     const gitRoot = git(targetBase, 'rev-parse', '--show-toplevel')
     const worktreeRoot = gitRoot ? realPathNearest(gitRoot) : null
@@ -355,19 +410,18 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
     }
   }
 
-  if (!reason && SHELL_TOOLS.has(toolName) && /\borca\s+orchestration\s+worker-start\b/.test(cmdText)) {
+  const dispatch = SHELL_TOOLS.has(toolName) && /\borca\s+orchestration\s+worker-start\b/.test(cmdText)
+  const warnTokens = !agy && meta?.softWarned !== true ? threshold('JSK_SOFT_WARN_TOKENS', 120_000) : 0
+  let additionalContext
+  if (!reason && (dispatch || warnTokens > 0)) {
+    const usage = transcriptUsage(agy ? event.transcriptPath : event.transcript_path, agy)
     const compactions = Number(meta?.compactionCount) || 0
-    const hardBytes = hardHandoffThreshold()
-    let transcriptSize = 0
-    const transcriptPath = agy ? event?.transcriptPath : event?.transcript_path
-    if (hardBytes > 0 && transcriptPath) {
-      try {
-        transcriptSize = statSync(transcriptPath).size
-      } catch {}
-    }
-    if (compactions >= 1 || (hardBytes > 0 && transcriptSize >= hardBytes)) {
-      const trigger = compactions >= 1 ? `compactionCount=${compactions}` : `transcript=${transcriptSize}B >= ${hardBytes}B`
-      reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再执行 hook.mjs handoff 自动交接新会话。`
+    const trigger = compactions >= 1 ? `compactionCount=${compactions}` : handoffTrigger(usage, agy)
+    if (dispatch && trigger) {
+      reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再执行 node "${HOOK_PATH}" handoff 自动交接新会话。`
+    } else if (warnTokens > 0 && usage.tokens >= warnTokens) {
+      additionalContext = `jsk · 上下文已达软水位（${usage.tokens} tokens）${scope}。请用 checkpoint.mjs 同步快照，在收口点执行 hook.mjs handoff。`
+      if (!dryRun) writeMeta(cwd, sessionId, { ...meta, softWarned: true })
     }
   }
 
@@ -377,10 +431,11 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
       event: 'PreToolUse',
       tool: toolName,
       bound: bound || null,
-      injected: Boolean(reason)
+      injected: Boolean(reason || additionalContext)
     })
   }
-  return reason ? preToolDeny(agy, reason) : {}
+  if (reason) return preToolDeny(agy, reason)
+  return additionalContext ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext } } : {}
 }
 
 export function reminder(event, { dryRun = false } = {}) {
@@ -426,7 +481,7 @@ export function reminder(event, { dryRun = false } = {}) {
         mode = 'post'
         isCompaction = true
       } else if (bound && event.transcriptPath) {
-        const warnBytes = softWarnThreshold()
+        const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
         if (warnBytes > 0 && (dryRun || meta.softWarned !== true)) {
           let size = 0
           try {
@@ -484,7 +539,16 @@ const CODEX_EVENT_STATE_KEY = {
   PreToolUse: 'pre_tool_use'
 }
 
-export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart') {
+function checkMatcher(missing, matcher) {
+  try {
+    const pattern = new RegExp(!matcher || matcher === '*' ? '.*' : matcher)
+    for (const tool of missing) {
+      if (pattern.test(tool)) missing.delete(tool)
+    }
+  } catch {} // Invalid matchers cover no tools.
+}
+
+export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart', missing) {
   const stateKey = CODEX_EVENT_STATE_KEY[eventName]
   if (!stateKey) return null
   let hooksCfg
@@ -495,17 +559,20 @@ export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart'
   }
   const groups = hooksCfg?.hooks?.[eventName]
   if (!Array.isArray(groups)) return null
-  const targets = []
+  const targets = new Map()
   for (let mIdx = 0; mIdx < groups.length; mIdx++) {
-    const hooks = groups[mIdx]?.hooks
+    const group = groups[mIdx]
+    if (group?.enabled === false || group?.disabled === true) continue
+    const hooks = group?.hooks
     if (!Array.isArray(hooks)) continue
     for (let hIdx = 0; hIdx < hooks.length; hIdx++) {
+      if (hooks[hIdx]?.enabled === false || hooks[hIdx]?.disabled === true) continue
       if (typeof hooks[hIdx]?.command === 'string' && hooks[hIdx].command.includes('hook.mjs')) {
-        targets.push(`[hooks.state."${hooksFile}:${stateKey}:${mIdx}:${hIdx}"]`)
+        targets.set(`[hooks.state."${hooksFile}:${stateKey}:${mIdx}:${hIdx}"]`, group.matcher)
       }
     }
   }
-  if (!targets.length) return null
+  if (!targets.size) return null
   if (!existsSync(configPath)) return 'unknown'
   let toml
   try {
@@ -518,7 +585,7 @@ export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart'
   for (const raw of toml.split(/\r?\n/)) {
     const line = raw.trim()
     if (line.startsWith('[')) {
-      current = targets.includes(line) ? line : null
+      current = targets.has(line) ? line : null
       if (current && !states.has(current)) states.set(current, null)
       continue
     }
@@ -527,6 +594,11 @@ export function codexHookTrust(configPath, hooksFile, eventName = 'SessionStart'
     if (m) states.set(current, m[1] === 'true')
   }
   if (!states.size) return 'untrusted'
+  if (missing) {
+    for (const [key, enabled] of states) {
+      if (enabled) checkMatcher(missing, targets.get(key))
+    }
+  }
   const vals = [...states.values()]
   if (vals.some(v => v === true)) return 'enabled'
   if (vals.every(v => v === false)) return 'disabled'
@@ -543,7 +615,7 @@ function hasHookCommand(entries) {
   })
 }
 
-function checkHookConfig(file) {
+function checkHookConfig(file, missing) {
   if (!file || !existsSync(file)) return { exists: false, configured: false, events: [], hasPreToolUse: false }
   let parsed
   try {
@@ -556,6 +628,14 @@ function checkHookConfig(file) {
   const events = ['SessionStart', 'PreInvocation', 'PreToolUse'].filter(ev =>
     containers.some(box => hasHookCommand(box[ev]))
   )
+  if (missing) {
+    for (const { PreToolUse } of containers) {
+      if (!Array.isArray(PreToolUse)) continue
+      for (const group of PreToolUse) {
+        if (hasHookCommand([group])) checkMatcher(missing, group.matcher)
+      }
+    }
+  }
   return { exists: true, configured: events.length > 0, events, hasPreToolUse: events.includes('PreToolUse') }
 }
 
@@ -566,9 +646,10 @@ function runDoctor(cwd) {
   const commonDirRaw = git(baseDir, 'rev-parse', '--git-common-dir')
   const isLinkedWorktree = Boolean(gitDirRaw && commonDirRaw && resolve(baseDir, gitDirRaw) !== resolve(baseDir, commonDirRaw))
   const sessionsDir = pointerDir(baseDir)
-  const sessionId = envSessionId()
+  const sessionId = envSessionId(process.env, { doctor: true })
+  const { role } = readMeta(baseDir, sessionId)
   const bound = sessionId ? readBound(baseDir, sessionId) : null
-  const warnBytes = softWarnThreshold()
+  const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
 
   const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
   const globalCodexFile = join(codexHome, 'hooks.json')
@@ -576,11 +657,13 @@ function runDoctor(cwd) {
   const repoCodexFile = gitRoot ? join(gitRoot, '.codex', 'hooks.json') : null
   const repoAgyFile = gitRoot ? join(gitRoot, '.agents', 'hooks.json') : null
   const globalAgyFile = join(homedir(), '.gemini', 'config', 'hooks.json')
+  const missingCodex = new Set(['Bash', 'exec', 'exec_command', 'shell_command', 'write_stdin', 'apply_patch'])
+  const missingAgy = new Set(['run_command', 'edit_file', 'write_file', 'mcp_agy-fast_fast_run_checks', 'mcp_agy-fast_fast_apply_edits'])
   const globalCodexSession = codexHookTrust(codexConfigFile, globalCodexFile, 'SessionStart')
-  const globalCodexPreTool = codexHookTrust(codexConfigFile, globalCodexFile, 'PreToolUse')
+  const globalCodexPreTool = codexHookTrust(codexConfigFile, globalCodexFile, 'PreToolUse', missingCodex)
   const repoCodexSession = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'SessionStart')
-  const repoCodexPreTool = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'PreToolUse')
-  const repoAgy = checkHookConfig(repoAgyFile)
+  const repoCodexPreTool = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'PreToolUse', missingCodex)
+  const repoAgy = checkHookConfig(repoAgyFile, missingAgy)
   const globalAgy = checkHookConfig(globalAgyFile)
   const lockEntry = readSkillLockEntry(baseDir)
   const drift = checkSkillDrift(baseDir, lockEntry)
@@ -600,10 +683,12 @@ function runDoctor(cwd) {
     ].join('; ')
   }
   const preToolIssues = []
-  const codexPreToolTrust = globalCodexPreTool || repoCodexPreTool
+  const codexPreToolTrust = [globalCodexPreTool, repoCodexPreTool].includes('enabled') ? 'enabled' : globalCodexPreTool || repoCodexPreTool
   if (!codexPreToolTrust) preToolIssues.push('Codex 未挂载 PreToolUse')
   else if (codexPreToolTrust !== 'enabled') preToolIssues.push(`Codex PreToolUse 状态为 ${codexPreToolTrust}`)
+  else if (missingCodex.size) preToolIssues.push(`Codex matcher 缺少 ${[...missingCodex].join(', ')}`)
   if (gitRoot && !repoAgy.hasPreToolUse) preToolIssues.push('仓内 .agents/hooks.json 未挂载或未启用 PreToolUse')
+  else if (repoAgy.hasPreToolUse && missingAgy.size) preToolIssues.push(`AGY matcher 缺少 ${[...missingAgy].join(', ')}`)
 
   const lines = [
     `Git root: ${gitRoot || '(非 Git 仓库)'}`,
@@ -611,7 +696,9 @@ function runDoctor(cwd) {
     `Worktree 类型: ${isLinkedWorktree ? 'linked worktree' : (gitRoot ? 'main worktree' : 'non-git')}`,
     `当前会话 ID: ${sessionId || '(未检测到环境变量)'}`,
     `绑定票号: ${bound || '(未绑定)'}`,
-    `软水位阈值 (JSK_SOFT_WARN_BYTES): ${warnBytes > 0 ? `${warnBytes} bytes` : '已关闭 (0)'}`,
+    `绑定角色 (role): ${role || '(未绑定)'}${process.env.JSK_ROLE ? ` · JSK_ROLE=${process.env.JSK_ROLE}` : ''}`,
+    `Codex 软水位 (JSK_SOFT_WARN_TOKENS): ${threshold('JSK_SOFT_WARN_TOKENS', 120_000)} tokens`,
+    `Agy 软水位 (JSK_SOFT_WARN_BYTES): ${warnBytes > 0 ? `${warnBytes} bytes` : '已关闭 (0)'}`,
     `技能锁一致性 (skills-lock.json): ${lockStatus}`,
     'Hook 挂载检查:',
     `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexSession, globalCodexPreTool)}`,

@@ -151,6 +151,32 @@ test('Pi reminds with bound issue and malformed stdin writes per-client last-fir
   assert.ok(unknownLf.error)
 })
 
+test('Agy MCP refuses bind, unbind and handoff without its conversation ID', t => {
+  const cwd = makeTemp(t)
+  const env = { ORCA_ACP_DIRECT_MCP_AGENT: 'antigravity', ORCA_AGENT_SESSION_ID: 'orca-id' }
+  for (const args of [['bind', '#42', '--role', 'coordinator'], ['unbind'], ['handoff', '--dry-run']]) {
+    const result = runHookRaw(undefined, { cwd, args, env })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /ANTIGRAVITY_CONVERSATION_ID.*run_command/)
+  }
+  assert.equal(existsSync(join(cwd, '.jsk')), false)
+  env.ANTIGRAVITY_CONVERSATION_ID = 'agy-id'
+  runHook(undefined, { cwd, args: ['bind', '#42', '--role', 'coordinator'], env })
+  const event = { hookEventName: 'PreToolUse', cwd, conversationId: 'agy-id',
+    toolCall: { name: 'mcp_agy-fast_fast_run_checks', args: { commands: ['node --test'] } } }
+  assert.equal(runHook(event, { cwd }).decision, 'deny')
+})
+
+test('JSK_HOOK_NO_RECORD preserves hook output without recording fire or compaction metadata', t => {
+  const cwd = makeTemp(t)
+  git(cwd, 'init')
+  const env = { JSK_HOOK_NO_RECORD: '1' }
+  const event = { hook_event_name: 'SessionStart', source: 'compact', session_id: 'test', cwd }
+  assert.match(runHook(event, { cwd, env }).hookSpecificOutput.additionalContext, /压缩/)
+  assert.deepEqual(runHook('{', { cwd, env }), {})
+  assert.equal(existsSync(join(cwd, '.git', 'jsk-sessions')), false)
+})
+
 test('linked git worktrees share bind/unbind via git-common-dir', t => {
   const mainDir = makeTemp(t)
   const wtDir = join(makeTemp(t), 'wt-feat')
@@ -227,6 +253,59 @@ test('agy soft watermark warns once only for bound sessions and can be disabled 
   assert.deepEqual(disabled, {})
 })
 
+test('Codex uses the latest tail usage, warns once at 120k and gates dispatch at 150k or 55%', t => {
+  const cwd = makeTemp(t)
+  const transcript_path = join(cwd, 'rollout-test.jsonl')
+  const event = { hook_event_name: 'PreToolUse', session_id: 'coord', cwd, transcript_path, tool_name: 'Bash' }
+  runHook(undefined, { cwd, args: ['bind', '#42', '--role', 'coordinator'], env: { CODEX_THREAD_ID: 'coord' } })
+  const fire = (command, env) => runHook({ ...event, tool_input: { command } }, { cwd, env }).hookSpecificOutput
+  const dispatch = 'orca orchestration worker-start --task t1'
+  const usage = (input_tokens, model_context_window = 900_000) => JSON.stringify({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens }, model_context_window } }
+  })
+  writeFileSync(transcript_path, ['x'.repeat(1_500_000), usage(200_000), usage(119_999), '{"partial"'].join('\n'))
+  assert.equal(fire(dispatch), undefined)
+  writeFileSync(transcript_path, usage(120_000))
+  assert.equal(fire('git status', { JSK_SOFT_WARN_TOKENS: '0' }), undefined)
+  const warn = fire('git status')
+  assert.equal(warn.hookEventName, 'PreToolUse')
+  assert.match(warn.additionalContext, /软水位/)
+  assert.notEqual(warn.permissionDecision, 'deny')
+  assert.equal(fire(dispatch), undefined)
+  assert.equal(fire(dispatch, { JSK_HARD_HANDOFF_TOKENS: '120000' }).permissionDecision, 'deny')
+  writeFileSync(transcript_path, usage(150_000))
+  const denied = fire(dispatch)
+  assert.equal(denied.permissionDecision, 'deny')
+  assert.ok(denied.permissionDecisionReason.includes(hookPath))
+  assert.equal(fire('git status'), undefined)
+  writeFileSync(transcript_path, usage(109_999, 200_000))
+  assert.equal(fire(dispatch), undefined)
+  writeFileSync(transcript_path, usage(110_000, 200_000))
+  assert.equal(fire(dispatch).permissionDecision, 'deny')
+})
+
+test('Agy counts cache reads and only missing tail usage falls back to client byte limits', t => {
+  const cwd = makeTemp(t)
+  const transcript = join(cwd, 'transcript_full.jsonl')
+  const command = 'orca orchestration worker-start'
+  const agy = { hookEventName: 'PreToolUse', cwd, transcriptPath: transcript, toolCall: { name: 'run_command', args: { CommandLine: command } } }
+  const codex = { hook_event_name: 'PreToolUse', cwd, transcript_path: transcript, tool_name: 'Bash', tool_input: { command } }
+  const fire = event => runHook(event, { cwd, env: { JSK_ROLE: 'coordinator' } })
+  const usage = cache_read_tokens => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 50_000, cache_read_tokens })
+  writeFileSync(transcript, 'x'.repeat(500_000) + '\n' + usage(99_999))
+  assert.deepEqual(fire(agy), {})
+  writeFileSync(transcript, usage(100_000))
+  assert.equal(fire(agy).decision, 'deny')
+  writeFileSync(transcript, (usage(0) + '\n').padEnd(499_999))
+  assert.deepEqual(fire(agy), {})
+  writeFileSync(transcript, (usage(0) + '\n').padEnd(500_000))
+  assert.equal(fire(agy).decision, 'deny')
+  writeFileSync(transcript, 'x'.repeat(1_499_999))
+  assert.deepEqual(fire(codex), {})
+  writeFileSync(transcript, 'x'.repeat(1_500_000))
+  assert.equal(fire(codex).hookSpecificOutput.permissionDecision, 'deny')
+})
+
 test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), checks repo AGY PreToolUse, and stays read-only', t => {
   const dir = makeTemp(t)
   const codexHome = makeTemp(t)
@@ -238,14 +317,14 @@ test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), check
   writeFileSync(globalHooks, JSON.stringify({
     hooks: {
       SessionStart: [{ matcher: '^(startup|compact|resume)$', hooks: [{ type: 'command', command: 'node hook.mjs' }] }],
-      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node hook.mjs' }] }]
+      PreToolUse: [{ matcher: 'Bash|exec|exec_command|shell_command|write_stdin|apply_patch', hooks: [{ type: 'command', command: 'node hook.mjs' }] }]
     }
   }))
   writeFileSync(join(dir, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ matcher: '^(compact|resume)$', hooks: [{ type: 'command', command: 'node .agents/skills/jsk-workflow-orca/scripts/hook.mjs' }] }] } }))
   writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({
     'jsk-recovery': {
       PreInvocation: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }],
-      PreToolUse: [{ matcher: 'run_command|edit_file|write_file', hooks: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] }]
+      PreToolUse: [{ matcher: 'run_command|edit_file|write_file|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits', hooks: [{ type: 'command', command: 'node ./skills/jsk-workflow-orca/scripts/hook.mjs' }] }]
     }
   }))
 
@@ -272,6 +351,26 @@ test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), check
   assert.match(outEnabled, /Coordinator PreToolUse\(deny heavy build & post-compact dispatch\): PASS/)
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-codex.json')), false)
   assert.equal(existsSync(join(dir, '.git', 'jsk-sessions', 'last-fire-agy.json')), false)
+
+  assert.match(outEnabled, /role.*未绑定/)
+  const env = { CODEX_HOME: codexHome, ANTIGRAVITY_CONVERSATION_ID: 'coord' }
+  runHook(undefined, { cwd: dir, args: ['bind', '#42', '--role', 'coordinator'], env })
+  writeFileSync(join(dir, '.agents', 'hooks.json'), JSON.stringify({
+    'jsk-recovery': { PreToolUse: [
+      { matcher: 'run_command|edit_file|write_file', hooks: [{ command: 'node hook.mjs' }] },
+      { matcher: '.*', enabled: false, hooks: [{ command: 'node hook.mjs' }] },
+      { matcher: '.*', hooks: [{ command: 'node unrelated.mjs' }] }
+    ] }
+  }))
+  const partial = runHook(undefined, { cwd: dir, args: ['doctor'], env })
+  assert.match(partial, /role.*coordinator/)
+  assert.match(partial, /PreToolUse 挂载核验: WARN.*matcher.*mcp_agy-fast_fast_run_checks.*mcp_agy-fast_fast_apply_edits/)
+
+  const config = JSON.parse(readFileSync(globalHooks, 'utf8'))
+  config.hooks.PreToolUse[0].matcher = '^Bash$'
+  writeFileSync(globalHooks, JSON.stringify(config))
+  const codexPartial = runHook(undefined, { cwd: dir, args: ['doctor'], env })
+  assert.match(codexPartial, /PreToolUse 挂载核验: WARN.*Codex matcher.*write_stdin.*apply_patch/)
 
   // Disabled global Codex SessionStart and PreToolUse emit explicit warnings.
   writeFileSync(configToml, [
@@ -379,6 +478,12 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
     ['Bash', { command: 'go test ./...' }],
     ['Bash', { command: 'node --test' }],
     ['Bash', { command: 'sleep 15' }],
+    ['Bash', { command: "bash -lc 'node --test'" }],
+    ['Bash', { command: 'sh -c "git status | vitest"' }],
+    ['Bash', { command: "rg 'a|vitest|b' && node --test" }],
+    ['Bash', { command: 'orca orchestration worker-read --task t1' }],
+    ['Bash', { command: 'rtk orca orchestration worker-show' }],
+    ['Bash', { command: "sh -c 'orca orchestration inbox'" }],
     ['write_stdin', { session_id: 1, chars: '' }],
     ['apply_patch', { input: '*** Begin Patch\n*** Update File: README.md\n@@\n' }],
     ['apply_patch', { input: '*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n' }]
@@ -389,6 +494,9 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
 
   for (const [tool_name, tool_input] of [
     ['Bash', { command: 'git status --short' }],
+    ['Bash', { command: "rg 'a|vitest|b'" }],
+    ['Bash', { command: 'rg -n "test|node --test|sleep 15|orca orchestration inbox"' }],
+    ['Bash', { command: `bash -c 'rg "a|vitest|b"'` }],
     ['Bash', { command: 'git merge --ff-only origin/main' }],
     ['Bash', { command: 'just pr-preflight' }],
     ['Bash', { command: 'just skills-install' }],
@@ -799,7 +907,7 @@ test('softwarn and hard-handoff reminders point to hook.mjs handoff while unboun
     { cwd: dir }
   )
   assert.equal(hard.decision, 'deny')
-  assert.match(hard.reason, /hook\.mjs handoff/)
+  assert.ok(hard.reason.includes(`node "${hookPath}" handoff`))
 
   const unboundPre = runHook({ hookEventName: 'PreCompact', conversationId: 'msg-unbound', cwd: dir }, { cwd: dir })
   assert.doesNotMatch(unboundPre.injectSteps[0].systemMessage.systemMessage, /checkpoint\.mjs|Wave|交接|handoff/)

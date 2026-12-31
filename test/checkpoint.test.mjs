@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  appendDeferredItem, buildSnapshotBody, detectRepo, extractActiveWaveRows, formatSnapshotField,
+  appendDeferredItem, buildSnapshotBody, commentRevision, detectRepo, extractActiveWaveRows, formatSnapshotField,
   parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl,
   resolveDeferredItem, SUMMARY_FIELD_LIMIT, updatePlanRow
 } from '../skills/jsk-workflow-orca/scripts/checkpoint.mjs'
@@ -34,6 +34,47 @@ const samplePlan = `<!-- bodapi-wave-plan -->
 
 人工备注：保留此行
 `
+
+test('checkpoint retries a transient PATCH once only after reading the original revision', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'jsk-patch-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const comment = { id: 42, body: samplePlan }
+  writeFileSync(join(cwd, 'gh'), `#!/usr/bin/env node
+    const fs = require('node:fs')
+    const { scenario, GODEBUG } = process.env
+    const comment = JSON.parse(fs.readFileSync('comment.json'))
+    if (process.argv.includes('GET')) {
+      console.log(JSON.stringify([[comment]]))
+    } else {
+      const retry = fs.existsSync('patches')
+      fs.appendFileSync('patches', GODEBUG + '\\n')
+      const body = JSON.parse(fs.readFileSync(0)).body
+      if (scenario === 'applied' || (scenario === 'retry' && retry)) comment.body = body
+      if (scenario === 'conflict') comment.body += '人工编辑'
+      fs.writeFileSync('comment.json', JSON.stringify(comment))
+      if (!retry || scenario === 'persistent') {
+        console.error(scenario === 'forbidden' ? 'HTTP 403' : 'Patch: EOF')
+        process.exit(1)
+      }
+      console.log(JSON.stringify(comment))
+    }
+  `, { mode: 0o755 })
+
+  for (const [scenario, status, attempts] of [
+    ['retry', 0, 2], ['applied', 0, 1], ['conflict', 1, 1], ['persistent', 1, 2], ['forbidden', 1, 1]
+  ]) {
+    writeFileSync(join(cwd, 'comment.json'), JSON.stringify(comment))
+    const patches = join(cwd, 'patches')
+    rmSync(patches, { force: true })
+    const result = spawnSync(process.execPath, [
+      script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
+      '--status', '施工中', '--revision', commentRevision(comment), '--apply'
+    ], { cwd, encoding: 'utf8', env: { ...process.env, PATH: cwd + ':' + process.env.PATH, GODEBUG: '', scenario } })
+    assert.equal(result.status, status, scenario + result.stderr)
+    assert.equal(readFileSync(patches, 'utf8'), attempts === 1 ? '\n' : '\nhttp2client=0\n', scenario)
+    if (status === 1) assert.match(result.stderr, /回读不一致/)
+  }
+})
 
 test('parses repo URLs and redacts secrets', () => {
   assert.equal(repoFromUrl('git@github.com:lyousan/bodapi.git'), 'lyousan/bodapi')

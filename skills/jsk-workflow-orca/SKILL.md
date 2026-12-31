@@ -12,9 +12,9 @@ disable-model-invocation: true
 
 - **纯调度器三不碰**：Coordinator 不跑全量构建/重型集成验证栈、不亲自解多文件合并冲突、不直接调用 `view_image` 看图（截图交只读子代理返纯文本）。
 - **回执瘦身 & 禁贴长聊天**：Worker 日志落盘，仅回传 ≤20 行结构化回执；派工严禁粘贴历史长聊天。
-- **Coordinator 主动交接**：到达 Wave 边界、水位达 `150k`（或 `usedPct >= 55%`）、收到软水位提醒或 `compactionCount >= 1`，任一命中即先同步快照再执行 `hook.mjs handoff` 自动拉起并聚焦新会话、标活/归档标签、刷新卡片并解绑后立刻停手。接棒首步依次运行 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（如续接原 Run）与 `hook.mjs bind ... --role coordinator`。查 `insight_run` 时核对 `coordinatorLink`，绑定不明时用当前会话 ID 查 `insight_session_context`。
+- **Coordinator 主动交接**：Wave 收口、水位达 `150k` 或窗口 `55%`、收到软提醒或 `compactionCount >= 1`，任一命中即同步快照、执行 `hook.mjs handoff` 并停手。接棒依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（续接时）、`hook.mjs bind ... --role coordinator`。
 - **事件等待**：派工成功即结束回合等 `worker_done` / `ask` 唤醒，禁 `sleep` 或脚本轮询 `inbox` / `worker-read` / `worker-show`。
-- **用户停止点 & 3 轮熔断**：到达停止点或收到暂停立刻停写汇报；自动独审上限 **3 轮**（首审 + 2 轮增量复审），禁自动第 3 次返修或第 4 轮独审。
+- **停止与熔断**：用户叫停即停写汇报。同票连续两轮 `REQUEST_CHANGES` 未收敛，按 [Coordinator 裁决](references/roles/coordinator.md#裁决与水位探测) 升级。自动独审最多 3 轮（首审 + 2 次复审），禁自动第 3 次返修。
 - **阶段会话隔离**：单会话不串跑 `/jsk-spec` → `/jsk-workflow-orca` → `/jsk-pr`，防多套 Skill 正文在压缩后永久重注。
 
 ## 1. 角色机制与 Orca 派工
@@ -23,7 +23,7 @@ disable-model-invocation: true
 - [coordinator.md](references/roles/coordinator.md) · [implementer.md](references/roles/implementer.md) · [reviewer.md](references/roles/reviewer.md) · [fixer.md](references/roles/fixer.md)
 - 多分支写入、DB 加外部副作用或跨票并行对接时，派工前参考 [pre-design.md](references/pre-design.md)。
 
-派工前用 `orca agent installed --json` 核对执行端名，按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接内容和派工元数据。
+派工前用 `orca agent installed --json` 核对执行端，默认省略 `--model`，指定前用 `orca agent models <agent> --json` 核验。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
 - Orca worktree 初始化优先从主 worktree 离线复用已校验的 `.agents/skills/*`，缺失时再回退 `npx skills install --frozen-lockfile`。
 - 查编排用法走 `orca skills get orchestration`；盯 CI 优先项目单命令阻塞器或 `merge-gate.mjs --watch`。
 
@@ -57,7 +57,11 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 快照固定 9 字段：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
 
-- **会话绑定、软水位、压缩恢复与 Coordinator 硬护栏 Hook（[scripts/hook.mjs](scripts/hook.mjs)）**：共享 `<git-common-dir>/jsk-sessions` 存储（多 worktree 不丢绑定）；Agy `SessionStart` 仅在存在 `CHECKPOINT` 或 `skills-lock.json` v2 漂移时注入，`PreInvocation` 按单调 `CHECKPOINT.step_index` 游标触发恢复并仅对**已绑定**会话开启单次软水位提醒（`JSK_SOFT_WARN_BYTES` 默认 `250_000`，设 `0` 关闭）；绑定 `--role coordinator`（或 `JSK_ROLE=coordinator`）时，`PreToolUse` 硬拦截重型构建/验证命令、`sleep`/`write_stdin`/轮询、当前 worktree/仓内文件写入（仅放行 `/tmp/` 与 `/chat-scratch/`）及压缩后/`JSK_HARD_HANDOFF_BYTES`（默认 `500_000`）超水位新派工（`JSK_COORDINATOR_GUARD=0` 临时关闭）；`handoff` 自动拉起并聚焦同端新会话、写入 `▶ <波次> <票号>` / `✓ <票号> 已交接` 双标签、刷新卡片评论、记录 `handedOffTo` 防重并解绑；按端写 `last-fire-<client>.json`，`doctor` 实查 Codex `config.toml`（`SessionStart` / `PreToolUse`）与仓内 `.agents/hooks.json` 挂载及技能锁漂移：
+**[会话 Hook](scripts/hook.mjs)** 跨 worktree 共享 `<git-common-dir>/jsk-sessions`。Agy 的 `bind`、`unbind`、`handoff` 须用内置 `run_command`，MCP `run_checks` 可能缺失会话 ID。
+
+- Agy 在 `SessionStart` 检查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增的 `step_index` 恢复。已绑定会话软提醒默认 `JSK_SOFT_WARN_BYTES=250000`。Codex Coordinator 经 `PreToolUse` 放行并提醒（`JSK_SOFT_WARN_TOKENS=120000`）。每会话一次，设对应阈值为 `0` 关闭。
+- `--role coordinator` 或 `JSK_ROLE=coordinator` 启用硬护栏，拦截重型构建、轮询和文件写入（仅放行仓外 `/tmp/`、`/chat-scratch/`）。压缩后或达到 `JSK_HARD_HANDOFF_TOKENS=150000` 或窗口 55% 时禁新派工。尾部缺 token 才按字节兜底（Codex 1,500,000，Agy 500,000）。临时关闭用 `JSK_COORDINATOR_GUARD=0`。
+- `handoff` 聚焦同端新会话、更新双标签与卡片、记录 `handedOffTo` 防重并解绑。`doctor` 核对角色、授权、matcher、技能锁与最近触发。测试设 `JSK_HOOK_NO_RECORD=1` 跳过 `last-fire-<client>.json` 与 meta 写入。
 
 ```sh
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238' --role coordinator
@@ -70,4 +74,4 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
   - **Codex**：仓内 Hook 按绝对 worktree 路径授权。将下方条目合入当前账号的 `$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`），在 `/hooks` 启用。新建 linked worktree 后用 `doctor` 核对授权，并在该树启动会话核实 Codex 触发时间，再移除仓内重复的 jsk 条目。
     `{"hooks":{"SessionStart":[{"matcher":"^(startup|compact|resume)$","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}],"PreToolUse":[{"matcher":"Bash|exec|exec_command|shell_command|write_stdin|apply_patch","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}]}}`
   - **AGY（推荐仓内 `.agents/hooks.json`）**：自动发现（`cwd` 为 `.agents/`），无需手动放行：
-    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreToolUse":[{"matcher":"run_command|edit_file|write_file","hooks":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}]}}`
+    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreToolUse":[{"matcher":"run_command|edit_file|write_file|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits","hooks":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}]}}`
