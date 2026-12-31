@@ -193,9 +193,15 @@ export function latestCheckpointStep(transcriptPath) {
   return maxStep
 }
 
+function parseThresholdEnv(name) {
+  const raw = process.env[name]?.trim()
+  if (!raw) return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
+}
+
 function threshold(name, fallback) {
-  const value = Number(process.env[name]?.trim() || fallback)
-  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+  return parseThresholdEnv(name) ?? fallback
 }
 
 function transcriptUsage(path, agy) {
@@ -244,7 +250,14 @@ const DEFAULT_WATERMARKS = {
   readonly: { codex: { soft: 180_000, hard: 0 }, agy: { soft: 180_000, hard: 0 } }
 }
 const READ_ONLY_ROLES = new Set(['reviewer', 'scout'])
-const META_ROLE_RE = /<!--\s*meta:(?:(?!-->).){0,400}?\\*"role\\*"\s*:\s*\\*"(reviewer|scout)\\*"/i
+const HEAD_SCAN_BYTES = 256 * 1024
+const TASK_HEADER_RE = /(?:^|\n)TASK\s*:\s*/i
+const LEADING_META_ROLE_RE = /^<!--\s*meta:(?:(?!-->).){0,400}?"role"\s*:\s*"([a-z][a-z0-9_-]*)"/i
+const ESCAPED_TASK_META_RE = /(?:^|\\n)TASK\s*:\s*(?:\\n|\s)*<!--\s*meta:(?:(?!-->).){0,400}?\\*"role\\*"\s*:\s*\\*"([a-z][a-z0-9_-]*)\\*"/i
+
+function normRole(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
 
 function claimLockPath(cwd, sessionId, flag) {
   return `${pointerPath(cwd, sessionId)}.${flag}.lock`
@@ -267,24 +280,62 @@ export function claimOnce(cwd, sessionId, flag, dryRun = false) {
   }
 }
 
+function extractTaskHeaderRole(text) {
+  if (typeof text !== 'string' || !text) return null
+  const head = text.trimStart()
+  const taskMatch = head.match(TASK_HEADER_RE)
+  const start = taskMatch ? taskMatch.index + taskMatch[0].length : 0
+  const m = head.slice(start, start + 512).trimStart().match(LEADING_META_ROLE_RE)
+  return m ? m[1].toLowerCase() : null
+}
+
 function readTranscriptRole(path) {
   if (!path) return null
   let fd
+  let raw
   try {
-    const buf = Buffer.alloc(8 * 1024)
+    const buf = Buffer.alloc(HEAD_SCAN_BYTES)
     fd = openSync(path, 'r')
     const len = readSync(fd, buf, 0, buf.length, 0)
-    const m = buf.toString('utf8', 0, len).match(META_ROLE_RE)
-    return m ? m[1].toLowerCase() : null
+    raw = buf.toString('utf8', 0, len)
   } catch {
     return null
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
+  if (raw.trimStart().startsWith('<!--')) return extractTaskHeaderRole(raw.slice(0, 8 * 1024))
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      if (/(?:"user_message"|"USER_INPUT"|"USER"|"role"\s*:\s*"user")/.test(line)) {
+        const m = line.match(ESCAPED_TASK_META_RE)
+        if (m) return m[1].toLowerCase()
+      }
+      continue
+    }
+    if (record?.type === 'USER_INPUT' || record?.type === 'USER') {
+      return extractTaskHeaderRole(record.content ?? record.text)
+    }
+    if (record?.type === 'event_msg' && record.payload?.type === 'user_message') {
+      return extractTaskHeaderRole(record.payload.message)
+    }
+    if (record?.type === 'response_item' && record.payload?.type === 'message' && record.payload?.role === 'user') {
+      const items = Array.isArray(record.payload.content) ? record.payload.content : []
+      for (const item of items) {
+        const role = extractTaskHeaderRole(typeof item === 'string' ? item : item?.text)
+        if (role) return role
+      }
+    }
+  }
+  return null
 }
 
 function resolveRole(meta, transcriptPath) {
-  const explicit = (meta?.role || process.env.JSK_ROLE || '').trim().toLowerCase()
+  if (isCoordinatorSession(meta)) return 'coordinator'
+  const explicit = normRole(meta?.role) || normRole(process.env.JSK_ROLE)
   if (explicit) return explicit
   return readTranscriptRole(transcriptPath)
 }
@@ -319,20 +370,24 @@ function softTrigger({ tokens, bytes }, agy, softLimit) {
 
 function evaluateWorkerWatermark(usage, agy, roleKind, meta, { cwd, sessionId, dryRun }) {
   const { soft: softLimit, hard: hardLimit } = watermarkLimits(roleKind, agy)
-  if (roleKind !== 'readonly') {
-    const wrap = handoffTrigger(usage, agy, hardLimit)
-    if (wrap) {
-      if (!dryRun && hasClaimed(cwd, sessionId, 'wrapWarned', meta)) return null
-      if (!claimOnce(cwd, sessionId, 'wrapWarned', dryRun)) return null
-      claimOnce(cwd, sessionId, 'softWarned', dryRun)
-      return { mode: 'worker-wrap', trigger: wrap }
-    }
+  if (roleKind === 'readonly') {
+    if (usage.tokens === undefined || softLimit === 0 || usage.tokens < softLimit) return null
+    if (!dryRun && hasClaimed(cwd, sessionId, 'softWarned', meta)) return null
+    if (!claimOnce(cwd, sessionId, 'softWarned', dryRun)) return null
+    return { mode: 'readonly-soft', trigger: `tokens=${usage.tokens} >= ${softLimit}` }
+  }
+  const wrap = handoffTrigger(usage, agy, hardLimit)
+  if (wrap) {
+    if (!dryRun && hasClaimed(cwd, sessionId, 'wrapWarned', meta)) return null
+    if (!claimOnce(cwd, sessionId, 'wrapWarned', dryRun)) return null
+    claimOnce(cwd, sessionId, 'softWarned', dryRun)
+    return { mode: 'worker-wrap', trigger: wrap }
   }
   if (!dryRun && hasClaimed(cwd, sessionId, 'softWarned', meta)) return null
   const soft = softTrigger(usage, agy, softLimit)
   if (!soft) return null
   if (!claimOnce(cwd, sessionId, 'softWarned', dryRun)) return null
-  return { mode: roleKind === 'readonly' ? 'readonly-soft' : 'worker-soft', trigger: soft }
+  return { mode: 'worker-soft', trigger: soft }
 }
 
 function buildMessage(mode, bound, branch, trigger = null) {
@@ -394,7 +449,7 @@ const POLL_LOOP_RE = new RegExp(
 const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
 
 function isCoordinatorSession(meta) {
-  return (meta?.role || process.env.JSK_ROLE || '').trim().toLowerCase() === 'coordinator'
+  return normRole(meta?.role) === 'coordinator' || normRole(process.env.JSK_ROLE) === 'coordinator'
 }
 
 // Keep shell -c payloads executable while masking quoted arguments such as rg patterns.
@@ -609,7 +664,7 @@ export function reminder(event, { dryRun = false } = {}) {
         isCompaction = true
       } else if (event.transcriptPath) {
         const role = resolveRole(meta, event.transcriptPath)
-        const isCoord = role === 'coordinator' || (Boolean(bound) && !READ_ONLY_ROLES.has(role))
+        const isCoord = role === 'coordinator' || (Boolean(bound) && !role)
         if (isCoord) {
           if (dryRun || !hasClaimed(cwd, validSessionId, 'softWarned', meta)) {
             const usage = transcriptUsage(event.transcriptPath, true)
@@ -790,11 +845,9 @@ function runDoctor(cwd) {
   const sessionId = envSessionId(process.env, { doctor: true })
   const { role } = readMeta(baseDir, sessionId)
   const bound = sessionId ? readBound(baseDir, sessionId) : null
-  const softEnv = process.env.JSK_SOFT_WARN_TOKENS?.trim()
-  const hardEnv = process.env.JSK_HARD_HANDOFF_TOKENS?.trim()
-  const softTokens = softEnv ? threshold('JSK_SOFT_WARN_TOKENS', 0) : null
+  const softTokens = parseThresholdEnv('JSK_SOFT_WARN_TOKENS')
   const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
-  const hardTokens = hardEnv ? threshold('JSK_HARD_HANDOFF_TOKENS', 0) : null
+  const hardTokens = parseThresholdEnv('JSK_HARD_HANDOFF_TOKENS')
 
   const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
   const globalCodexFile = join(codexHome, 'hooks.json')
