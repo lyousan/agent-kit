@@ -17,9 +17,9 @@
   1. `[契约违背]` 违背明确 Spec / 验收标准或导致主路径功能失效。
   2. `[硬条款违规]` 违反仓库成文规约、ADR 或明确的安全/权限边界。
   3. `[高危故障]` 真实入口可触发的数据损坏/丢失、资金/计费错误、越权/信息泄露或主流程崩溃。
-- 未命中闭集项（超范围边界、防御性加固、低频交错、风格/结构建议）一律归 `Should fix` / `Optional`，按稳定编号写清位置、影响与一句话建议供协调者暂存。
+- 未命中闭集项（超范围边界、防御性加固、低频交错、风格/结构建议）一律归 `Should fix` / `Optional`，写清位置、影响与建议供 `checkpoint.mjs defer add` 暂存。
 
 ## 增量复审与回执
 
-- 复审额外核对 `git diff --name-only <prev_sha>..HEAD` 及与主线交集（`git diff --name-only <merge-base>..<base>` 重叠项），对照上轮编号与 `Sibling Sweep Receipt` 逐项核销或续报；触及共享契约或大范围重写要求全审。
-- 详细证据落盘或写评论，向协调者回传 ≤20 行结构化结论与路径。
+- **R2+ 阻塞闭集冻结**：第 2 轮起 `Must fix` 仅限未闭旧 `R#` + `prev_sha..HEAD` 增量回归；新发现存量或「仅静态推演」未复现边界一律归 `Should fix`（`checkpoint.mjs defer add`）。
+- 复审核对 `git diff --name-only <prev_sha>..HEAD` 与主线重叠项，逐项核销上轮 `R#` 与 `Sibling Sweep Receipt`（大范围重写或改共享契约须全审）；详细证据落盘，向协调者回传 ≤20 行结构化结论与路径。

@@ -12,9 +12,9 @@ disable-model-invocation: true
 
 - **纯调度器三不碰**：Coordinator 不跑全量构建/重型集成验证栈、不亲自解多文件合并冲突、不直接调用 `view_image` 看图（截图交只读子代理返纯文本）。
 - **回执瘦身 & 禁贴长聊天**：Worker 日志落盘，仅回传 ≤20 行结构化回执；派工严禁粘贴历史长聊天。
-- **Coordinator 主动交接**：Wave 收口、水位达 `150k` 或窗口 `55%`、收到软提醒或 `compactionCount >= 1`，任一命中即同步快照、执行 `hook.mjs handoff` 并停手。接棒依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`（续接时）、`hook.mjs bind ... --role coordinator`。
+- **Coordinator 主动交接**：Wave 收口、命中硬水位（默认 Codex `190k` / Agy `240k` 或窗口 `55%`）或 `compactionCount >= 1` 即同步快照、执行 `hook.mjs handoff` 并停手（软水位仅剩收尾/关 PR ≤20 请求可热会话直完，多 Run 并行将平行活跃 Run ID 写入 `--note`）。接棒依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`、`hook.mjs bind ... --role coordinator`。
 - **事件等待**：派工成功即结束回合等 `worker_done` / `ask` 唤醒，禁 `sleep` 或脚本轮询 `inbox` / `worker-read` / `worker-show`。
-- **停止与熔断**：用户叫停即停写汇报。同票连续两轮 `REQUEST_CHANGES` 未收敛，按 [Coordinator 裁决](references/roles/coordinator.md#裁决与水位探测) 升级。自动独审最多 3 轮（首审 + 2 次复审），禁自动第 3 次返修。
+- **停止与熔断**：用户叫停即停写汇报。同一 `R#` 过 Round 2 未清或同票连续两轮 `REQUEST_CHANGES` 未收敛，禁派第 3 个同设计 Fixer，按 [Coordinator 裁决](references/roles/coordinator.md#裁决与水位探测) 升级。自动独审最多 3 轮（首审 + 2 次复审）。
 - **阶段会话隔离**：单会话不串跑 `/jsk-spec` → `/jsk-workflow-orca` → `/jsk-pr`，防多套 Skill 正文在压缩后永久重注。
 
 ## 1. 角色机制与 Orca 派工
@@ -23,9 +23,8 @@ disable-model-invocation: true
 - [coordinator.md](references/roles/coordinator.md) · [implementer.md](references/roles/implementer.md) · [reviewer.md](references/roles/reviewer.md) · [fixer.md](references/roles/fixer.md)
 - 多分支写入、DB 加外部副作用或跨票并行对接时，派工前参考 [pre-design.md](references/pre-design.md)。
 
-派工前用 `orca agent installed --json` 核对执行端，首次派工默认省略 `--model`（Implementer / Fixer 交接或返修按 [Coordinator 指引](references/roles/coordinator.md) 默认沿用原 `--agent` 与 `model` / `effort`），显式指定模型前用 `orca agent models --agent <agent> --json` 核验。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
-- Orca worktree 初始化优先从主 worktree 离线复用已校验的 `.agents/skills/*`，缺失时再回退 `npx skills install --frozen-lockfile`。
-- 查编排用法走 `orca skills get orchestration`；盯 CI 优先项目单命令阻塞器或 `merge-gate.mjs --watch`。
+派工前用 `orca agent installed --json` 核对执行端；**Scout 与机械取证验证显式传低价模型**（如 Codex `--model auto/gpt-6.2-sol` 或 Agy），仅重波架构预审与终审 Reviewer 用旗舰异模型；Implementer / Fixer 交接或返修按 [Coordinator 指引](references/roles/coordinator.md) 沿用原 `--agent` 与 `model` / `effort`（指定前用 `orca agent models --agent <agent> --json` 核验）。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
+- Worktree 初始化优先从主树离线复用已校验 `.agents/skills/*`，升级主线后对活跃 worktree 同步 `just skills-install`；查编排走 `orca skills get orchestration`，盯 CI 用项目阻塞器或 `merge-gate.mjs --watch`。
 
 ## 2. 执行与停止点纪律
 
@@ -59,7 +58,7 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 **[会话 Hook](scripts/hook.mjs)** 跨 worktree 共享 `<git-common-dir>/jsk-sessions`。Agy 的 `bind`、`unbind`、`handoff` 须用内置 `run_command`，MCP `run_checks` 可能缺失会话 ID。
 
-- Agy 在 `SessionStart` 检查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增的 `step_index` 恢复。AGY `PreInvocation` 与 Codex `PreToolUse` 水位检测均优先按真实 token 触发：Coordinator / 已绑定会话走 `JSK_SOFT_WARN_TOKENS=120000` 软提醒 + `JSK_HARD_HANDOFF_TOKENS=150000`（或窗口 55%）硬禁派工；非 Coordinator（Implementer/Fixer 等）走 `120k` 收敛 + `150k/55%` 非阻塞收口提醒（每档每会话一次，设对应阈值为 `0` 可关闭；尾部缺 token 时 AGY 仍以 `JSK_SOFT_WARN_BYTES=250000` / `JSK_HARD_HANDOFF_BYTES=500000` 字节兜底，Codex Coordinator 硬禁派工以 `1500000` 字节兜底）。
+- Agy `SessionStart` 查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增 `step_index` 恢复。AGY `PreInvocation` 与 Codex `PreToolUse` 优先按真实 token + 原子锁防重触发（支持 `JSK_SOFT_WARN_TOKENS` / `JSK_HARD_HANDOFF_TOKENS` 覆盖与 `=0` 关闭）：Coordinator 默认 Codex `140k/190k`、Agy `160k/240k`（或 55%，软提醒含收尾豁免）；Worker 默认 Codex `190k/230k`、Agy `260k/360k`；只读 `reviewer`/`scout` 自动识别并仅 `180k` 发收敛提醒、永不触发 `worker-wrap`（缺 token 时 AGY 走 `250KB`/`500KB`、Codex Coordinator 硬门走 `1.5MB` 兜底）。
 - `--role coordinator` 或 `JSK_ROLE=coordinator` 启用硬护栏，拦截重型构建、轮询和文件写入（仅放行仓外 `/tmp/`、`/chat-scratch/`），压缩后或命中硬水位时禁新派工；临时关闭用 `JSK_COORDINATOR_GUARD=0`。
 - `handoff` 聚焦同端新会话、更新双标签与卡片、记录 `handedOffTo` 防重并解绑。`doctor` 核对角色、授权、matcher、技能锁与最近触发。测试设 `JSK_HOOK_NO_RECORD=1` 跳过 `last-fire-<client>.json` 与 meta 写入。
 
