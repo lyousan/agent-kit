@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -285,7 +285,7 @@ test('agy soft watermark warns unbound workers neutrally, warns bound/coordinato
   assert.deepEqual(disabled, {})
 })
 
-test('Codex uses the latest tail usage, warns once at 120k and gates dispatch at 150k or 55%', t => {
+test('Codex uses the latest tail usage, warns once at 140k with closing exemption, and gates dispatch at 190k or 55%', t => {
   const cwd = makeTemp(t)
   const transcript_path = join(cwd, 'rollout-test.jsonl')
   const event = { hook_event_name: 'PreToolUse', session_id: 'coord', cwd, transcript_path, tool_name: 'Bash' }
@@ -295,17 +295,20 @@ test('Codex uses the latest tail usage, warns once at 120k and gates dispatch at
   const usage = (input_tokens, model_context_window = 900_000) => JSON.stringify({
     type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens }, model_context_window } }
   })
-  writeFileSync(transcript_path, ['x'.repeat(1_500_000), usage(200_000), usage(119_999), '{"partial"'].join('\n'))
+  writeFileSync(transcript_path, ['x'.repeat(1_500_000), usage(200_000), usage(139_999), '{"partial"'].join('\n'))
   assert.equal(fire(dispatch), undefined)
-  writeFileSync(transcript_path, usage(120_000))
+  writeFileSync(transcript_path, usage(140_000))
   assert.equal(fire('git status', { JSK_SOFT_WARN_TOKENS: '0' }), undefined)
   const warn = fire('git status')
   assert.equal(warn.hookEventName, 'PreToolUse')
   assert.match(warn.additionalContext, /软水位/)
+  assert.match(warn.additionalContext, /≤20 请求/)
   assert.notEqual(warn.permissionDecision, 'deny')
   assert.equal(fire(dispatch), undefined)
-  assert.equal(fire(dispatch, { JSK_HARD_HANDOFF_TOKENS: '120000' }).permissionDecision, 'deny')
-  writeFileSync(transcript_path, usage(150_000))
+  assert.equal(fire(dispatch, { JSK_HARD_HANDOFF_TOKENS: '140000' }).permissionDecision, 'deny')
+  writeFileSync(transcript_path, usage(189_999))
+  assert.equal(fire(dispatch), undefined)
+  writeFileSync(transcript_path, usage(190_000))
   const denied = fire(dispatch)
   assert.equal(denied.permissionDecision, 'deny')
   assert.ok(denied.permissionDecisionReason.includes(hookPath))
@@ -324,9 +327,9 @@ test('Agy counts cache reads and only missing tail usage falls back to client by
   const codex = { hook_event_name: 'PreToolUse', cwd, transcript_path: transcript, tool_name: 'Bash', tool_input: { command } }
   const fire = event => runHook(event, { cwd, env: { JSK_ROLE: 'coordinator' } })
   const usage = cache_read_tokens => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 50_000, cache_read_tokens })
-  writeFileSync(transcript, 'x'.repeat(500_000) + '\n' + usage(99_999))
+  writeFileSync(transcript, 'x'.repeat(500_000) + '\n' + usage(189_999))
   assert.deepEqual(fire(agy), {})
-  writeFileSync(transcript, usage(100_000))
+  writeFileSync(transcript, usage(190_000))
   assert.equal(fire(agy).decision, 'deny')
   writeFileSync(transcript, (usage(0) + '\n').padEnd(499_999))
   assert.deepEqual(fire(agy), {})
@@ -344,24 +347,24 @@ test('Agy parses PLANNER_RESPONSE across >32KB trailing tool output within 256KB
   const trailing = JSON.stringify({ type: 'TOOL_RESULT', output: 'y'.repeat(100_000) })
 
   writeFileSync(transcript, [
-    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 70_000, cache_read_tokens: 50_000 }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 160_000, cache_read_tokens: 100_000 }),
     trailing
   ].join('\n') + '\n')
   const soft = runHook({ hookEventName: 'PreInvocation', conversationId: 'tail-soft', cwd, transcriptPath: transcript }, { cwd })
-  assert.match(soft.injectSteps[0].systemMessage.systemMessage, /上下文已达软水位（tokens=120000 >= 120000）/)
+  assert.match(soft.injectSteps[0].systemMessage.systemMessage, /上下文已达软水位（tokens=260000 >= 260000）/)
 
   writeFileSync(transcript, [
-    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100_000, cache_read_tokens: 55_000 }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 200_000, cache_read_tokens: 165_000 }),
     trailing
   ].join('\n') + '\n')
   const wrap = runHook({ hookEventName: 'PreInvocation', conversationId: 'tail-wrap', cwd, transcriptPath: transcript }, { cwd })
-  assert.match(wrap.injectSteps[0].systemMessage.systemMessage, /上下文逼近压缩区（tokens=155000 >= 150000）/)
+  assert.match(wrap.injectSteps[0].systemMessage.systemMessage, /上下文逼近压缩区（tokens=365000 >= 360000）/)
   const coordDeny = runHook(
     { hookEventName: 'PreToolUse', conversationId: 'tail-coord', cwd, transcriptPath: transcript, toolCall: { name: 'run_command', args: { CommandLine: 'orca orchestration worker-start' } } },
     { cwd, env: { JSK_ROLE: 'coordinator' } }
   )
   assert.equal(coordDeny.decision, 'deny')
-  assert.match(coordDeny.reason, /tokens=155000 >= 150000/)
+  assert.match(coordDeny.reason, /tokens=365000 >= 240000/)
 })
 
 test('AGY and Codex non-coordinators emit one-shot soft/wrap reminders without deny or Coordinator wording', t => {
@@ -371,26 +374,26 @@ test('AGY and Codex non-coordinators emit one-shot soft/wrap reminders without d
   const agyUsage = (input_tokens, cache_read_tokens = 0) => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens, cache_read_tokens }) + '\n'
   const fireAgy = (conversationId, env) => runHook({ hookEventName: 'PreInvocation', conversationId, cwd, transcriptPath: agyTranscript }, { cwd, env })
 
-  writeFileSync(agyTranscript, agyUsage(119_999))
+  writeFileSync(agyTranscript, agyUsage(259_999))
   assert.deepEqual(fireAgy('w-agy'), {})
 
-  writeFileSync(agyTranscript, agyUsage(80_000, 40_000))
+  writeFileSync(agyTranscript, agyUsage(180_000, 80_000))
   const agySoft = fireAgy('w-agy').injectSteps[0].systemMessage.systemMessage
-  assert.match(agySoft, /^jsk · 上下文已达软水位（tokens=120000 >= 120000）\n/)
+  assert.match(agySoft, /^jsk · 上下文已达软水位（tokens=260000 >= 260000）\n/)
   assert.match(agySoft, /JSK_SOFT_WARN_TOKENS=0/)
   assert.doesNotMatch(agySoft, forbidden)
 
-  writeFileSync(agyTranscript, agyUsage(125_000))
+  writeFileSync(agyTranscript, agyUsage(270_000))
   assert.deepEqual(fireAgy('w-agy'), {})
 
-  writeFileSync(agyTranscript, agyUsage(150_000))
+  writeFileSync(agyTranscript, agyUsage(360_000))
   const agyWrap = fireAgy('w-agy').injectSteps[0].systemMessage.systemMessage
-  assert.match(agyWrap, /^jsk · 上下文逼近压缩区（tokens=150000 >= 150000）\n/)
+  assert.match(agyWrap, /^jsk · 上下文逼近压缩区（tokens=360000 >= 360000）\n/)
   assert.match(agyWrap, /HANDOFF_NEEDED/)
   assert.match(agyWrap, /JSK_HARD_HANDOFF_TOKENS=0/)
   assert.doesNotMatch(agyWrap, forbidden)
 
-  writeFileSync(agyTranscript, agyUsage(160_000))
+  writeFileSync(agyTranscript, agyUsage(380_000))
   assert.deepEqual(fireAgy('w-agy'), {})
 
   // Codex non-coordinator: never denies, never falls back to bytes, warns once per tier.
@@ -406,29 +409,29 @@ test('AGY and Codex non-coordinators emit one-shot soft/wrap reminders without d
   writeFileSync(codexTranscript, 'x'.repeat(1_600_000))
   assert.deepEqual(fireCodex('w-codex'), {})
 
-  writeFileSync(codexTranscript, codexUsage(119_999))
+  writeFileSync(codexTranscript, codexUsage(189_999))
   assert.deepEqual(fireCodex('w-codex'), {})
   assert.equal(existsSync(join(cwd, '.jsk', 'sessions', 'last-fire-codex.json')), false)
 
-  writeFileSync(codexTranscript, codexUsage(120_000))
+  writeFileSync(codexTranscript, codexUsage(190_000))
   const codexSoft = fireCodex('w-codex')
   assert.equal(codexSoft.hookSpecificOutput.hookEventName, 'PreToolUse')
   assert.equal(codexSoft.hookSpecificOutput.permissionDecision, undefined)
-  assert.match(codexSoft.hookSpecificOutput.additionalContext, /^jsk · 上下文已达软水位（tokens=120000 >= 120000）\n/)
+  assert.match(codexSoft.hookSpecificOutput.additionalContext, /^jsk · 上下文已达软水位（tokens=190000 >= 190000）\n/)
   assert.doesNotMatch(codexSoft.hookSpecificOutput.additionalContext, forbidden)
   assert.equal(JSON.parse(readFileSync(join(cwd, '.jsk', 'sessions', 'last-fire-codex.json'), 'utf8')).injected, true)
 
-  writeFileSync(codexTranscript, codexUsage(130_000))
+  writeFileSync(codexTranscript, codexUsage(200_000))
   assert.deepEqual(fireCodex('w-codex'), {})
 
-  writeFileSync(codexTranscript, codexUsage(150_000))
+  writeFileSync(codexTranscript, codexUsage(230_000))
   const codexWrap = fireCodex('w-codex')
   assert.equal(codexWrap.hookSpecificOutput.permissionDecision, undefined)
-  assert.match(codexWrap.hookSpecificOutput.additionalContext, /^jsk · 上下文逼近压缩区（tokens=150000 >= 150000）\n/)
+  assert.match(codexWrap.hookSpecificOutput.additionalContext, /^jsk · 上下文逼近压缩区（tokens=230000 >= 230000）\n/)
   assert.match(codexWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
   assert.doesNotMatch(codexWrap.hookSpecificOutput.additionalContext, forbidden)
 
-  writeFileSync(codexTranscript, codexUsage(170_000))
+  writeFileSync(codexTranscript, codexUsage(250_000))
   assert.deepEqual(fireCodex('w-codex'), {})
 
   // Codex non-coordinator 55% window triggers worker-wrap without deny.
@@ -437,32 +440,32 @@ test('AGY and Codex non-coordinators emit one-shot soft/wrap reminders without d
   assert.equal(codexPct.hookSpecificOutput.permissionDecision, undefined)
   assert.match(codexPct.hookSpecificOutput.additionalContext, /上下文逼近压缩区（tokens=110000\/200000 >= 55%）/)
   assert.doesNotMatch(codexPct.hookSpecificOutput.additionalContext, forbidden)
-  writeFileSync(codexTranscript, codexUsage(125_000, 900_000))
+  writeFileSync(codexTranscript, codexUsage(200_000, 900_000))
   assert.deepEqual(fireCodex('w-codex-pct'), {})
 })
 
-test('jumping directly past 150k triggers only worker-wrap and never backfills worker-soft', t => {
+test('jumping directly past wrap threshold triggers only worker-wrap and never backfills worker-soft', t => {
   const cwd = makeTemp(t)
   const agyTranscript = join(cwd, 'agy-jump.jsonl')
   const codexTranscript = join(cwd, 'codex-jump.jsonl')
 
-  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 160_000 }) + '\n')
+  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 370_000 }) + '\n')
   const agyJump = runHook({ hookEventName: 'PreInvocation', conversationId: 'jump-agy', cwd, transcriptPath: agyTranscript }, { cwd })
   assert.match(agyJump.injectSteps[0].systemMessage.systemMessage, /上下文逼近压缩区/)
-  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 130_000 }) + '\n')
+  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 270_000 }) + '\n')
   assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'jump-agy', cwd, transcriptPath: agyTranscript }, { cwd }), {})
 
   const codexUsage = input_tokens => JSON.stringify({
     type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens }, model_context_window: 900_000 } }
   }) + '\n'
-  writeFileSync(codexTranscript, codexUsage(160_000))
+  writeFileSync(codexTranscript, codexUsage(240_000))
   const codexJump = runHook(
     { hook_event_name: 'PreToolUse', session_id: 'jump-codex', cwd, transcript_path: codexTranscript, tool_name: 'Bash', tool_input: { command: 'git status' } },
     { cwd }
   )
   assert.equal(codexJump.hookSpecificOutput.permissionDecision, undefined)
   assert.match(codexJump.hookSpecificOutput.additionalContext, /上下文逼近压缩区/)
-  writeFileSync(codexTranscript, codexUsage(130_000))
+  writeFileSync(codexTranscript, codexUsage(200_000))
   assert.deepEqual(
     runHook({ hook_event_name: 'PreToolUse', session_id: 'jump-codex', cwd, transcript_path: codexTranscript, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd }),
     {}
@@ -477,12 +480,12 @@ test('JSK_SOFT_WARN_TOKENS=0 and JSK_HARD_HANDOFF_TOKENS=0 disable reminders inc
     type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens }, model_context_window } }
   }) + '\n'
 
-  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 125_000 }) + '\n')
+  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 270_000 }) + '\n')
   assert.deepEqual(
     runHook({ hookEventName: 'PreInvocation', conversationId: 'off-agy-1', cwd, transcriptPath: agyTranscript }, { cwd, env: { JSK_SOFT_WARN_TOKENS: '0' } }),
     {}
   )
-  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 160_000 }) + '\n')
+  writeFileSync(agyTranscript, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 370_000 }) + '\n')
   assert.deepEqual(
     runHook(
       { hookEventName: 'PreInvocation', conversationId: 'off-agy-2', cwd, transcriptPath: agyTranscript },
@@ -496,7 +499,7 @@ test('JSK_SOFT_WARN_TOKENS=0 and JSK_HARD_HANDOFF_TOKENS=0 disable reminders inc
   )
   assert.match(agyOnlySoft.injectSteps[0].systemMessage.systemMessage, /上下文已达软水位/)
 
-  writeFileSync(codexTranscript, codexUsage(125_000))
+  writeFileSync(codexTranscript, codexUsage(200_000))
   assert.deepEqual(
     runHook(
       { hook_event_name: 'PreToolUse', session_id: 'off-codex-1', cwd, transcript_path: codexTranscript, tool_name: 'Bash', tool_input: { command: 'git status' } },
@@ -514,7 +517,7 @@ test('JSK_SOFT_WARN_TOKENS=0 and JSK_HARD_HANDOFF_TOKENS=0 disable reminders inc
     {}
   )
 
-  // Coordinator PreToolUse dispatch gate also respects JSK_HARD_HANDOFF_TOKENS=0 for both >=150k and >=55%.
+  // Coordinator PreToolUse dispatch gate also respects JSK_HARD_HANDOFF_TOKENS=0 for both >=190k and >=55%.
   const dispatchEvent = {
     hook_event_name: 'PreToolUse',
     session_id: 'off-coord',
@@ -527,11 +530,239 @@ test('JSK_SOFT_WARN_TOKENS=0 and JSK_HARD_HANDOFF_TOKENS=0 disable reminders inc
     runHook(dispatchEvent, { cwd, env: { JSK_ROLE: 'coordinator', JSK_HARD_HANDOFF_TOKENS: '0', JSK_SOFT_WARN_TOKENS: '0' } }),
     {}
   )
-  writeFileSync(codexTranscript, codexUsage(160_000, 900_000))
+  writeFileSync(codexTranscript, codexUsage(200_000, 900_000))
   assert.deepEqual(
     runHook(dispatchEvent, { cwd, env: { JSK_ROLE: 'coordinator', JSK_HARD_HANDOFF_TOKENS: '0', JSK_SOFT_WARN_TOKENS: '0' } }),
     {}
   )
+})
+
+test('concurrent PreToolUse invocations at the same watermark inject exactly once via atomic lock', async t => {
+  const cwd = makeTemp(t)
+  const transcript = join(cwd, 'race.jsonl')
+  const codexUsage = input_tokens => JSON.stringify({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens }, model_context_window: 900_000 } }
+  }) + '\n'
+  const runAsync = (payload, env = {}) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [hookPath], { cwd, env: { ...baseEnv, ...env } })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', d => { out += d })
+    child.stderr.on('data', d => { err += d })
+    child.on('error', reject)
+    child.on('close', code => {
+      if (code !== 0) reject(new Error(err || `exit ${code}`))
+      else resolve(JSON.parse(out))
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+
+  // 10 parallel Codex worker PreToolUse calls hitting 195k soft watermark -> exactly 1 injection.
+  writeFileSync(transcript, codexUsage(195_000))
+  const workerPayload = {
+    hook_event_name: 'PreToolUse',
+    session_id: 'race-worker',
+    cwd,
+    transcript_path: transcript,
+    tool_name: 'Bash',
+    tool_input: { command: 'git status' }
+  }
+  const workerResults = await Promise.all(Array.from({ length: 10 }, () => runAsync(workerPayload)))
+  const workerInjected = workerResults.filter(r => r?.hookSpecificOutput?.additionalContext)
+  assert.equal(workerInjected.length, 1)
+  assert.match(workerInjected[0].hookSpecificOutput.additionalContext, /上下文已达软水位/)
+
+  // 10 parallel Codex coordinator PreToolUse calls hitting 145k soft watermark -> exactly 1 injection.
+  writeFileSync(transcript, codexUsage(145_000))
+  const coordPayload = {
+    hook_event_name: 'PreToolUse',
+    session_id: 'race-coord',
+    cwd,
+    transcript_path: transcript,
+    tool_name: 'Bash',
+    tool_input: { command: 'git status' }
+  }
+  const coordResults = await Promise.all(Array.from({ length: 10 }, () => runAsync(coordPayload, { JSK_ROLE: 'coordinator' })))
+  const coordInjected = coordResults.filter(r => r?.hookSpecificOutput?.additionalContext)
+  assert.equal(coordInjected.length, 1)
+  assert.match(coordInjected[0].hookSpecificOutput.additionalContext, /≤20 请求/)
+
+  // JSK_HOOK_NO_RECORD=1 skips creating lock files so every call still emits.
+  const noRecDir = makeTemp(t)
+  const noRecTranscript = join(noRecDir, 'norec.jsonl')
+  writeFileSync(noRecTranscript, codexUsage(195_000))
+  const noRecPayload = { ...workerPayload, session_id: 'race-norec', cwd: noRecDir, transcript_path: noRecTranscript }
+  const noRecResults = await Promise.all([runAsync(noRecPayload, { JSK_HOOK_NO_RECORD: '1' }), runAsync(noRecPayload, { JSK_HOOK_NO_RECORD: '1' })])
+  assert.equal(noRecResults.filter(r => r?.hookSpecificOutput?.additionalContext).length, 2)
+  assert.equal(existsSync(join(noRecDir, '.jsk')), false)
+})
+
+test('tiered defaults distinguish Coordinator vs Worker across Codex/Agy and honor env overrides', t => {
+  const cwd = makeTemp(t)
+  const agyT = join(cwd, 'agy-tier.jsonl')
+  const codexT = join(cwd, 'codex-tier.jsonl')
+  const agyU = n => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: n }) + '\n'
+  const codexU = n => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: n }, model_context_window: 900_000 } } }) + '\n'
+
+  // Agy Coordinator soft is 160k (Worker stays silent at 160k, triggers at 260k).
+  writeFileSync(agyT, agyU(159_999))
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'c-agy', cwd, transcriptPath: agyT }, { cwd, env: { JSK_ROLE: 'coordinator' } }), {})
+  writeFileSync(agyT, agyU(160_000))
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'w-agy-low', cwd, transcriptPath: agyT }, { cwd }), {})
+  const coordAgySoft = runHook({ hookEventName: 'PreInvocation', conversationId: 'c-agy', cwd, transcriptPath: agyT }, { cwd, env: { JSK_ROLE: 'coordinator' } })
+  assert.match(coordAgySoft.injectSteps[0].systemMessage.systemMessage, /tokens=160000 >= 160000/)
+  assert.match(coordAgySoft.injectSteps[0].systemMessage.systemMessage, /≤20 请求/)
+
+  // Env override still lowers Worker thresholds when explicitly requested.
+  writeFileSync(codexT, codexU(120_000))
+  assert.deepEqual(runHook({ hook_event_name: 'PreToolUse', session_id: 'w-env', cwd, transcript_path: codexT, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd }), {})
+  const overridden = runHook(
+    { hook_event_name: 'PreToolUse', session_id: 'w-env', cwd, transcript_path: codexT, tool_name: 'Bash', tool_input: { command: 'git status' } },
+    { cwd, env: { JSK_SOFT_WARN_TOKENS: '120000' } }
+  )
+  assert.match(overridden.hookSpecificOutput.additionalContext, /tokens=120000 >= 120000/)
+})
+
+test('read-only reviewer/scout roles auto-detect from transcript head 8KiB or meta/env, warn at 180k, and never emit worker-wrap', t => {
+  const cwd = makeTemp(t)
+  const writeForbidden = /HANDOFF_NEEDED|阶段性 commit|Fixer|checkpoint\.mjs|hook\.mjs handoff/
+  const codexU = (n, win = 900_000) => JSON.stringify({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: n }, model_context_window: win } }
+  }) + '\n'
+  const agyU = n => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: n }) + '\n'
+
+  // Codex reviewer auto-detected from JSON-escaped <!-- meta: ... --> in transcript head 8 KiB.
+  const revCodex = join(cwd, 'rev-codex.jsonl')
+  const metaHeader = JSON.stringify({ type: 'USER', text: '<!-- meta: {"role":"reviewer","workItem":"#12","round":1} -->\nreview diff' }) + '\n'
+  writeFileSync(revCodex, metaHeader + codexU(179_999))
+  assert.deepEqual(runHook({ hook_event_name: 'PreToolUse', session_id: 'rev-c', cwd, transcript_path: revCodex, tool_name: 'Bash', tool_input: { command: 'git diff' } }, { cwd }), {})
+
+  writeFileSync(revCodex, metaHeader + codexU(180_000))
+  const revSoft = runHook({ hook_event_name: 'PreToolUse', session_id: 'rev-c', cwd, transcript_path: revCodex, tool_name: 'Bash', tool_input: { command: 'git diff' } }, { cwd })
+  assert.match(revSoft.hookSpecificOutput.additionalContext, /只读会话上下文已达收敛水位（tokens=180000 >= 180000）/)
+  assert.doesNotMatch(revSoft.hookSpecificOutput.additionalContext, writeForbidden)
+
+  // Even at 400k or 55% window or with explicit JSK_HARD_HANDOFF_TOKENS, reviewer never triggers worker-wrap.
+  writeFileSync(revCodex, metaHeader + codexU(400_000, 500_000))
+  assert.deepEqual(
+    runHook(
+      { hook_event_name: 'PreToolUse', session_id: 'rev-c', cwd, transcript_path: revCodex, tool_name: 'Bash', tool_input: { command: 'git diff' } },
+      { cwd, env: { JSK_HARD_HANDOFF_TOKENS: '150000' } }
+    ),
+    {}
+  )
+
+  // AGY scout auto-detected from transcript head -> 180k readonly-soft, silent at 400k.
+  const scoutAgy = join(cwd, 'scout-agy.jsonl')
+  const scoutHead = '<!-- meta: {"workItem":"#12","role":"scout","round":1} -->\n'
+  writeFileSync(scoutAgy, scoutHead + agyU(180_000))
+  const agyScoutMsg = runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-a', cwd, transcriptPath: scoutAgy }, { cwd }).injectSteps[0].systemMessage.systemMessage
+  assert.match(agyScoutMsg, /只读会话上下文已达收敛水位（tokens=180000 >= 180000）/)
+  assert.doesNotMatch(agyScoutMsg, writeForbidden)
+  writeFileSync(scoutAgy, scoutHead + agyU(400_000))
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-a', cwd, transcriptPath: scoutAgy }, { cwd }), {})
+
+  // meta.role=reviewer (even when bound to an issue) and JSK_ROLE=scout both stay read-only.
+  const plainT = join(cwd, 'plain.jsonl')
+  writeFileSync(plainT, agyU(400_000))
+  runHook(undefined, { cwd, args: ['bind', '#12', '--role', 'reviewer', '--root', cwd], env: { ANTIGRAVITY_CONVERSATION_ID: 'bound-rev' } })
+  const boundRevMsg = runHook({ hookEventName: 'PreInvocation', conversationId: 'bound-rev', cwd, transcriptPath: plainT }, { cwd }).injectSteps[0].systemMessage.systemMessage
+  assert.match(boundRevMsg, /只读会话上下文已达收敛水位/)
+  assert.doesNotMatch(boundRevMsg, writeForbidden)
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'bound-rev', cwd, transcriptPath: plainT }, { cwd }), {})
+
+  const envScoutMsg = runHook({ hookEventName: 'PreInvocation', conversationId: 'env-scout', cwd, transcriptPath: plainT }, { cwd, env: { JSK_ROLE: 'scout' } }).injectSteps[0].systemMessage.systemMessage
+  assert.match(envScoutMsg, /只读会话上下文已达收敛水位/)
+  assert.doesNotMatch(envScoutMsg, writeForbidden)
+
+  // Doc-quoted placeholder or meta tag beyond 8 KiB must NOT be misclassified as read-only.
+  const nonRev = join(cwd, 'non-rev.jsonl')
+  writeFileSync(nonRev, '<!-- meta: {"role":"implementer|reviewer|fixer"} -->\n' + 'a'.repeat(9000) + '\n<!-- meta: {"role":"reviewer"} -->\n' + codexU(230_000))
+  const nonRevWrap = runHook({ hook_event_name: 'PreToolUse', session_id: 'non-rev', cwd, transcript_path: nonRev, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd })
+  assert.match(nonRevWrap.hookSpecificOutput.additionalContext, /上下文逼近压缩区/)
+  assert.match(nonRevWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
+
+  // R1: Real Codex Orca transcript with AGENTS.md + environment_context + response_item/user === TASK === at ~75 KiB.
+  const realCodexRev = join(cwd, 'real-codex-rev.jsonl')
+  const realPrefix = [
+    JSON.stringify({ type: 'session_meta', payload: { instructions: 's'.repeat(28_000) } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'd'.repeat(40_000) }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nfoo\n</INSTRUCTIONS>' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/repo</cwd></environment_context>' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n\n=== TASK ===\n<!-- meta: {"role":"reviewer","workItem":"Batch1","round":2} -->\nReview diff' }] } })
+  ].join('\n') + '\n'
+  writeFileSync(realCodexRev, realPrefix + codexU(180_000))
+  const realRevSoft = runHook({ hook_event_name: 'PreToolUse', session_id: 'real-rev', cwd, transcript_path: realCodexRev, tool_name: 'Bash', tool_input: { command: 'git diff' } }, { cwd })
+  assert.match(realRevSoft.hookSpecificOutput.additionalContext, /只读会话上下文已达收敛水位/)
+  assert.doesNotMatch(realRevSoft.hookSpecificOutput.additionalContext, writeForbidden)
+  writeFileSync(realCodexRev, realPrefix + codexU(300_000))
+  assert.deepEqual(
+    runHook({ hook_event_name: 'PreToolUse', session_id: 'real-rev', cwd, transcript_path: realCodexRev, tool_name: 'Bash', tool_input: { command: 'git diff' } }, { cwd, env: { JSK_HARD_HANDOFF_TOKENS: '1' } }),
+    {}
+  )
+
+  // R1 negative: leading implementer meta followed by body quoting TASK:/=== TASK === reviewer,
+  // or normal first response_item/user followed by a second response_item/user quoting reviewer, stays worker.
+  const implQuotesRev = join(cwd, 'impl-quotes-rev.jsonl')
+  writeFileSync(implQuotesRev, [
+    JSON.stringify({ type: 'session_meta', payload: { instructions: 's'.repeat(12_000) } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: '<!-- meta: {"role":"implementer","round":1} -->\nBody cites:\nTASK:\n<!-- meta: {"role":"reviewer"} -->' } }),
+    codexU(230_000)
+  ].join('\n') + '\n')
+  const implWrap = runHook({ hook_event_name: 'PreToolUse', session_id: 'impl-q', cwd, transcript_path: implQuotesRev, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd })
+  assert.match(implWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
+
+  const codexSecondTurnRev = join(cwd, 'codex-second-turn-rev.jsonl')
+  writeFileSync(codexSecondTurnRev, [
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Normal first user question without meta' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '=== TASK ===\n<!-- meta: {"role":"reviewer"} -->' }] } }),
+    codexU(230_000)
+  ].join('\n') + '\n')
+  const secondTurnWrap = runHook({ hook_event_name: 'PreToolUse', session_id: 'second-turn', cwd, transcript_path: codexSecondTurnRev, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd })
+  assert.match(secondTurnWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
+
+  const agyNormalThenQuote = join(cwd, 'agy-normal-quote.jsonl')
+  writeFileSync(agyNormalThenQuote, [
+    JSON.stringify({ type: 'USER_INPUT', content: 'Normal user prompt without meta header' }),
+    JSON.stringify({ type: 'USER_INPUT', content: '<!-- meta: {"role":"reviewer"} -->\nquoted later' }),
+    agyU(360_000)
+  ].join('\n') + '\n')
+  const agyNormalWrap = runHook({ hookEventName: 'PreInvocation', conversationId: 'agy-norm', cwd, transcriptPath: agyNormalThenQuote }, { cwd })
+  assert.match(agyNormalWrap.injectSteps[0].systemMessage.systemMessage, /HANDOFF_NEEDED/)
+
+  // R2: AGY read-only requires valid tokens; large no-token transcript does not burn softWarned or bypass JSK_SOFT_WARN_TOKENS=0.
+  const bigNoTok = join(cwd, 'agy-big-notok.jsonl')
+  writeFileSync(bigNoTok, 'x'.repeat(450_000) + '\n')
+  assert.deepEqual(
+    runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-notok', cwd, transcriptPath: bigNoTok }, { cwd, env: { JSK_ROLE: 'scout', JSK_SOFT_WARN_TOKENS: '0' } }),
+    {}
+  )
+  assert.deepEqual(
+    runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-notok', cwd, transcriptPath: bigNoTok }, { cwd, env: { JSK_ROLE: 'scout' } }),
+    {}
+  )
+  writeFileSync(bigNoTok, 'x'.repeat(450_000) + '\n' + agyU(180_000))
+  const scoutLater = runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-notok', cwd, transcriptPath: bigNoTok }, { cwd, env: { JSK_ROLE: 'scout' } })
+  assert.match(scoutLater.injectSteps[0].systemMessage.systemMessage, /只读会话上下文已达收敛水位（tokens=180000 >= 180000）/)
+  assert.deepEqual(
+    runHook({ hookEventName: 'PreInvocation', conversationId: 'scout-off', cwd, transcriptPath: bigNoTok }, { cwd, env: { JSK_ROLE: 'scout', JSK_SOFT_WARN_TOKENS: '0' } }),
+    {}
+  )
+
+  // R4: AGY bound with explicit worker role (fixer/implementer) stays Worker (260k/360k), while legacy roleless bind stays Coordinator (160k).
+  const fixerT = join(cwd, 'agy-fixer.jsonl')
+  writeFileSync(fixerT, agyU(165_000))
+  runHook(undefined, { cwd, args: ['bind', '#88', '--role', 'fixer', '--root', cwd], env: { ANTIGRAVITY_CONVERSATION_ID: 'bound-fixer' } })
+  assert.deepEqual(runHook({ hookEventName: 'PreInvocation', conversationId: 'bound-fixer', cwd, transcriptPath: fixerT }, { cwd }), {})
+  writeFileSync(fixerT, agyU(360_000))
+  const fixerWrap = runHook({ hookEventName: 'PreInvocation', conversationId: 'bound-fixer', cwd, transcriptPath: fixerT }, { cwd })
+  assert.match(fixerWrap.injectSteps[0].systemMessage.systemMessage, /HANDOFF_NEEDED/)
+
+  runHook(undefined, { cwd, args: ['bind', '#88', '--root', cwd], env: { ANTIGRAVITY_CONVERSATION_ID: 'bound-legacy' } })
+  writeFileSync(fixerT, agyU(165_000))
+  const legacyCoord = runHook({ hookEventName: 'PreInvocation', conversationId: 'bound-legacy', cwd, transcriptPath: fixerT }, { cwd })
+  assert.match(legacyCoord.injectSteps[0].systemMessage.systemMessage, /hook\.mjs handoff/)
 })
 
 test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), checks repo AGY PreToolUse, and stays read-only', t => {
@@ -566,8 +797,12 @@ test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), check
   const outEnabled = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome } })
   assert.match(outEnabled, /Git root:/)
   assert.match(outEnabled, /jsk-sessions/)
-  assert.match(outEnabled, /软水位 \(JSK_SOFT_WARN_TOKENS\): 120000 tokens.*JSK_SOFT_WARN_BYTES=250000 bytes/)
-  assert.match(outEnabled, /高水位 \/ 硬交接 \(JSK_HARD_HANDOFF_TOKENS\): 150000 tokens \/ 55%/)
+  assert.match(outEnabled, /软水位 \(JSK_SOFT_WARN_TOKENS\): 默认 Coordinator Codex 140k\/Agy 160k · Worker Codex 190k\/Agy 260k · 只读 180k.*JSK_SOFT_WARN_BYTES=250000 bytes/)
+  assert.match(outEnabled, /高水位 \/ 硬交接 \(JSK_HARD_HANDOFF_TOKENS\): 默认 Coordinator Codex 190k\/Agy 240k · Worker Codex 230k\/Agy 360k \/ 55%（只读不触发）/)
+  // R5: Non-numeric threshold env falls back to default in doctor just like runtime (never falsely reports disabled).
+  const outInvalidEnv = runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir], env: { CODEX_HOME: codexHome, JSK_SOFT_WARN_TOKENS: 'abc', JSK_HARD_HANDOFF_TOKENS: 'NaN' } })
+  assert.match(outInvalidEnv, /软水位 \(JSK_SOFT_WARN_TOKENS\): 默认 Coordinator/)
+  assert.match(outInvalidEnv, /高水位 \/ 硬交接 \(JSK_HARD_HANDOFF_TOKENS\): 默认 Coordinator/)
   assert.match(outEnabled, /未检测到 v2 skills-lock\.json/)
   assert.match(outEnabled, /SessionStart: 已挂载 \(config\.toml: enabled\); PreToolUse: 已挂载 \(config\.toml: enabled\)/)
   assert.match(outEnabled, /绝对 worktree 路径/)
@@ -755,6 +990,38 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
   )
   assert.equal(postCompactDispatch?.hookSpecificOutput?.permissionDecision, 'deny')
   assert.match(postCompactDispatch.hookSpecificOutput.permissionDecisionReason, /compactionCount=1/)
+
+  // R3: JSK_ROLE=coordinator enables hard guardrails even when meta.role is implementer (OR semantics on Codex & Agy).
+  runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'implementer', '--root', dir], env: { CODEX_SESSION_ID: 'imp-or-c' } })
+  assert.equal(
+    runHook({ hook_event_name: 'PreToolUse', session_id: 'imp-or-c', cwd: dir, tool_name: 'Bash', tool_input: { command: 'npm run build' } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } })?.hookSpecificOutput?.permissionDecision,
+    'deny'
+  )
+  assert.equal(
+    runHook({ hook_event_name: 'PreToolUse', session_id: 'imp-or-c', cwd: dir, tool_name: 'apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: README.md\n@@\n' } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } })?.hookSpecificOutput?.permissionDecision,
+    'deny'
+  )
+  const orT = join(dir, 'or-coord.jsonl')
+  writeFileSync(orT, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 200_000 }, model_context_window: 900_000 } } }) + '\n')
+  assert.equal(
+    runHook({ hook_event_name: 'PreToolUse', session_id: 'imp-or-c', cwd: dir, transcript_path: orT, tool_name: 'Bash', tool_input: { command: 'orca orchestration worker-start --task t1' } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } })?.hookSpecificOutput?.permissionDecision,
+    'deny'
+  )
+  runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'implementer', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'imp-or-a' } })
+  assert.equal(
+    runHook({ hookEventName: 'PreToolUse', conversationId: 'imp-or-a', cwd: dir, toolCall: { name: 'run_command', args: { CommandLine: 'npm run build' } } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } }).decision,
+    'deny'
+  )
+  assert.equal(
+    runHook({ hookEventName: 'PreToolUse', conversationId: 'imp-or-a', cwd: dir, toolCall: { name: 'edit_file', args: { Path: join(dir, 'README.md') } } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } }).decision,
+    'deny'
+  )
+  const orAgyT = join(dir, 'or-coord-agy.jsonl')
+  writeFileSync(orAgyT, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 250_000 }) + '\n')
+  assert.equal(
+    runHook({ hookEventName: 'PreToolUse', conversationId: 'imp-or-a', cwd: dir, transcriptPath: orAgyT, toolCall: { name: 'run_command', args: { CommandLine: 'orca orchestration worker-start --task t1' } } }, { cwd: dir, env: { JSK_ROLE: 'coordinator' } }).decision,
+    'deny'
+  )
 
   // Agy coordinator deny / allow shapes for worktree vs scratch writes.
   runHook(undefined, { cwd: dir, args: ['bind', '#11', '--role', 'coordinator', '--root', dir], env: { ANTIGRAVITY_CONVERSATION_ID: 'coord-a' } })

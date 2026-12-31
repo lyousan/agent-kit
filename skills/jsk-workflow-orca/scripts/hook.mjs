@@ -193,9 +193,15 @@ export function latestCheckpointStep(transcriptPath) {
   return maxStep
 }
 
+function parseThresholdEnv(name) {
+  const raw = process.env[name]?.trim()
+  if (!raw) return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
+}
+
 function threshold(name, fallback) {
-  const value = Number(process.env[name]?.trim() || fallback)
-  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+  return parseThresholdEnv(name) ?? fallback
 }
 
 function transcriptUsage(path, agy) {
@@ -238,39 +244,154 @@ function transcriptUsage(path, agy) {
   return { bytes }
 }
 
-function handoffTrigger({ tokens, window, bytes }, agy) {
+const DEFAULT_WATERMARKS = {
+  coordinator: { codex: { soft: 140_000, hard: 190_000 }, agy: { soft: 160_000, hard: 240_000 } },
+  worker: { codex: { soft: 190_000, hard: 230_000 }, agy: { soft: 260_000, hard: 360_000 } },
+  readonly: { codex: { soft: 180_000, hard: 0 }, agy: { soft: 180_000, hard: 0 } }
+}
+const READ_ONLY_ROLES = new Set(['reviewer', 'scout'])
+const HEAD_SCAN_BYTES = 256 * 1024
+const TASK_HEADER_RE = /(?:^|\n)(?:={3,}\s*TASK\s*={3,}|TASK\s*:)\s*/i
+const LEADING_META_ROLE_RE = /^<!--\s*meta:(?:(?!-->).){0,400}?"role"\s*:\s*"([a-z][a-z0-9_-]*)"/i
+const ESCAPED_TASK_META_RE = /(?:^|\\n)(?:={3,}\s*TASK\s*={3,}|TASK\s*:)\s*(?:\\n|\s)*<!--\s*meta:(?:(?!-->).){0,400}?\\*"role\\*"\s*:\s*\\*"([a-z][a-z0-9_-]*)\\*"/i
+const CODEX_INJECTED_USER_RE = /^(?:#\s*AGENTS\.md\b|<(?:environment_context|permissions\b|INSTRUCTIONS|user_instructions|collaboration_mode|app-context|turn_aborted)\b)/i
+
+function normRole(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+function claimLockPath(cwd, sessionId, flag) {
+  return `${pointerPath(cwd, sessionId)}.${flag}.lock`
+}
+
+function hasClaimed(cwd, sessionId, flag, meta) {
+  if (meta?.[flag] === true) return true
+  return Boolean(cwd && sessionId && existsSync(claimLockPath(cwd, sessionId, flag)))
+}
+
+export function claimOnce(cwd, sessionId, flag, dryRun = false) {
+  if (dryRun || !cwd || !sessionId || process.env.JSK_HOOK_NO_RECORD === '1') return true
+  const lock = claimLockPath(cwd, sessionId, flag)
+  try {
+    mkdirSync(dirname(lock), { recursive: true, mode: 0o700 })
+    closeSync(openSync(lock, 'wx', 0o600))
+    return true
+  } catch (err) {
+    return err?.code === 'EEXIST' ? false : true
+  }
+}
+
+function extractTaskHeaderRole(text) {
+  if (typeof text !== 'string' || !text) return null
+  const head = text.trimStart()
+  const direct = head.slice(0, 512).match(LEADING_META_ROLE_RE)
+  if (direct) return direct[1].toLowerCase()
+  const taskMatch = head.match(TASK_HEADER_RE)
+  if (!taskMatch) return null
+  const start = taskMatch.index + taskMatch[0].length
+  const m = head.slice(start, start + 512).trimStart().match(LEADING_META_ROLE_RE)
+  return m ? m[1].toLowerCase() : null
+}
+
+function readTranscriptRole(path) {
+  if (!path) return null
+  let fd
+  let raw
+  try {
+    const buf = Buffer.alloc(HEAD_SCAN_BYTES)
+    fd = openSync(path, 'r')
+    const len = readSync(fd, buf, 0, buf.length, 0)
+    raw = buf.toString('utf8', 0, len)
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+  if (raw.trimStart().startsWith('<!--')) return extractTaskHeaderRole(raw.slice(0, 8 * 1024))
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    let record
+    try {
+      record = JSON.parse(line)
+    } catch {
+      if (/(?:"user_message"|"USER_INPUT"|"USER"|"role"\s*:\s*"user")/.test(line)) {
+        const m = line.match(ESCAPED_TASK_META_RE)
+        if (m) return m[1].toLowerCase()
+      }
+      continue
+    }
+    if (record?.type === 'USER_INPUT' || record?.type === 'USER') {
+      return extractTaskHeaderRole(record.content ?? record.text)
+    }
+    if (record?.type === 'event_msg' && record.payload?.type === 'user_message') {
+      return extractTaskHeaderRole(record.payload.message)
+    }
+    if (record?.type === 'response_item' && record.payload?.type === 'message' && record.payload?.role === 'user') {
+      const items = Array.isArray(record.payload.content) ? record.payload.content : []
+      const texts = items
+        .map(i => (typeof i === 'string' ? i : i?.text || '').trimStart())
+        .filter(t => t && !CODEX_INJECTED_USER_RE.test(t))
+      if (!texts.length) continue
+      return extractTaskHeaderRole(texts.join('\n'))
+    }
+  }
+  return null
+}
+
+function resolveRole(meta, transcriptPath) {
+  if (isCoordinatorSession(meta)) return 'coordinator'
+  const explicit = normRole(meta?.role) || normRole(process.env.JSK_ROLE)
+  if (explicit) return explicit
+  return readTranscriptRole(transcriptPath)
+}
+
+function watermarkLimits(roleKind, agy) {
+  const defaults = DEFAULT_WATERMARKS[roleKind][agy ? 'agy' : 'codex']
+  return {
+    soft: threshold('JSK_SOFT_WARN_TOKENS', defaults.soft),
+    hard: defaults.hard > 0 ? threshold('JSK_HARD_HANDOFF_TOKENS', defaults.hard) : 0
+  }
+}
+
+function handoffTrigger({ tokens, window, bytes }, agy, hardLimit) {
   if (tokens === undefined) {
     const limit = threshold('JSK_HARD_HANDOFF_BYTES', agy ? 500_000 : 1_500_000)
     return limit > 0 && bytes >= limit ? `transcript=${bytes}B >= ${limit}B` : null
   }
-  const limit = threshold('JSK_HARD_HANDOFF_TOKENS', 150_000)
-  if (limit === 0) return null
-  if (tokens >= limit) return `tokens=${tokens} >= ${limit}`
+  if (hardLimit === 0) return null
+  if (tokens >= hardLimit) return `tokens=${tokens} >= ${hardLimit}`
   if (Number.isSafeInteger(window) && window > 0 && tokens * 100 >= window * 55) return `tokens=${tokens}/${window} >= 55%`
   return null
 }
 
-function softTrigger({ tokens, bytes }, agy) {
+function softTrigger({ tokens, bytes }, agy, softLimit) {
   if (tokens !== undefined) {
-    const limit = threshold('JSK_SOFT_WARN_TOKENS', 120_000)
-    return limit > 0 && tokens >= limit ? `tokens=${tokens} >= ${limit}` : null
+    return softLimit > 0 && tokens >= softLimit ? `tokens=${tokens} >= ${softLimit}` : null
   }
   if (!agy) return null
   const limit = threshold('JSK_SOFT_WARN_BYTES', 250_000)
   return limit > 0 && bytes >= limit ? `transcript=${bytes}B >= ${limit}B` : null
 }
 
-function evaluateWorkerWatermark(usage, agy, meta, { cwd, sessionId, dryRun }) {
-  const wrap = handoffTrigger(usage, agy)
+function evaluateWorkerWatermark(usage, agy, roleKind, meta, { cwd, sessionId, dryRun }) {
+  const { soft: softLimit, hard: hardLimit } = watermarkLimits(roleKind, agy)
+  if (roleKind === 'readonly') {
+    if (usage.tokens === undefined || softLimit === 0 || usage.tokens < softLimit) return null
+    if (!dryRun && hasClaimed(cwd, sessionId, 'softWarned', meta)) return null
+    if (!claimOnce(cwd, sessionId, 'softWarned', dryRun)) return null
+    return { mode: 'readonly-soft', trigger: `tokens=${usage.tokens} >= ${softLimit}` }
+  }
+  const wrap = handoffTrigger(usage, agy, hardLimit)
   if (wrap) {
-    if (!dryRun && meta?.wrapWarned === true) return null
-    if (!dryRun && cwd && sessionId) writeMeta(cwd, sessionId, { ...meta, softWarned: true, wrapWarned: true })
+    if (!dryRun && hasClaimed(cwd, sessionId, 'wrapWarned', meta)) return null
+    if (!claimOnce(cwd, sessionId, 'wrapWarned', dryRun)) return null
+    claimOnce(cwd, sessionId, 'softWarned', dryRun)
     return { mode: 'worker-wrap', trigger: wrap }
   }
-  if (!dryRun && meta?.softWarned === true) return null
-  const soft = softTrigger(usage, agy)
+  if (!dryRun && hasClaimed(cwd, sessionId, 'softWarned', meta)) return null
+  const soft = softTrigger(usage, agy, softLimit)
   if (!soft) return null
-  if (!dryRun && cwd && sessionId) writeMeta(cwd, sessionId, { ...meta, softWarned: true })
+  if (!claimOnce(cwd, sessionId, 'softWarned', dryRun)) return null
   return { mode: 'worker-soft', trigger: soft }
 }
 
@@ -287,12 +408,17 @@ function buildMessage(mode, bound, branch, trigger = null) {
     const banner = 'jsk · 上下文接近压缩水位' + (scope ? ` · ${scope}` : '')
     const triggerNote = trigger ? `（${trigger}）` : ''
     const targetScope = bound ? `${bound} ` : ''
-    const text = `上下文已达软水位阈值${triggerNote}。建议立即：1) 用 checkpoint.mjs 同步 ${targetScope}执行快照与当前 Wave 行；2) 在自动压缩前于当前收口点用 hook.mjs handoff 自动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_TOKENS=0 / JSK_SOFT_WARN_BYTES=0 可关闭）。`
+    const text = `上下文已达软水位阈值${triggerNote}。若本波仅剩收尾/关 PR（≤20 请求）可直接热会话完成；仅在新 Wave / 新轮返修等自然边界交接：1) 用 checkpoint.mjs 同步 ${targetScope}执行快照与当前 Wave 行；2) 用 hook.mjs handoff 自动交接新会话（单会话仅提醒一次，设 JSK_SOFT_WARN_TOKENS=0 / JSK_SOFT_WARN_BYTES=0 可关闭）。`
     return { banner, text }
   }
   if (mode === 'worker-wrap') {
     const banner = `jsk · 上下文逼近压缩区（${trigger}）`
     const text = '请立即停止新排错与扩面改动：1) 保留干净现场（必要时做阶段性 commit）；2) 记录已验/未验命令与当前卡点；3) 若为受托子任务，在回执首行标注 HANDOFF_NEEDED 并尽早交回换新 Fixer 接力，普通会话建议整理现状后开新会话（单会话仅提醒一次，设 JSK_HARD_HANDOFF_TOKENS=0 可关闭）。'
+    return { banner, text }
+  }
+  if (mode === 'readonly-soft') {
+    const banner = `jsk · 只读会话上下文已达收敛水位（${trigger}）`
+    const text = '请停止扩面读取无关文件，基于已收集证据收敛结论并尽快输出结构化报告（单会话仅提醒一次，设 JSK_SOFT_WARN_TOKENS=0 可关闭）。'
     return { banner, text }
   }
   if (mode === 'worker-soft') {
@@ -328,7 +454,7 @@ const POLL_LOOP_RE = new RegExp(
 const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
 
 function isCoordinatorSession(meta) {
-  return meta?.role === 'coordinator' || process.env.JSK_ROLE === 'coordinator'
+  return normRole(meta?.role) === 'coordinator' || normRole(process.env.JSK_ROLE) === 'coordinator'
 }
 
 // Keep shell -c payloads executable while masking quoted arguments such as rg patterns.
@@ -424,10 +550,14 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   const eventName = agy ? event.hookEventName : event?.hook_event_name
   if (eventName !== 'PreToolUse') return null
   if (!isCoordinatorSession(meta)) {
-    if (agy || !event.transcript_path || (!dryRun && meta?.softWarned === true && meta?.wrapWarned === true)) return {}
+    if (agy || !event.transcript_path) return {}
+    if (!dryRun && hasClaimed(cwd, sessionId, 'softWarned', meta) && hasClaimed(cwd, sessionId, 'wrapWarned', meta)) return {}
+    const role = resolveRole(meta, event.transcript_path)
+    const roleKind = READ_ONLY_ROLES.has(role) ? 'readonly' : 'worker'
+    if (!dryRun && roleKind === 'readonly' && hasClaimed(cwd, sessionId, 'softWarned', meta)) return {}
     const usage = transcriptUsage(event.transcript_path, false)
     if (usage.tokens === undefined) return {}
-    const hit = evaluateWorkerWatermark(usage, false, meta, { cwd, sessionId, dryRun })
+    const hit = evaluateWorkerWatermark(usage, false, roleKind, meta, { cwd, sessionId, dryRun })
     if (!hit) return {}
     const toolName = String(event?.tool_name || event?.toolName || '')
     if (!dryRun) {
@@ -466,17 +596,18 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   }
 
   const dispatch = SHELL_TOOLS.has(toolName) && /\borca\s+orchestration\s+worker-start\b/.test(cmdText)
-  const warnTokens = !agy && meta?.softWarned !== true ? threshold('JSK_SOFT_WARN_TOKENS', 120_000) : 0
+  const coordLimits = watermarkLimits('coordinator', agy)
+  const wantSoft = !agy && coordLimits.soft > 0 && (dryRun || !hasClaimed(cwd, sessionId, 'softWarned', meta))
   let additionalContext
-  if (!reason && (dispatch || warnTokens > 0)) {
+  if (!reason && (dispatch || wantSoft)) {
     const usage = transcriptUsage(agy ? event.transcriptPath : event.transcript_path, agy)
     const compactions = Number(meta?.compactionCount) || 0
-    const trigger = compactions >= 1 ? `compactionCount=${compactions}` : handoffTrigger(usage, agy)
+    const trigger = compactions >= 1 ? `compactionCount=${compactions}` : handoffTrigger(usage, agy, coordLimits.hard)
     if (dispatch && trigger) {
       reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再执行 node "${HOOK_PATH}" handoff 自动交接新会话。`
-    } else if (warnTokens > 0 && usage.tokens >= warnTokens) {
-      additionalContext = `jsk · 上下文已达软水位（${usage.tokens} tokens）${scope}。请用 checkpoint.mjs 同步快照，在收口点执行 hook.mjs handoff。`
-      if (!dryRun) writeMeta(cwd, sessionId, { ...meta, softWarned: true })
+    } else if (wantSoft && usage.tokens >= coordLimits.soft && claimOnce(cwd, sessionId, 'softWarned', dryRun)) {
+      const { banner, text } = buildMessage('softwarn', bound, null, `tokens=${usage.tokens} >= ${coordLimits.soft}`)
+      additionalContext = `${banner}\n${text}`
     }
   }
 
@@ -537,22 +668,29 @@ export function reminder(event, { dryRun = false } = {}) {
         mode = 'post'
         isCompaction = true
       } else if (event.transcriptPath) {
-        if (bound || isCoordinatorSession(meta)) {
-          if (dryRun || meta.softWarned !== true) {
+        const role = resolveRole(meta, event.transcriptPath)
+        const isCoord = role === 'coordinator' || (Boolean(bound) && !role)
+        if (isCoord) {
+          if (dryRun || !hasClaimed(cwd, validSessionId, 'softWarned', meta)) {
             const usage = transcriptUsage(event.transcriptPath, true)
-            const soft = softTrigger(usage, true)
-            if (soft) {
-              if (!dryRun && cwd && validSessionId) writeMeta(cwd, validSessionId, { ...meta, softWarned: true })
+            const { soft: softLimit } = watermarkLimits('coordinator', true)
+            const soft = softTrigger(usage, true, softLimit)
+            if (soft && claimOnce(cwd, validSessionId, 'softWarned', dryRun)) {
               mode = 'softwarn'
               watermarkTrigger = soft
             }
           }
-        } else if (dryRun || meta.softWarned !== true || meta.wrapWarned !== true) {
-          const usage = transcriptUsage(event.transcriptPath, true)
-          const hit = evaluateWorkerWatermark(usage, true, meta, { cwd, sessionId: validSessionId, dryRun })
-          if (hit) {
-            mode = hit.mode
-            watermarkTrigger = hit.trigger
+        } else {
+          const roleKind = READ_ONLY_ROLES.has(role) ? 'readonly' : 'worker'
+          const done = !dryRun && hasClaimed(cwd, validSessionId, 'softWarned', meta) &&
+            (roleKind === 'readonly' || hasClaimed(cwd, validSessionId, 'wrapWarned', meta))
+          if (!done) {
+            const usage = transcriptUsage(event.transcriptPath, true)
+            const hit = evaluateWorkerWatermark(usage, true, roleKind, meta, { cwd, sessionId: validSessionId, dryRun })
+            if (hit) {
+              mode = hit.mode
+              watermarkTrigger = hit.trigger
+            }
           }
         }
       }
@@ -582,7 +720,7 @@ export function reminder(event, { dryRun = false } = {}) {
   let banner
   let text
   if (mode) {
-    const branch = cwd && mode !== 'worker-soft' && mode !== 'worker-wrap' ? git(cwd, 'branch', '--show-current') : null
+    const branch = cwd && mode !== 'worker-soft' && mode !== 'worker-wrap' && mode !== 'readonly-soft' ? git(cwd, 'branch', '--show-current') : null
     ;({ banner, text } = buildMessage(mode, bound, branch, watermarkTrigger))
     if (drift) text = `${text}\n${drift}`
   } else {
@@ -712,9 +850,9 @@ function runDoctor(cwd) {
   const sessionId = envSessionId(process.env, { doctor: true })
   const { role } = readMeta(baseDir, sessionId)
   const bound = sessionId ? readBound(baseDir, sessionId) : null
-  const softTokens = threshold('JSK_SOFT_WARN_TOKENS', 120_000)
+  const softTokens = parseThresholdEnv('JSK_SOFT_WARN_TOKENS')
   const warnBytes = threshold('JSK_SOFT_WARN_BYTES', 250_000)
-  const hardTokens = threshold('JSK_HARD_HANDOFF_TOKENS', 150_000)
+  const hardTokens = parseThresholdEnv('JSK_HARD_HANDOFF_TOKENS')
 
   const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
   const globalCodexFile = join(codexHome, 'hooks.json')
@@ -762,8 +900,8 @@ function runDoctor(cwd) {
     `当前会话 ID: ${sessionId || '(未检测到环境变量)'}`,
     `绑定票号: ${bound || '(未绑定)'}`,
     `绑定角色 (role): ${role || '(未绑定)'}${process.env.JSK_ROLE ? ` · JSK_ROLE=${process.env.JSK_ROLE}` : ''}`,
-    `软水位 (JSK_SOFT_WARN_TOKENS): ${softTokens > 0 ? `${softTokens} tokens` : '已关闭 (0)'}（缺 token 时 AGY 字节兜底 JSK_SOFT_WARN_BYTES=${warnBytes > 0 ? `${warnBytes} bytes` : '0'}）`,
-    `高水位 / 硬交接 (JSK_HARD_HANDOFF_TOKENS): ${hardTokens > 0 ? `${hardTokens} tokens / 55%` : '已关闭 (0)'}`,
+    `软水位 (JSK_SOFT_WARN_TOKENS): ${softTokens === null ? '默认 Coordinator Codex 140k/Agy 160k · Worker Codex 190k/Agy 260k · 只读 180k' : (softTokens > 0 ? `${softTokens} tokens` : '已关闭 (0)')}（缺 token 时 AGY 字节兜底 JSK_SOFT_WARN_BYTES=${warnBytes > 0 ? `${warnBytes} bytes` : '0'}）`,
+    `高水位 / 硬交接 (JSK_HARD_HANDOFF_TOKENS): ${hardTokens === null ? '默认 Coordinator Codex 190k/Agy 240k · Worker Codex 230k/Agy 360k / 55%（只读不触发）' : (hardTokens > 0 ? `${hardTokens} tokens / 55%` : '已关闭 (0)')}`,
     `技能锁一致性 (skills-lock.json): ${lockStatus}`,
     'Hook 挂载检查:',
     `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexSession, globalCodexPreTool)}`,
