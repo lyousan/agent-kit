@@ -682,12 +682,14 @@ test('read-only reviewer/scout roles auto-detect from transcript head 8KiB or me
   assert.match(nonRevWrap.hookSpecificOutput.additionalContext, /上下文逼近压缩区/)
   assert.match(nonRevWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
 
-  // R1: Real Codex Orca transcript with ~75 KiB session_meta + developer prefix before TASK meta.
+  // R1: Real Codex Orca transcript with AGENTS.md + environment_context + response_item/user === TASK === at ~75 KiB.
   const realCodexRev = join(cwd, 'real-codex-rev.jsonl')
   const realPrefix = [
     JSON.stringify({ type: 'session_meta', payload: { instructions: 's'.repeat(28_000) } }),
-    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'd'.repeat(48_000) }] } }),
-    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'You are a dispatched worker.\n\nTASK:\n<!-- meta: {"role":"reviewer","workItem":"Batch1","round":1} -->\nReview diff' } })
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'd'.repeat(40_000) }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nfoo\n</INSTRUCTIONS>' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/repo</cwd></environment_context>' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n\n=== TASK ===\n<!-- meta: {"role":"reviewer","workItem":"Batch1","round":2} -->\nReview diff' }] } })
   ].join('\n') + '\n'
   writeFileSync(realCodexRev, realPrefix + codexU(180_000))
   const realRevSoft = runHook({ hook_event_name: 'PreToolUse', session_id: 'real-rev', cwd, transcript_path: realCodexRev, tool_name: 'Bash', tool_input: { command: 'git diff' } }, { cwd })
@@ -699,15 +701,26 @@ test('read-only reviewer/scout roles auto-detect from transcript head 8KiB or me
     {}
   )
 
-  // R1 negative: Implementer quoting reviewer meta, or normal user message followed by a later reviewer quote, stays worker.
+  // R1 negative: leading implementer meta followed by body quoting TASK:/=== TASK === reviewer,
+  // or normal first response_item/user followed by a second response_item/user quoting reviewer, stays worker.
   const implQuotesRev = join(cwd, 'impl-quotes-rev.jsonl')
   writeFileSync(implQuotesRev, [
     JSON.stringify({ type: 'session_meta', payload: { instructions: 's'.repeat(12_000) } }),
-    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Preamble\n\nTASK:\n<!-- meta: {"role":"implementer","round":1} -->\nVerify <!-- meta: {"role":"reviewer"} --> handling' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: '<!-- meta: {"role":"implementer","round":1} -->\nBody cites:\nTASK:\n<!-- meta: {"role":"reviewer"} -->' } }),
     codexU(230_000)
   ].join('\n') + '\n')
   const implWrap = runHook({ hook_event_name: 'PreToolUse', session_id: 'impl-q', cwd, transcript_path: implQuotesRev, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd })
   assert.match(implWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
+
+  const codexSecondTurnRev = join(cwd, 'codex-second-turn-rev.jsonl')
+  writeFileSync(codexSecondTurnRev, [
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Normal first user question without meta' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '=== TASK ===\n<!-- meta: {"role":"reviewer"} -->' }] } }),
+    codexU(230_000)
+  ].join('\n') + '\n')
+  const secondTurnWrap = runHook({ hook_event_name: 'PreToolUse', session_id: 'second-turn', cwd, transcript_path: codexSecondTurnRev, tool_name: 'Bash', tool_input: { command: 'git status' } }, { cwd })
+  assert.match(secondTurnWrap.hookSpecificOutput.additionalContext, /HANDOFF_NEEDED/)
 
   const agyNormalThenQuote = join(cwd, 'agy-normal-quote.jsonl')
   writeFileSync(agyNormalThenQuote, [

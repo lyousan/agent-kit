@@ -251,9 +251,10 @@ const DEFAULT_WATERMARKS = {
 }
 const READ_ONLY_ROLES = new Set(['reviewer', 'scout'])
 const HEAD_SCAN_BYTES = 256 * 1024
-const TASK_HEADER_RE = /(?:^|\n)TASK\s*:\s*/i
+const TASK_HEADER_RE = /(?:^|\n)(?:={3,}\s*TASK\s*={3,}|TASK\s*:)\s*/i
 const LEADING_META_ROLE_RE = /^<!--\s*meta:(?:(?!-->).){0,400}?"role"\s*:\s*"([a-z][a-z0-9_-]*)"/i
-const ESCAPED_TASK_META_RE = /(?:^|\\n)TASK\s*:\s*(?:\\n|\s)*<!--\s*meta:(?:(?!-->).){0,400}?\\*"role\\*"\s*:\s*\\*"([a-z][a-z0-9_-]*)\\*"/i
+const ESCAPED_TASK_META_RE = /(?:^|\\n)(?:={3,}\s*TASK\s*={3,}|TASK\s*:)\s*(?:\\n|\s)*<!--\s*meta:(?:(?!-->).){0,400}?\\*"role\\*"\s*:\s*\\*"([a-z][a-z0-9_-]*)\\*"/i
+const CODEX_INJECTED_USER_RE = /^(?:#\s*AGENTS\.md\b|<(?:environment_context|permissions\b|INSTRUCTIONS|user_instructions|collaboration_mode|app-context|turn_aborted)\b)/i
 
 function normRole(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -283,8 +284,11 @@ export function claimOnce(cwd, sessionId, flag, dryRun = false) {
 function extractTaskHeaderRole(text) {
   if (typeof text !== 'string' || !text) return null
   const head = text.trimStart()
+  const direct = head.slice(0, 512).match(LEADING_META_ROLE_RE)
+  if (direct) return direct[1].toLowerCase()
   const taskMatch = head.match(TASK_HEADER_RE)
-  const start = taskMatch ? taskMatch.index + taskMatch[0].length : 0
+  if (!taskMatch) return null
+  const start = taskMatch.index + taskMatch[0].length
   const m = head.slice(start, start + 512).trimStart().match(LEADING_META_ROLE_RE)
   return m ? m[1].toLowerCase() : null
 }
@@ -324,10 +328,11 @@ function readTranscriptRole(path) {
     }
     if (record?.type === 'response_item' && record.payload?.type === 'message' && record.payload?.role === 'user') {
       const items = Array.isArray(record.payload.content) ? record.payload.content : []
-      for (const item of items) {
-        const role = extractTaskHeaderRole(typeof item === 'string' ? item : item?.text)
-        if (role) return role
-      }
+      const texts = items
+        .map(i => (typeof i === 'string' ? i : i?.text || '').trimStart())
+        .filter(t => t && !CODEX_INJECTED_USER_RE.test(t))
+      if (!texts.length) continue
+      return extractTaskHeaderRole(texts.join('\n'))
     }
   }
   return null
