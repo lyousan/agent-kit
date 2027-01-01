@@ -258,3 +258,18 @@ test('CLI --help exits 0', () => {
   assert.match(res.stdout, /--interval/)
   assert.match(res.stdout, /--timeout/)
 })
+
+test('merge-gate appends terminal event only via appendJskEvent wiring', () => {
+  const src = spawnSync(process.execPath, ['-e', "import('node:fs').then(fs => console.log(fs.readFileSync(process.argv[1],'utf8')))", script], { encoding: 'utf8' }).stdout
+  assert.match(src, /JSK_HOOK_NO_RECORD/)
+  assert.match(src, /kind:\s*'merge_gate'/)
+  assert.match(src, /outcome:\s*'timeout'/)
+  // Ensure watch block only appends on terminal states (2 calls, none on pending) and non-watch appends once
+  const watchStart = src.indexOf('if (values.watch)')
+  const nonWatchStart = src.lastIndexOf('const result = inspectOnce({ cwd, repo, prNumber')
+  assert.ok(watchStart >= 0 && nonWatchStart > watchStart)
+  const watchBlock = src.slice(watchStart, nonWatchStart)
+  assert.equal((watchBlock.match(/appendJskEvent\(/g) || []).length, 2)
+  const nonWatchBlock = src.slice(nonWatchStart)
+  assert.equal((nonWatchBlock.match(/appendJskEvent\(/g) || []).length, 1)
+})

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { appendFileSync, mkdirSync, realpathSync, renameSync, statSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -8,6 +9,22 @@ import { parseArgs } from 'node:util'
 const ALLOWED_RUN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed? ?out|tls handshake|http 50[0234]|bad gateway|service unavailable|gateway timeout|stream error|http2|goaway|internal_error/i
 const syncSleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+// Self-contained copy (skills are installed and hashed independently).
+function appendJskEvent(cwd, entry) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return
+  try {
+    const baseDir = resolve(cwd || process.cwd())
+    const g = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: baseDir, encoding: 'utf8', timeout: 500 })
+    const commonDir = g.status === 0 ? g.stdout.trim() || null : null
+    const file = join(commonDir ? join(resolve(baseDir, commonDir), 'jsk-sessions') : join(baseDir, '.jsk', 'sessions'), 'events.jsonl')
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    try {
+      if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
+    } catch {}
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+  } catch {}
+}
 
 export function repoFromUrl(url) {
   const m = String(url || '').trim().match(/github\.com[:/]([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+?)(?:\.git)?$/i)
@@ -357,17 +374,47 @@ async function main() {
         lastLine = state.line
       }
       if (state.code !== null) {
+        appendJskEvent(cwd, {
+          kind: 'merge_gate',
+          pr: result.pr,
+          outcome: state.action === 'fail' ? 'blocked' : state.action,
+          blockCount: result.blocks.length,
+          hardFail: Boolean(result.hardFail),
+          drift: Boolean(result.drift),
+          headSha: result.headSha ? result.headSha.slice(0, 12) : null,
+          baseRef: result.baseRef || null
+        })
         process.exitCode = state.code
         return
       }
       await delay(Math.min(rawInterval * 1000, deadline - Date.now()))
     }
+    appendJskEvent(cwd, {
+      kind: 'merge_gate',
+      pr: Number(prNumber),
+      outcome: 'timeout',
+      blockCount: 0,
+      hardFail: false,
+      drift: false,
+      headSha: null,
+      baseRef: null
+    })
     console.log(`[WATCH] PR #${prNumber} timeout after ${rawTimeout}s`)
     process.exitCode = 1
     return
   }
 
   const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
+  appendJskEvent(cwd, {
+    kind: 'merge_gate',
+    pr: result.pr,
+    outcome: result.ok ? 'pass' : result.drift ? 'drift' : 'blocked',
+    blockCount: result.blocks.length,
+    hardFail: Boolean(result.hardFail),
+    drift: Boolean(result.drift),
+    headSha: result.headSha ? result.headSha.slice(0, 12) : null,
+    baseRef: result.baseRef || null
+  })
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2))

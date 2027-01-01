@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -35,6 +35,22 @@ function metaPath(cwd, sessionId) {
 
 function lastFirePath(cwd, client = 'unknown') {
   return join(pointerDir(cwd), `last-fire-${client}.json`)
+}
+
+export function eventsPath(cwd) {
+  return join(pointerDir(cwd), 'events.jsonl')
+}
+
+function appendJskEvent(cwd, entry) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return
+  try {
+    const file = eventsPath(cwd || process.cwd())
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    try {
+      if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
+    } catch {}
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+  } catch {}
 }
 
 function writeAtomic(file, content) {
@@ -621,12 +637,22 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
     if (!hit) return {}
     const toolName = String(event?.tool_name || event?.toolName || '')
     if (!dryRun) {
-      recordLastFire(cwd || process.cwd(), {
+      const targetCwd = cwd || process.cwd()
+      recordLastFire(targetCwd, {
         client: 'codex',
         event: 'PreToolUse',
         tool: toolName,
         bound: bound || null,
         injected: true
+      })
+      appendJskEvent(targetCwd, {
+        kind: 'watermark',
+        client: 'codex',
+        mode: hit.mode,
+        role: roleKind,
+        trigger: hit.trigger,
+        sessionKey: sessionId ? sessionKey(sessionId) : null,
+        bound: bound || null
       })
     }
     const { banner, text } = buildMessage(hit.mode, bound, null, hit.trigger)
@@ -640,10 +666,13 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   const cmdText = maskLiterals(rawCommand)
   const scope = bound ? `（当前绑定 ${bound}）` : ''
   let reason = null
+  let guardRule = null
 
   if (toolName === 'write_stdin' || POLL_LOOP_RE.test(cmdText)) {
+    guardRule = 'poll_loop'
     reason = `Coordinator 硬护栏${scope}：禁止轮询、长等待、write_stdin 和 worker-read。可单次查 inbox 或 worker-show，短重试限 1–5 秒。派工后结束回合等待 Orca 唤醒，CI 用 merge-gate.mjs --watch。`
   } else if (SHELL_TOOLS.has(toolName) && HEAVY_BUILD_RE.test(cmdText)) {
+    guardRule = 'heavy_build'
     reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证命令。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
   } else if (WRITE_TOOLS.has(toolName) || /\*\*\* (?:Update|Add|Delete) File:/.test(rawCommand)) {
     const targetBase = resolve((typeof toolArgs?.cwd === 'string' && toolArgs.cwd.trim()) || cwd || process.cwd())
@@ -651,6 +680,7 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
     const worktreeRoot = gitRoot ? realPathNearest(gitRoot) : null
     const blockedHit = extractWriteTargets(toolArgs).find(p => isBlockedWritePath(p, targetBase, worktreeRoot))
     if (blockedHit) {
+      guardRule = 'repo_write'
       reason = `Coordinator 硬护栏${scope}：禁止直接改写当前 worktree 或仓内文件（${blockedHit}）；仅放行 /tmp/ 与 /chat-scratch/ 临时草稿，请派发 Implementer / Fixer 在独立 worktree 中修改。`
     }
   }
@@ -659,26 +689,50 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   const coordLimits = watermarkLimits('coordinator', agy)
   const wantSoft = !agy && coordLimits.soft > 0 && (dryRun || !hasClaimed(cwd, sessionId, 'softWarned', meta))
   let additionalContext
+  let coordSoftTrigger = null
   if (!reason && (dispatch || wantSoft)) {
     const usage = transcriptUsage(agy ? event.transcriptPath : event.transcript_path, agy)
     const compactions = Number(meta?.compactionCount) || 0
     const trigger = compactions >= 1 ? `compactionCount=${compactions}` : handoffTrigger(usage, agy, coordLimits.hard)
     if (dispatch && trigger) {
+      guardRule = 'hard_dispatch'
       reason = `Coordinator 硬护栏${scope}：已命中硬交接阈值（${trigger}），禁止继续派发新 Worker。请先用 checkpoint.mjs 同步快照，再执行 node "${HOOK_PATH}" handoff 自动交接新会话。`
     } else if (wantSoft && usage.tokens >= coordLimits.soft && claimOnce(cwd, sessionId, 'softWarned', dryRun)) {
-      const { banner, text } = buildMessage('softwarn', bound, null, `tokens=${usage.tokens} >= ${coordLimits.soft}`)
+      coordSoftTrigger = `tokens=${usage.tokens} >= ${coordLimits.soft}`
+      const { banner, text } = buildMessage('softwarn', bound, null, coordSoftTrigger)
       additionalContext = `${banner}\n${text}`
     }
   }
 
   if (!dryRun) {
-    recordLastFire(cwd || process.cwd(), {
+    const targetCwd = cwd || process.cwd()
+    recordLastFire(targetCwd, {
       client: agy ? 'agy' : 'codex',
       event: 'PreToolUse',
       tool: toolName,
       bound: bound || null,
       injected: Boolean(reason || additionalContext)
     })
+    if (reason) {
+      appendJskEvent(targetCwd, {
+        kind: 'guard_denied',
+        client: agy ? 'agy' : 'codex',
+        rule: guardRule,
+        tool: toolName,
+        sessionKey: sessionId ? sessionKey(sessionId) : null,
+        bound: bound || null
+      })
+    } else if (coordSoftTrigger) {
+      appendJskEvent(targetCwd, {
+        kind: 'watermark',
+        client: 'codex',
+        mode: 'coord_soft',
+        role: 'coordinator',
+        trigger: coordSoftTrigger,
+        sessionKey: sessionId ? sessionKey(sessionId) : null,
+        bound: bound || null
+      })
+    }
   }
   if (reason) return preToolDeny(agy, reason)
   return additionalContext ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext } } : {}
@@ -773,7 +827,34 @@ export function reminder(event, { dryRun = false } = {}) {
   const { drift, actual } = isSessionStart && cwd ? inspectSkills(cwd) : {}
   const injected = Boolean(mode || drift)
   if (!dryRun) {
-    recordLastFire(cwd || process.cwd(), { client, event: eventName, source, bound, injected, skillHash: actual })
+    const targetCwd = cwd || process.cwd()
+    const sKey = validSessionId ? sessionKey(validSessionId) : null
+    recordLastFire(targetCwd, { client, event: eventName, source, bound, injected, skillHash: actual })
+    if (isCompaction) {
+      appendJskEvent(targetCwd, {
+        kind: 'compaction',
+        client,
+        mode: 'post',
+        role: resolveRole(meta, agy ? event.transcriptPath : event.transcript_path) || null,
+        sessionKey: sKey,
+        bound: bound || null
+      })
+    } else if (mode === 'pre') {
+      appendJskEvent(targetCwd, { kind: 'compaction', client, mode: 'pre', sessionKey: sKey, bound: bound || null })
+    }
+    if (mode === 'softwarn' || mode === 'worker-soft' || mode === 'worker-wrap' || mode === 'readonly-soft') {
+      appendJskEvent(targetCwd, {
+        kind: 'watermark',
+        client,
+        mode: mode === 'softwarn' ? 'coord_soft' : mode,
+        trigger: watermarkTrigger,
+        sessionKey: sKey,
+        bound: bound || null
+      })
+    }
+    if (drift) {
+      appendJskEvent(targetCwd, { kind: 'skill_drift', client, sessionKey: sKey, bound: bound || null })
+    }
   }
   if (!injected) return {}
 
@@ -1226,6 +1307,15 @@ export function handoffCoordinator(cwd, options = {}, env = process.env) {
   if (!launchRes.ok || launchRes.json?.ok === false || !newHandle) {
     const opId = launchRes.json?.error?.operationId || launchRes.json?.result?.operationId || launchRes.json?.operationId || launch?.operationId || null
     const msg = launchRes.json?.error?.message || launchRes.stderr.trim() || launchRes.stdout.trim() || launchRes.error || 'orca agent launch 失败'
+    appendJskEvent(baseDir, {
+      kind: 'handoff',
+      ok: false,
+      agent,
+      target: target || null,
+      runId,
+      sessionKey: sessionId ? sessionKey(sessionId) : null,
+      error: String(msg).slice(0, 160)
+    })
     throw new Error(`交接拉起新会话失败：${msg}${opId ? `；请用 --retry-launch ${opId} 重试，切勿裸重开` : ''}`)
   }
 
@@ -1262,6 +1352,15 @@ export function handoffCoordinator(cwd, options = {}, env = process.env) {
     unbindTarget(baseDir, sessionId)
     cleanHandedOffPointers(pointerDir(baseDir), sessionId)
   }
+  appendJskEvent(baseDir, {
+    kind: 'handoff',
+    ok: true,
+    agent,
+    target: target || null,
+    runId,
+    sessionKey: sessionId ? sessionKey(sessionId) : null,
+    warningsCount: warnings.length
+  })
 
   return { dryRun: false, agent, target: target || null, runId, newHandle, outcomeKind, promptOutcome, newTitle, oldTitle, worktreeSelector, warnings }
 }

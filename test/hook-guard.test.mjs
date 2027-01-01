@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { evaluateCoordinatorPreToolUse, reminder } from '../skills/jsk-workflow-orca/scripts/hook.mjs'
+import { evaluateCoordinatorPreToolUse, eventsPath, reminder } from '../skills/jsk-workflow-orca/scripts/hook.mjs'
 
 for (const key of Object.keys(process.env)) if (key.startsWith('JSK_')) delete process.env[key]
 
@@ -68,4 +68,43 @@ test('worker-wrap limits warm completion to verified work and hands back fresh f
   assert.equal(hookSpecificOutput.permissionDecision, undefined)
   assert.match(hookSpecificOutput.additionalContext, /已通过.*10–15 请求.*收尾/)
   assert.match(hookSpecificOutput.additionalContext, /新红灯.*HANDOFF_NEEDED/)
+})
+
+test('events.jsonl records guard_denied with sha256 sessionKey, rotates at 2MB, and respects JSK_HOOK_NO_RECORD', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-events-'))
+  t.after(() => {
+    delete process.env.JSK_HOOK_NO_RECORD
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const evFile = eventsPath(dir)
+  evaluateCoordinatorPreToolUse(
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'cargo test' } },
+    { cwd: dir, sessionId: 'raw-secret-id', meta: { role: 'coordinator' }, dryRun: false }
+  )
+  assert.equal(existsSync(evFile), true)
+  const raw = readFileSync(evFile, 'utf8').trim()
+  const rec = JSON.parse(raw)
+  assert.equal(rec.kind, 'guard_denied')
+  assert.equal(rec.rule, 'heavy_build')
+  assert.ok(/^[a-f0-9]{64}$/.test(rec.sessionKey))
+  assert.ok(!raw.includes('raw-secret-id'))
+
+  // Rotation at >= 2MB
+  writeFileSync(evFile, 'x'.repeat(2 * 1024 * 1024 + 10))
+  evaluateCoordinatorPreToolUse(
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'sleep 20' } },
+    { cwd: dir, sessionId: 'raw-secret-id', meta: { role: 'coordinator' }, dryRun: false }
+  )
+  assert.equal(existsSync(`${evFile}.1`), true)
+  const rotated = JSON.parse(readFileSync(evFile, 'utf8').trim())
+  assert.equal(rotated.rule, 'poll_loop')
+
+  // Suppression via JSK_HOOK_NO_RECORD=1
+  process.env.JSK_HOOK_NO_RECORD = '1'
+  const before = readFileSync(evFile, 'utf8')
+  evaluateCoordinatorPreToolUse(
+    { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'node --test' } },
+    { cwd: dir, sessionId: 'raw-secret-id', meta: { role: 'coordinator' }, dryRun: false }
+  )
+  assert.equal(readFileSync(evFile, 'utf8'), before)
 })

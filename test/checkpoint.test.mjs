@@ -455,3 +455,13 @@ test('resolveDeferredItem handles index, unique substring, errors, redaction and
   assert.throws(() => resolveDeferredItem(bySub.body, { match: '3', disposition: 'Bearer abc' }), /敏感凭据/)
   assert.throws(() => resolveDeferredItem(bySub.body, { match: '3', disposition: 'a\nb' }), /换行/)
 })
+
+test('checkpoint emits no events.jsonl in local --input preview mode', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-cp-ev-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const input = join(dir, 'plan.md')
+  writeFileSync(input, samplePlan)
+  const res = spawnSync(process.execPath, [script, 'row', '--input', input, '--wave', '1', '--status', '施工中'], { cwd: dir, encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  assert.throws(() => readFileSync(join(dir, '.jsk', 'sessions', 'events.jsonl'), 'utf8'))
+})

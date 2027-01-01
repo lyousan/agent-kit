@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { bindTarget } from './hook.mjs'
@@ -125,6 +126,34 @@ function tryAutoBind(cwd, issue) {
   try {
     bindTarget(cwd, `#${issue}`)
   } catch {}
+}
+
+function appendJskEvent(cwd, entry) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return
+  try {
+    const baseDir = resolve(cwd || process.cwd())
+    const g = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: baseDir, encoding: 'utf8', timeout: 500 })
+    const commonDir = g.status === 0 ? g.stdout.trim() || null : null
+    const file = join(commonDir ? join(resolve(baseDir, commonDir), 'jsk-sessions') : join(baseDir, '.jsk', 'sessions'), 'events.jsonl')
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    try {
+      if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
+    } catch {}
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+  } catch {}
+}
+
+function writeAndRecord(cwd, action, issue, extra, fn) {
+  try {
+    const res = fn()
+    appendJskEvent(cwd, { kind: 'checkpoint', action, issue: String(issue), ok: true, ...extra })
+    return res
+  } catch (err) {
+    if (/变化|冲突|revision/i.test(err?.message || '')) {
+      appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false, ...extra })
+    }
+    throw err
+  }
 }
 
 export function formatSnapshotField(field, value, { full = false, limit = SUMMARY_FIELD_LIMIT } = {}) {
@@ -629,12 +658,15 @@ function main() {
     const markers = markerSet(repo).impl
     const reader = () => readMarked(repo, issue, markers, '执行快照')
     const current = reader()
-    if (current.revision !== expected) throw new Error('执行评论版本已变化，请先 summary')
+    if (current.revision !== expected) {
+      appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false })
+      throw new Error('执行评论版本已变化，请先 summary')
+    }
     const existing = current.comment
     const marker = existing ? markers.find(m => normalizeBody(existing.body).startsWith(m)) : markers[0]
     const draft = draftArg === '-' ? readFileSync(0, 'utf8') : readFileSync(draftArg, 'utf8')
     const body = buildSnapshotBody(issue, draft, marker)
-    const res = writeVerified(repo, issue, current, body, reader)
+    const res = writeAndRecord(cwd, 'save', issue, {}, () => writeVerified(repo, issue, current, body, reader))
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
@@ -649,14 +681,17 @@ function main() {
     const markers = markerSet(repo).impl
     const reader = () => readMarked(repo, issue, markers, '执行快照')
     const current = reader()
-    if (!current.comment || current.revision !== expected) throw new Error('执行评论不存在或版本已变化，请先 summary')
+    if (!current.comment || current.revision !== expected) {
+      if (values.apply) appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false })
+      throw new Error('执行评论不存在或版本已变化，请先 summary')
+    }
     const { body, applied } = patchSnapshotBody(current.comment.body, updates)
     if (!values.apply) {
       tryAutoBind(cwd, issue)
       console.log(`preview ${current.revision} ${JSON.stringify(applied)}`)
       return
     }
-    const res = writeVerified(repo, issue, current, body, reader, latest => {
+    const res = writeAndRecord(cwd, 'patch', issue, {}, () => writeVerified(repo, issue, current, body, reader, latest => {
       for (const field of Object.keys(applied)) {
         const pattern = new RegExp(`^- ${field}[：:]`)
         const lines = text => normalizeBody(text).split('\n').filter(line => pattern.test(line))
@@ -665,7 +700,7 @@ function main() {
         if (prev.length !== 1 || next.length !== 1 || prev[0] !== next[0]) return
       }
       return patchSnapshotBody(latest, updates).body
-    })
+    }))
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
@@ -688,7 +723,10 @@ function main() {
     const reader = () => readMarked(repo, issue, markers, 'Wave 计划', values['comment-id'])
     const current = reader()
     if (!current.comment) throw new Error(`#${issue} 中未找到 Wave 计划评论`)
-    if (values.apply && current.revision !== values.revision) throw new Error('计划版本已变化，请重新预览核对人工编辑')
+    if (values.apply && current.revision !== values.revision) {
+      appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false, wave: String(values.wave) })
+      throw new Error('计划版本已变化，请重新预览核对人工编辑')
+    }
     const update = body => updatePlanRow(body, values.wave, updates, repo.split('/')[1])
     let info = update(current.comment.body)
     if (values.output) writeFileSync(values.output, info.body, 'utf8')
@@ -697,13 +735,13 @@ function main() {
       console.log(showRowPreview(info, current.revision))
       return
     }
-    const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+    const res = writeAndRecord(cwd, 'row', issue, { wave: String(values.wave) }, () => writeVerified(repo, issue, current, info.body, reader, latest => {
       const next = update(latest)
       if (next.row !== info.row || next.before !== info.before) return
       info = next
       if (values.output) writeFileSync(values.output, info.body, 'utf8')
       return info.body
-    })
+    }))
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n${showRowPreview(info)}`)
     return
@@ -758,24 +796,30 @@ function main() {
       if (values.apply && !values.revision) throw new Error('--apply 必须提供 --revision')
       const current = reader()
       if (!current.comment) throw new Error(`#${issue} 中未找到非阻塞暂存评论`)
-      if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+      if (values.apply && current.revision !== values.revision) {
+        appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false })
+        throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+      }
       const resolve = body => resolveDeferredItem(body, { match: values.match, disposition: values.disposition, repoName })
       const info = resolve(current.comment.body)
       if (!values.apply) {
         console.log(`revision ${current.revision}\n[preview] defer resolve #${info.index} (changed=${info.changed})\n- ${info.before}\n+ ${info.after}`)
         return
       }
-      const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+      const res = writeAndRecord(cwd, 'defer_resolve', issue, {}, () => writeVerified(repo, issue, current, info.body, reader, latest => {
         if (!deferredPrefixUnchanged(current.comment.body, latest, repoName)) return
         const next = resolve(latest)
         if (next.index === info.index && next.before === info.before) return next.body
-      })
+      }))
       console.log(`revision ${res.revision}\n${res.comment.html_url}\n- ${info.before}\n+ ${info.after}`)
       return
     }
     if (values.apply && !values.revision) throw new Error('--apply 必须提供 --revision（首次创建传 new）')
     const current = reader()
-    if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+    if (values.apply && current.revision !== values.revision) {
+      appendJskEvent(cwd, { kind: 'checkpoint', action: 'conflict', issue: String(issue), ok: false })
+      throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
+    }
     const marker = current.comment ? markers.find(m => normalizeBody(current.comment.body).startsWith(m)) : markers[0]
     const append = body => appendDeferredItem(body, {
       issue,
@@ -791,11 +835,11 @@ function main() {
       console.log(`revision ${current.revision}\n[preview] defer (changed=${info.changed})\n+ ${info.line}`)
       return
     }
-    const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+    const res = writeAndRecord(cwd, 'defer_add', issue, {}, () => writeVerified(repo, issue, current, info.body, reader, latest => {
       if (!deferredPrefixUnchanged(current.comment.body, latest, repoName)) return
       const next = append(latest)
       if (next.changed && deferredPrefixUnchanged(latest, next.body, repoName)) return next.body
-    })
+    }))
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n+ ${info.line}`)
     return
   }
