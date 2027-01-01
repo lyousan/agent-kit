@@ -97,7 +97,7 @@ function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
   const curScope = getTargetScope(target)
   const curStart = target?.windowStart || null
   const curEnd = target?.windowEnd || null
-  const clusters = []
+  let clusters = []
 
   for (const e of priorLedgerEntries || []) {
     if (!e || e.formulaVersion !== FORMULA_VERSION) continue
@@ -118,15 +118,18 @@ function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
     const eEnd = e.windowEnd ?? et?.windowEnd ?? null
     if (isSameOrOverlappingWindow(curStart, curEnd, eStart, eEnd)) continue
 
-    // Cluster prior replays by same target + same runId or >=80% overlapping window, keeping latest
-    const matchIdx = clusters.findIndex(existing => isSamePriorCluster(existing, e, curScope))
-    if (matchIdx === -1) {
+    // Cluster prior replays by same target + same runId or >=80% overlapping window, removing ALL overlapping older entries
+    const overlapping = clusters.filter(existing => isSamePriorCluster(existing, e, curScope))
+    if (!overlapping.length) {
       clusters.push(e)
     } else {
-      const prevTs = entryTsMs(clusters[matchIdx])
       const curTs = entryTsMs(e)
-      if (prevTs === null || curTs === null || curTs >= prevTs) {
-        clusters.splice(matchIdx, 1)
+      const maxPrevTs = overlapping.reduce((max, item) => {
+        const t = entryTsMs(item)
+        return t !== null && (max === null || t > max) ? t : max
+      }, null)
+      if (maxPrevTs === null || curTs === null || curTs >= maxPrevTs) {
+        clusters = clusters.filter(existing => !isSamePriorCluster(existing, e, curScope))
         clusters.push(e)
       }
     }

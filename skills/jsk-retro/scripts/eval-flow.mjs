@@ -1354,7 +1354,11 @@ function main() {
         const mergedExtraRepos = [...new Set([normRepoRoot, ...effectiveExtraRepos.map(p => resolve(p))])]
         const retryArgs = mergedExtraRepos.flatMap(p => ['--extra-repo', p])
         const retry = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', ...retryArgs], { timeout: 30_000 })
-        if (retry.ok && isValidRunReport(retry.data, values.run)) report = retry.data
+        if (!retry.ok || !isValidRunReport(retry.data, values.run)) {
+          const detail = !retry.ok ? retry.error : `返回 subject.id=${retry.data?.subject?.id || 'missing'} 与目标不匹配`
+          throw new Error(`主仓重试拉取 Run 复盘失败 (${values.run}): ${detail}`)
+        }
+        report = retry.data
       }
       bundle = { catalog, runs: { runs: [] }, sessions: { items: [] }, scopeRetro: null, runRetros: { [values.run]: report } }
       runsTotal = 1

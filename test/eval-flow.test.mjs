@@ -1076,3 +1076,60 @@ test('Round 2 #5 & #6 (R7a/R7b): explicit event.runId blocks cross-run inheritan
   const dataProj = JSON.parse(resProj.stdout)
   assert.equal(dataProj.units.find(u => u.id === 'run_W').dimensions.flow, 92)
 })
+
+test('Round 3 #1 (R2/R6): live --run retry returning {} or mismatched subject.id exits 1 instead of silently using initial fetch', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const extraRepo = mkdtempSync(join(tmpdir(), 'jsk-r3-extra-'))
+  t.after(() => rmSync(extraRepo, { recursive: true, force: true }))
+  const deletedWt = join(root, 'deleted-wt-r3')
+  const fakeBin = join(outDir, 'fake-insighter-r3-retry.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const mode = process.env.RETRY_BAD_MODE
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({
+    projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }],
+    workspaces: [{ id: 'wt-1', projectId: 'proj-1', path: ${JSON.stringify(deletedWt)} }]
+  }))
+  process.exit(0)
+}
+const extras = []
+for (let i = 0; i < args.length; i++) if (args[i] === '--extra-repo') extras.push(args[i + 1])
+const isRetry = extras.includes(${JSON.stringify(root)})
+if (isRetry) {
+  if (mode === 'empty') {
+    console.log('{}')
+    process.exit(0)
+  }
+  console.log(JSON.stringify({
+    subject: { id: 'run_B', label: 'Wrong Run', workspacePaths: [${JSON.stringify(deletedWt)}], linkCounts: { exact: 1, inferred: 0, unlinked: 0 } },
+    facts: { totalTokens: 100_000, costCoveragePct: 100, wallMs: 100_000, llmMs: 60_000, toolMs: 40_000, waitMs: 0, sessionCount: 1, requestCount: 10, taskCount: 1, dispatchCount: 1, reworkTotal: 0 },
+    breakdowns: { byRole: [], bottlenecks: [], topSessions: [] },
+    eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+    findings: [],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 1, filesChanged: 1, insertions: 10, deletions: 0 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+// Initial fetch: valid subject.id=run_A, deleted worktree with zero commits -> triggers main-repo retry
+console.log(JSON.stringify({
+  subject: { id: 'run_A', label: 'Run A', workspacePaths: [${JSON.stringify(deletedWt)}], linkCounts: { exact: 1, inferred: 0, unlinked: 0 }, coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 } },
+  facts: { totalTokens: 120_000, costCoveragePct: 100, wallMs: 100_000, llmMs: 60_000, toolMs: 40_000, waitMs: 0, sessionCount: 1, requestCount: 10, taskCount: 1, dispatchCount: 1, reworkTotal: 0 },
+  breakdowns: { byRole: [{ key: 'implementer', dispatches: 1 }], bottlenecks: [], topSessions: [] },
+  eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+  findings: [],
+  codeOutput: { attribution: 'worktree_window', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 },
+  contextSamples: []
+}))
+`, { mode: 0o755 })
+
+  for (const mode of ['empty', 'mismatch']) {
+    const res = spawnSync(process.execPath, [
+      script, '--run', 'run_A', '--extra-repo', extraRepo, '--insighter-bin', fakeBin,
+      '--out', outDir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8', env: { ...process.env, RETRY_BAD_MODE: mode } })
+    assert.equal(res.status, 1, `retry mode=${mode} must exit 1, got ${res.status}`)
+    assert.match(res.stderr, /主仓重试拉取 Run 复盘失败/)
+  }
+})

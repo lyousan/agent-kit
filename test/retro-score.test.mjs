@@ -467,3 +467,56 @@ test('R9 Round 2: clusters >=80% overlapping prior ledger entries keeping latest
   assert.equal(ev.alert.exitCode, 0)
   assert.ok(!ev.alert.reasons.some(r => r.startsWith('score_drop_vs_baseline')))
 })
+
+test('R9 Round 3: later 48h window removes ALL overlapping prior daily entries [80, 100] leaving [90] so next 87 exits 0', () => {
+  const mkEntry = (startIso, endIso, score, tsIso) => ({
+    ts: tsIso,
+    formulaVersion: FORMULA_VERSION,
+    target: { scope: 'project', project: 'demo', windowStart: startIso, windowEnd: endIso },
+    windowStart: startIso,
+    windowEnd: endIso,
+    primaryScore: score,
+    anomalyCodes: []
+  })
+  const prior = [
+    mkEntry('2026-04-01T00:00:00.000Z', '2026-04-02T00:00:00.000Z', 80, '2026-04-02T00:00:00.000Z'),
+    mkEntry('2026-04-02T00:00:00.000Z', '2026-04-03T00:00:00.000Z', 100, '2026-04-03T00:00:00.000Z'),
+    // 48h window covering both prior days -> must evict BOTH 80 and 100, leaving only [90]
+    mkEntry('2026-04-01T00:00:00.000Z', '2026-04-03T00:00:00.000Z', 90, '2026-04-03T00:05:00.000Z')
+  ]
+  const curUnit = makeHealthyRun({
+    id: 'run_day3',
+    metrics: {
+      ...makeHealthyRun().metrics,
+      compactionCount: 1,
+      peakContextPct: 95,
+      toolMs: 270_000,
+      llmMs: 30_000,
+      wallMs: 300_000,
+      waitMs: 0,
+      waitBreakdown: { humanGateMs: 0, workerWaitMs: 0 },
+      topBottleneckSharePct: 70,
+      topNodeSharePct: 75
+    },
+    codeOutput: {
+      ...makeHealthyRun().codeOutput,
+      costPer100LinesUsd: 12
+    }
+  })
+  const ev = aggregateEvaluation({
+    target: {
+      scope: 'project',
+      project: 'demo',
+      windowStart: '2026-04-03T00:00:00.000Z',
+      windowEnd: '2026-04-04T00:00:00.000Z'
+    },
+    units: [curUnit],
+    priorLedgerEntries: prior,
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(ev.trend.priorEntryCount, 1)
+  assert.equal(ev.trend.rollingBaseline, 90) // only [90], NOT avg(100, 90)=95
+  assert.equal(ev.primaryScore, 87)
+  assert.equal(ev.trend.deltaVsBaseline, -3)
+  assert.equal(ev.alert.exitCode, 0)
+})
