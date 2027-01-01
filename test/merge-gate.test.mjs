@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -259,17 +260,134 @@ test('CLI --help exits 0', () => {
   assert.match(res.stdout, /--timeout/)
 })
 
-test('merge-gate appends terminal event only via appendJskEvent wiring', () => {
-  const src = spawnSync(process.execPath, ['-e', "import('node:fs').then(fs => console.log(fs.readFileSync(process.argv[1],'utf8')))", script], { encoding: 'utf8' }).stdout
-  assert.match(src, /JSK_HOOK_NO_RECORD/)
-  assert.match(src, /kind:\s*'merge_gate'/)
-  assert.match(src, /outcome:\s*'timeout'/)
-  // Ensure watch block only appends on terminal states (2 calls, none on pending) and non-watch appends once
-  const watchStart = src.indexOf('if (values.watch)')
-  const nonWatchStart = src.lastIndexOf('const result = inspectOnce({ cwd, repo, prNumber')
-  assert.ok(watchStart >= 0 && nonWatchStart > watchStart)
-  const watchBlock = src.slice(watchStart, nonWatchStart)
-  assert.equal((watchBlock.match(/appendJskEvent\(/g) || []).length, 2)
-  const nonWatchBlock = src.slice(nonWatchStart)
-  assert.equal((nonWatchBlock.match(/appendJskEvent\(/g) || []).length, 1)
+test('R13: CLI merge-gate writes 0 events on watch pending, 1 event with sessionKey on terminal, distinguishes non-watch pending/blocked, and respects JSK_HOOK_NO_RECORD=1', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'jsk-mg-cli-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  assert.equal(spawnSync('git', ['init'], { cwd }).status, 0)
+  assert.equal(spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/org/demo.git'], { cwd }).status, 0)
+
+  const eventsFile = join(cwd, '.git', 'jsk-sessions', 'events.jsonl')
+  const stateFile = join(cwd, 'gh-state.json')
+  const pendingCountFile = join(cwd, 'pending-events-count.txt')
+  const fakeGh = join(cwd, 'gh')
+
+  writeFileSync(fakeGh, `#!/usr/bin/env node
+const fs = require('node:fs')
+const apiPath = process.argv[3] || ''
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+const mode = state.mode
+const BASE = ${JSON.stringify(BASE)}
+const HEAD = ${JSON.stringify(HEAD)}
+const MERGE = ${JSON.stringify(MERGE)}
+const TREE = ${JSON.stringify(TREE)}
+
+if (apiPath.endsWith('/pulls/42')) {
+  state.poll = (state.poll || 0) + 1
+  if (mode === 'watch_pending_then_pass' && state.poll === 2) {
+    const evPath = ${JSON.stringify(eventsFile)}
+    const count = fs.existsSync(evPath) ? fs.readFileSync(evPath, 'utf8').trim().split('\\n').filter(Boolean).length : 0
+    fs.writeFileSync(${JSON.stringify(pendingCountFile)}, String(count))
+  }
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(state))
+  console.log(JSON.stringify({
+    number: 42,
+    state: 'open',
+    draft: false,
+    mergeable: true,
+    base: { ref: 'main', sha: BASE },
+    head: { sha: HEAD },
+    merge_commit_sha: MERGE
+  }))
+  process.exit(0)
+}
+if (apiPath.includes('/git/ref/heads/')) {
+  console.log(JSON.stringify({ object: { sha: BASE } }))
+  process.exit(0)
+}
+if (apiPath.includes('/commits/' + MERGE) && !apiPath.includes('/check-runs')) {
+  console.log(JSON.stringify({ sha: MERGE, parents: [{ sha: BASE }, { sha: HEAD }], commit: { tree: { sha: TREE } } }))
+  process.exit(0)
+}
+if (apiPath.includes('/check-runs')) {
+  let run
+  if (mode === 'watch_pending_then_pass') {
+    run = state.poll === 1
+      ? { id: 1, name: 'ci/build', status: 'in_progress', conclusion: null }
+      : { id: 2, name: 'ci/build', status: 'completed', conclusion: 'success' }
+  } else if (mode === 'blocked') {
+    run = { id: 1, name: 'ci/build', status: 'completed', conclusion: 'failure' }
+  } else if (mode === 'pending') {
+    run = { id: 1, name: 'ci/build', status: 'in_progress', conclusion: null }
+  } else {
+    run = { id: 1, name: 'ci/build', status: 'completed', conclusion: 'success' }
+  }
+  console.log(JSON.stringify([{ check_runs: [run] }]))
+  process.exit(0)
+}
+if (apiPath.includes('/statuses')) {
+  console.log(JSON.stringify([[]]))
+  process.exit(0)
+}
+console.error('unexpected apiPath: ' + apiPath)
+process.exit(1)
+`, { mode: 0o755 })
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${cwd}:${process.env.PATH}`,
+    CODEX_SESSION_ID: 'mg-sess-42',
+    JSK_HOOK_NO_RECORD: ''
+  }
+  delete baseEnv.ORCA_ACP_DIRECT_MCP_AGENT
+  const expectedKey = createHash('sha256').update('mg-sess-42').digest('hex')
+
+  const readEvents = () => existsSync(eventsFile)
+    ? readFileSync(eventsFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : []
+
+  // 1. --watch: poll 1 pending writes 0 events (verified at poll 2 entry); poll 2 pass writes exactly 1 terminal event with sessionKey
+  writeFileSync(stateFile, JSON.stringify({ mode: 'watch_pending_then_pass', poll: 0 }))
+  const watchRes = spawnSync(process.execPath, [
+    script, '42', '--remote-only', '--watch', '--interval', '5', '--timeout', '20'
+  ], { cwd, encoding: 'utf8', env: baseEnv })
+  assert.equal(watchRes.status, 0, watchRes.stderr)
+  assert.equal(readFileSync(pendingCountFile, 'utf8'), '0', 'pending poll must write 0 events')
+  let events = readEvents()
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'merge_gate')
+  assert.equal(events[0].pr, 42)
+  assert.equal(events[0].outcome, 'pass')
+  assert.equal(events[0].hardFail, false)
+  assert.equal(events[0].pending, false)
+  assert.equal(events[0].sessionKey, expectedKey)
+
+  // 2. Non-watch hard failure writes 1 event with outcome=blocked, hardFail=true, sessionKey
+  writeFileSync(stateFile, JSON.stringify({ mode: 'blocked', poll: 0 }))
+  const failRes = spawnSync(process.execPath, [script, '42', '--remote-only'], { cwd, encoding: 'utf8', env: baseEnv })
+  assert.equal(failRes.status, 1)
+  events = readEvents()
+  assert.equal(events.length, 2)
+  assert.equal(events[1].outcome, 'blocked')
+  assert.equal(events[1].hardFail, true)
+  assert.equal(events[1].pending, false)
+  assert.equal(events[1].sessionKey, expectedKey)
+
+  // 3. Non-watch pending writes 1 event with outcome=pending, hardFail=false, pending=true (never misclassified as hard block)
+  writeFileSync(stateFile, JSON.stringify({ mode: 'pending', poll: 0 }))
+  const pendRes = spawnSync(process.execPath, [script, '42', '--remote-only'], { cwd, encoding: 'utf8', env: baseEnv })
+  assert.equal(pendRes.status, 1)
+  events = readEvents()
+  assert.equal(events.length, 3)
+  assert.equal(events[2].outcome, 'pending')
+  assert.equal(events[2].hardFail, false)
+  assert.equal(events[2].pending, true)
+  assert.equal(events[2].sessionKey, expectedKey)
+
+  // 4. JSK_HOOK_NO_RECORD=1 suppresses all event writes
+  writeFileSync(stateFile, JSON.stringify({ mode: 'pass', poll: 0 }))
+  const noRecRes = spawnSync(process.execPath, [script, '42', '--remote-only'], {
+    cwd, encoding: 'utf8', env: { ...baseEnv, JSK_HOOK_NO_RECORD: '1' }
+  })
+  assert.equal(noRecRes.status, 0, noRecRes.stderr)
+  assert.equal(readEvents().length, 3)
 })

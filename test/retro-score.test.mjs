@@ -296,3 +296,117 @@ test('aggregateEvaluation updates anomaly detail when a later unit escalates sev
   assert.equal(anom.severity, 'P0')
   assert.match(anom.detail, /followUp=7.*maxChainDepth=4/)
 })
+
+test('R1: same-unit same-code anomaly preserves highest severity (P0 > P2) and exits 2', () => {
+  const unit = makeHealthyRun({
+    id: 'run_wait_and_preflight',
+    metrics: {
+      ...makeHealthyRun().metrics,
+      wallMs: 500_000,
+      waitMs: 200_000,
+      waitBreakdown: { humanGateMs: 0, workerWaitMs: 200_000 }, // 40% internal wait -> P2 first
+      failedPreflightCount: 2 // P0 second on same code preflight_or_internal_wait_block
+    }
+  })
+  const scored = scoreUnit(unit)
+  const anom = scored.anomalies.find(a => a.code === 'preflight_or_internal_wait_block')
+  assert.ok(anom)
+  assert.equal(anom.severity, 'P0')
+  assert.match(anom.detail, /failed_preflight/)
+
+  const ev = aggregateEvaluation({
+    target: { scope: 'run', project: 'demo', runId: 'run_wait_and_preflight' },
+    units: [unit],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(ev.alert.triggered, true)
+  assert.equal(ev.alert.exitCode, 2)
+  assert.ok(ev.alert.reasons.some(r => r.includes('p0_anomalies:preflight_or_internal_wait_block')))
+})
+
+test('R9: recurrence excludes same-run replays, overlapping windows, and mismatched scopes', () => {
+  const p2Unit = makeHealthyRun({
+    id: 'run_same',
+    metrics: { ...makeHealthyRun().metrics, maxToolOutputSharePct: 70 } // P2 tool_io_flood only
+  })
+
+  // 1. Re-evaluating the exact same --run does NOT trigger recurrence
+  const sameRunReplay = aggregateEvaluation({
+    target: { scope: 'run', project: 'demo', runId: 'run_same' },
+    units: [p2Unit],
+    priorLedgerEntries: [
+      {
+        formulaVersion: FORMULA_VERSION,
+        target: { scope: 'run', project: 'demo', runId: 'run_same' },
+        primaryScore: 98,
+        anomalyCodes: ['tool_io_flood']
+      },
+      {
+        formulaVersion: FORMULA_VERSION,
+        target: { scope: 'project', project: 'demo', range: '7d' },
+        primaryScore: 95,
+        anomalyCodes: ['tool_io_flood']
+      }
+    ],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(sameRunReplay.alert.exitCode, 0)
+  assert.equal(sameRunReplay.trend.priorEntryCount, 0)
+  assert.equal(sameRunReplay.anomalies.find(a => a.code === 'tool_io_flood').recurrence, 1)
+
+  // 2. Evaluating a DIFFERENT --run in the same project DOES count prior run as recurrence
+  const diffRun = aggregateEvaluation({
+    target: { scope: 'run', project: 'demo', runId: 'run_new' },
+    units: [makeHealthyRun({ id: 'run_new', metrics: { ...makeHealthyRun().metrics, maxToolOutputSharePct: 70 } })],
+    priorLedgerEntries: [
+      {
+        formulaVersion: FORMULA_VERSION,
+        target: { scope: 'run', project: 'demo', runId: 'run_prev' },
+        primaryScore: 98,
+        anomalyCodes: ['tool_io_flood']
+      }
+    ],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(diffRun.alert.exitCode, 2)
+  assert.equal(diffRun.anomalies.find(a => a.code === 'tool_io_flood').recurrence, 2)
+
+  // 3. Project window replay (same or overlapping windowStart/windowEnd) excluded; disjoint window included
+  const wStart = '2026-04-02T00:00:00.000Z'
+  const wEnd = '2026-04-03T00:00:00.000Z'
+  const projReplay = aggregateEvaluation({
+    target: { scope: 'project', project: 'demo', windowStart: wStart, windowEnd: wEnd },
+    units: [p2Unit],
+    priorLedgerEntries: [
+      {
+        formulaVersion: FORMULA_VERSION,
+        target: { scope: 'project', project: 'demo', windowStart: wStart, windowEnd: wEnd },
+        windowStart: wStart,
+        windowEnd: wEnd,
+        primaryScore: 98,
+        anomalyCodes: ['tool_io_flood']
+      }
+    ],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(projReplay.alert.exitCode, 0)
+  assert.equal(projReplay.trend.priorEntryCount, 0)
+
+  const projDisjoint = aggregateEvaluation({
+    target: { scope: 'project', project: 'demo', windowStart: wStart, windowEnd: wEnd },
+    units: [p2Unit],
+    priorLedgerEntries: [
+      {
+        formulaVersion: FORMULA_VERSION,
+        target: { scope: 'project', project: 'demo', windowStart: '2026-04-01T00:00:00.000Z', windowEnd: wStart },
+        windowStart: '2026-04-01T00:00:00.000Z',
+        windowEnd: wStart,
+        primaryScore: 98,
+        anomalyCodes: ['tool_io_flood']
+      }
+    ],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(projDisjoint.alert.exitCode, 2)
+  assert.equal(projDisjoint.anomalies.find(a => a.code === 'tool_io_flood').recurrence, 2)
+})

@@ -55,7 +55,13 @@ node .agents/skills/jsk-retro/scripts/eval-flow.mjs --project <name> --no-gh --b
 每日无人值守可只跑确定性脚本（零 LLM 成本）：仅当退出码为 `2` 时再唤醒 Agent 执行 `/jsk-retro` 完成 Layer 2 深度归因；周报加 `--always-report` 无条件生成报告：
 
 ```sh
-node .agents/skills/jsk-retro/scripts/eval-flow.mjs --project <name> --range 24h || [ $? -eq 2 ] && echo "TRIGGER_LLM_RETRO"
+rc=0
+node .agents/skills/jsk-retro/scripts/eval-flow.mjs --project <name> --range 24h || rc=$?
+if [ "$rc" -eq 2 ]; then
+  echo "TRIGGER_LLM_RETRO"
+elif [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
 ```
 
 无 `events.jsonl` 的历史会话会平滑降级并记入 `blindSpots`；后续新会话运行 `hook.mjs` / `checkpoint.mjs` / `merge-gate.mjs` 后会自动补齐完整正负证据。

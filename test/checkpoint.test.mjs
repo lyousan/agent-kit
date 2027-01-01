@@ -465,3 +465,64 @@ test('checkpoint emits no events.jsonl in local --input preview mode', t => {
   assert.equal(res.status, 0, res.stderr)
   assert.throws(() => readFileSync(join(dir, '.jsk', 'sessions', 'events.jsonl'), 'utf8'))
 })
+
+test('R7: checkpoint records sessionKey (sha256) on apply/conflict and respects JSK_HOOK_NO_RECORD=1', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-cp-skey-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  assert.equal(spawnSync('git', ['init'], { cwd: dir }).status, 0)
+  const comment = { id: 42, body: samplePlan, html_url: 'https://github.com/org/bodapi/issues/1#issuecomment-42' }
+  writeFileSync(join(dir, 'comment.json'), JSON.stringify(comment))
+  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
+    const fs = require('node:fs')
+    const comment = JSON.parse(fs.readFileSync('comment.json', 'utf8'))
+    if (process.argv.includes('GET')) {
+      console.log(JSON.stringify([[comment]]))
+    } else {
+      comment.body = JSON.parse(fs.readFileSync(0, 'utf8')).body
+      fs.writeFileSync('comment.json', JSON.stringify(comment))
+      console.log(JSON.stringify(comment))
+    }
+  `, { mode: 0o755 })
+
+  const eventsFile = join(dir, '.git', 'jsk-sessions', 'events.jsonl')
+  const baseEnv = {
+    ...process.env,
+    PATH: `${dir}:${process.env.PATH}`,
+    CODEX_SESSION_ID: 'coord-checkpoint-sess-1',
+    JSK_HOOK_NO_RECORD: ''
+  }
+  delete baseEnv.ORCA_ACP_DIRECT_MCP_AGENT
+
+  // 1. Successful apply records sessionKey (64-hex sha256)
+  const ok = spawnSync(process.execPath, [
+    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
+    '--status', '施工中', '--revision', commentRevision(comment), '--apply'
+  ], { cwd: dir, encoding: 'utf8', env: baseEnv })
+  assert.equal(ok.status, 0, ok.stderr)
+
+  // 2. Stale revision conflict also records sessionKey
+  const conflict = spawnSync(process.execPath, [
+    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
+    '--status', '已合并', '--revision', '42-stale', '--apply'
+  ], { cwd: dir, encoding: 'utf8', env: baseEnv })
+  assert.equal(conflict.status, 1)
+
+  const lines = readFileSync(eventsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(lines.length, 2)
+  assert.equal(lines[0].kind, 'checkpoint')
+  assert.equal(lines[0].action, 'row')
+  assert.equal(lines[0].ok, true)
+  assert.match(lines[0].sessionKey, /^[a-f0-9]{64}$/)
+  assert.equal(lines[1].action, 'conflict')
+  assert.equal(lines[1].ok, false)
+  assert.equal(lines[1].sessionKey, lines[0].sessionKey)
+
+  // 3. JSK_HOOK_NO_RECORD=1 suppresses event writes
+  const noRec = spawnSync(process.execPath, [
+    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
+    '--status', '已合并', '--revision', '42-stale', '--apply'
+  ], { cwd: dir, encoding: 'utf8', env: { ...baseEnv, JSK_HOOK_NO_RECORD: '1' } })
+  assert.equal(noRec.status, 1)
+  const afterLines = readFileSync(eventsFile, 'utf8').trim().split('\n')
+  assert.equal(afterLines.length, 2)
+})

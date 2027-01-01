@@ -32,6 +32,21 @@ function parseNonNegNumber(raw, flagName) {
   return n
 }
 
+export function parseTimestampMs(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+  if (typeof raw === 'string') {
+    const s = raw.trim()
+    if (!s) return null
+    if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s)
+      return Number.isFinite(n) ? n : null
+    }
+    const parsed = Date.parse(s)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
 export function isInTimeWindow(tsMs, startMs, endMs) {
   if (!Number.isFinite(tsMs)) return false
   if (startMs !== null && startMs !== undefined && tsMs < startMs) return false
@@ -252,18 +267,62 @@ function readJsonlLines(file) {
   return out
 }
 
+function classifyMergeGateEvent(ev) {
+  if (!ev || ev.kind !== 'merge_gate') return null
+  if (ev.outcome === 'drift') return 'drift'
+  if (ev.outcome === 'timeout') return 'timeout'
+  if (ev.outcome === 'pass') return 'pass'
+  if (ev.outcome === 'pending' || ev.pending === true || ev.hardFail === false) return 'pending'
+  if (ev.hardFail === true || ['blocked', 'fail', 'checks_failed', 'conflict'].includes(ev.outcome)) return 'blocked'
+  return null
+}
+
+function summarizeJskEvents(events) {
+  const summary = {
+    totalEvents: events.length,
+    guardDeniedCount: 0,
+    handoffOkCount: 0,
+    handoffFailedCount: 0,
+    compactionCount: 0,
+    skillDriftCount: 0,
+    checkpointConflicts: 0,
+    mergeGateDriftCount: 0,
+    mergeGateBlockedCount: 0,
+    mergeGatePendingCount: 0,
+    mergeGateTimeoutCount: 0
+  }
+  for (const ev of events) {
+    if (ev.kind === 'guard_denied') summary.guardDeniedCount++
+    else if (ev.kind === 'handoff') ev.ok ? summary.handoffOkCount++ : summary.handoffFailedCount++
+    else if (ev.kind === 'compaction' && ev.mode === 'post') summary.compactionCount++
+    else if (ev.kind === 'skill_drift') summary.skillDriftCount++
+    else if (ev.kind === 'checkpoint') {
+      if (ev.action === 'conflict') summary.checkpointConflicts++
+    } else if (ev.kind === 'merge_gate') {
+      const cls = classifyMergeGateEvent(ev)
+      if (cls === 'drift') summary.mergeGateDriftCount++
+      else if (cls === 'blocked') summary.mergeGateBlockedCount++
+      else if (cls === 'pending') summary.mergeGatePendingCount++
+      else if (cls === 'timeout') summary.mergeGateTimeoutCount++
+    }
+  }
+  return summary
+}
+
 function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {}) {
   const empty = {
     hasEvents: false,
     sessionsDir: null,
     events: [],
+    invalidTimestampEvents: 0,
     eventsBySessionKey: new Map(),
+    eventsByRunId: new Map(),
     metaBySessionKey: new Map(),
     lockFlagsBySessionKey: new Map(),
     checkpointEvents: [],
     mergeGateEvents: [],
     lastFires: {},
-    summary: { totalEvents: 0, guardDeniedCount: 0, handoffOkCount: 0, handoffFailedCount: 0, compactionCount: 0, skillDriftCount: 0, checkpointConflicts: 0, mergeGateDriftCount: 0, mergeGateBlockedCount: 0 }
+    summary: summarizeJskEvents([])
   }
   if (!repoRoot || !existsSync(repoRoot)) return empty
 
@@ -275,16 +334,24 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
     ...readJsonlLines(join(sessionsDir, 'events.jsonl.1')),
     ...readJsonlLines(join(sessionsDir, 'events.jsonl'))
   ]
+  const hasWindow = sinceMs !== null || untilMs !== null
+  let invalidTimestampEvents = 0
   const events = rawEvents.filter(ev => {
-    const t = Date.parse(ev.ts || '')
-    if (!Number.isFinite(t)) return sinceMs === null && untilMs === null
+    const t = parseTimestampMs(ev?.ts)
+    if (t === null) {
+      if (hasWindow) {
+        invalidTimestampEvents++
+        return false
+      }
+      return true
+    }
     return isInTimeWindow(t, sinceMs, untilMs)
   })
 
   const eventsBySessionKey = new Map()
+  const eventsByRunId = new Map()
   const checkpointEvents = []
   const mergeGateEvents = []
-  const summary = { ...empty.summary, totalEvents: events.length }
 
   for (const ev of events) {
     if (ev.sessionKey) {
@@ -292,19 +359,15 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
       if (!arr) eventsBySessionKey.set(ev.sessionKey, arr = [])
       arr.push(ev)
     }
-    if (ev.kind === 'guard_denied') summary.guardDeniedCount++
-    else if (ev.kind === 'handoff') ev.ok ? summary.handoffOkCount++ : summary.handoffFailedCount++
-    else if (ev.kind === 'compaction' && ev.mode === 'post') summary.compactionCount++
-    else if (ev.kind === 'skill_drift') summary.skillDriftCount++
-    else if (ev.kind === 'checkpoint') {
-      checkpointEvents.push(ev)
-      if (ev.action === 'conflict') summary.checkpointConflicts++
-    } else if (ev.kind === 'merge_gate') {
-      mergeGateEvents.push(ev)
-      if (ev.outcome === 'drift') summary.mergeGateDriftCount++
-      else if (ev.outcome === 'blocked' || ev.outcome === 'timeout') summary.mergeGateBlockedCount++
+    if (ev.runId) {
+      let arr = eventsByRunId.get(ev.runId)
+      if (!arr) eventsByRunId.set(ev.runId, arr = [])
+      arr.push(ev)
     }
+    if (ev.kind === 'checkpoint') checkpointEvents.push(ev)
+    else if (ev.kind === 'merge_gate') mergeGateEvents.push(ev)
   }
+  const summary = summarizeJskEvents(events)
 
   const metaBySessionKey = new Map()
   const lockFlagsBySessionKey = new Map()
@@ -336,7 +399,9 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
     hasEvents: rawEvents.length > 0,
     sessionsDir,
     events,
+    invalidTimestampEvents,
     eventsBySessionKey,
+    eventsByRunId,
     metaBySessionKey,
     lockFlagsBySessionKey,
     checkpointEvents,
@@ -444,12 +509,20 @@ function fetchGhPrSummary(repoRoot, { noGh = false, sinceMs = null, untilMs = nu
       failedChecks
     }
   })
+  let invalidTimestampPrs = 0
   const prs = hasWindow
-    ? allPrs.filter(pr => isInTimeWindow(Date.parse(pr.activityAt || ''), sinceMs, untilMs))
+    ? allPrs.filter(pr => {
+      const t = parseTimestampMs(pr.activityAt)
+      if (t === null) {
+        invalidTimestampPrs++
+        return false
+      }
+      return isInTimeWindow(t, sinceMs, untilMs)
+    })
     : allPrs
   const mergedCount = prs.filter(p => p.state === 'MERGED' || Boolean(p.mergedAt)).length
   const failedCheckPrCount = prs.filter(p => p.failedChecks > 0).length
-  return { available: true, prs, repo, totalFetched: allPrs.length, mergedCount, failedCheckPrCount, windowFiltered: hasWindow, reason: null }
+  return { available: true, prs, repo, totalFetched: allPrs.length, mergedCount, failedCheckPrCount, invalidTimestampPrs, windowFiltered: hasWindow, reason: null }
 }
 
 function loadBundle(bundlePath) {
@@ -546,25 +619,59 @@ function collectRunSessionIds(report) {
   return ids
 }
 
-function aggregateJskForSessions(sessionIds, localEvidence, { isRun, includeWindowEvents, skillsLock }) {
+function collectUnitJskEvents(sessionIds, localEvidence, runId = null) {
+  const seen = new Set()
+  const out = []
+  const add = ev => {
+    if (!seen.has(ev)) {
+      seen.add(ev)
+      out.push(ev)
+    }
+  }
+  for (const sid of sessionIds) {
+    const key = sha256(sid)
+    for (const ev of localEvidence.eventsBySessionKey.get(key) || []) add(ev)
+  }
+  if (runId && localEvidence.eventsByRunId) {
+    for (const ev of localEvidence.eventsByRunId.get(runId) || []) add(ev)
+  }
+  return out
+}
+
+function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skillsLock } = {}) {
   let guardDeniedCount = 0
   let handoffOkCount = 0
   let handoffFailedCount = 0
   let skillDriftCount = 0
   let coordinatorCompactionCount = 0
+  let checkpointConflicts = 0
+  let mergeGateDriftCount = 0
+  let mergeGateBlockedCount = 0
+  let mergeGatePendingCount = 0
+  let mergeGateTimeoutCount = 0
   let hasBinding = false
-  let eventCount = 0
+
+  const unitEvents = collectUnitJskEvents(sessionIds, localEvidence, runId)
+  const eventCount = unitEvents.length
+  for (const ev of unitEvents) {
+    if (ev.kind === 'guard_denied') guardDeniedCount++
+    else if (ev.kind === 'handoff') ev.ok ? handoffOkCount++ : handoffFailedCount++
+    else if (ev.kind === 'skill_drift') skillDriftCount++
+    else if (ev.kind === 'compaction' && ev.mode === 'post' && ev.role === 'coordinator') coordinatorCompactionCount++
+    else if (ev.kind === 'checkpoint') {
+      if (ev.action === 'conflict') checkpointConflicts++
+    } else if (ev.kind === 'merge_gate') {
+      const cls = classifyMergeGateEvent(ev)
+      if (cls === 'drift') mergeGateDriftCount++
+      else if (cls === 'blocked') mergeGateBlockedCount++
+      else if (cls === 'pending') mergeGatePendingCount++
+      else if (cls === 'timeout') mergeGateTimeoutCount++
+    }
+  }
 
   for (const sid of sessionIds) {
     const key = sha256(sid)
     const evs = localEvidence.eventsBySessionKey.get(key) || []
-    eventCount += evs.length
-    for (const ev of evs) {
-      if (ev.kind === 'guard_denied') guardDeniedCount++
-      else if (ev.kind === 'handoff') ev.ok ? handoffOkCount++ : handoffFailedCount++
-      else if (ev.kind === 'skill_drift') skillDriftCount++
-      else if (ev.kind === 'compaction' && ev.mode === 'post' && ev.role === 'coordinator') coordinatorCompactionCount++
-    }
     const meta = localEvidence.metaBySessionKey.get(key)
     const locks = localEvidence.lockFlagsBySessionKey.get(key)
     if (meta || (locks && locks.size)) {
@@ -584,15 +691,17 @@ function aggregateJskForSessions(sessionIds, localEvidence, { isRun, includeWind
     handoffFailedCount,
     skillDriftCount,
     coordinatorCompactionCount,
-    checkpointConflicts: includeWindowEvents && isRun ? localEvidence.summary.checkpointConflicts : 0,
-    mergeGateDriftCount: includeWindowEvents && isRun ? localEvidence.summary.mergeGateDriftCount : 0,
-    mergeGateBlockedCount: includeWindowEvents && isRun ? localEvidence.summary.mergeGateBlockedCount : 0,
+    checkpointConflicts,
+    mergeGateDriftCount,
+    mergeGateBlockedCount,
+    mergeGatePendingCount,
+    mergeGateTimeoutCount,
     skillsLockDrift: Boolean(skillsLock?.drift),
     metaTaggedRatio: null
   }
 }
 
-function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock) {
+function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false } = {}) {
   const f = report.facts || {}
   const sub = report.subject || {}
   const sids = collectRunSessionIds(report)
@@ -601,7 +710,7 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock) {
     ...(sub.coordinatorLinks || []).map(c => c?.sessionId)
   ].filter(Boolean))
 
-  const jsk = aggregateJskForSessions(sids, localEvidence, { isRun: true, includeWindowEvents: true, skillsLock })
+  const jsk = aggregateJskForSessions(sids, localEvidence, { runId: sub.id || null, skillsLock })
   // Coordinator compaction fallback from orca-insighter link watermark
   if (jsk.coordinatorCompactionCount === 0) {
     for (const cl of (sub.coordinatorLinks?.length ? sub.coordinatorLinks : [sub.coordinatorLink].filter(Boolean))) {
@@ -656,8 +765,14 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock) {
   const source = runMeta?.source || (String(sub.id || '').startsWith('session:') ? 'session' : 'orca')
   const isReadOnly = byRole.length > 0 && byRole.every(r => ['reviewer', 'scout'].includes(String(r.key).toLowerCase()))
 
-  const wsPaths = Array.isArray(sub.workspacePaths) ? sub.workspacePaths.filter(Boolean) : []
-  const hasMissingWorkspace = wsPaths.length > 0 && wsPaths.some(p => !existsSync(p))
+  const subWsPaths = Array.isArray(sub.workspacePaths) ? sub.workspacePaths.filter(Boolean) : []
+  const metaWsPaths = Array.isArray(runMeta?.workspacePaths) ? runMeta.workspacePaths.filter(Boolean) : []
+  const wsPaths = [...new Set([...subWsPaths, ...metaWsPaths])]
+  const hasMissingWorkspace = Boolean(
+    worktreeDeleted ||
+    (runMeta?._recoveredFromSessions && (subWsPaths.length === 0 || wsPaths.some(p => !existsSync(p)))) ||
+    (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p)))
+  )
   let normalizedCodeOutput = report.codeOutput || null
   if (hasMissingWorkspace && normalizedCodeOutput && normalizedCodeOutput.attribution !== 'unavailable') {
     const isDirtyFallbackOnly = normalizedCodeOutput.attribution === 'uncommitted_only'
@@ -724,7 +839,7 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock) {
 }
 
 function buildUnitFromStandaloneSession(item, localEvidence, skillsLock) {
-  const jsk = aggregateJskForSessions(new Set([item.sessionId]), localEvidence, { isRun: false, includeWindowEvents: false, skillsLock })
+  const jsk = aggregateJskForSessions(new Set([item.sessionId]), localEvidence, { runId: null, skillsLock })
   const role = String(item.agentRole || '').toLowerCase()
   return {
     id: `session:${item.sessionId}`,
@@ -783,7 +898,11 @@ export function evaluateFromBundle({
   priorLedgerEntries,
   worktreeDeleted = false,
   runsTotal = null,
+  runsSelected = null,
   runsTruncated = false,
+  failedRunFetchIds = [],
+  droppedInvalidTimestampRunList = 0,
+  orcaSourcePartial = false,
   sessionsTruncated = false,
   sessionsSampled = null,
   sessionsTotal = null,
@@ -792,34 +911,51 @@ export function evaluateFromBundle({
   const strictWin = Boolean(windowBounds?.strictFilter && (windowBounds.startMs !== null || windowBounds.endMs !== null))
   const runRetrosObj = bundle.runRetros || {}
   const runsIndex = new Map((bundle.runs?.runs || []).map(r => [r.runId, r]))
+  const targetRunId = target?.runId || null
+  let droppedInvalidTimestampRuns = 0
   const runRetroList = Object.values(runRetrosObj).filter(report => {
     if (!report?.subject?.id) return false
+    if (targetRunId && report.subject.id !== targetRunId) return false
     if (!strictWin) return true
     const runMeta = runsIndex.get(report.subject.id)
-    const ts = report.subject.endedAt ?? report.subject.startedAt ?? runMeta?.endedAt ?? runMeta?.startedAt
-    return Number.isFinite(ts) ? isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs) : true
+    const ts = parseTimestampMs(report.subject.endedAt) ??
+      parseTimestampMs(report.subject.startedAt) ??
+      parseTimestampMs(runMeta?.endedAt) ??
+      parseTimestampMs(runMeta?.startedAt)
+    if (ts === null) {
+      droppedInvalidTimestampRuns++
+      return false
+    }
+    return isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs)
   })
   const runSessionIds = new Set()
   const units = []
 
   for (const report of runRetroList) {
     for (const sid of collectRunSessionIds(report)) runSessionIds.add(sid)
-    units.push(buildUnitFromRunRetro(report, runsIndex.get(report.subject.id) || null, localEvidence, skillsLock))
+    units.push(buildUnitFromRunRetro(report, runsIndex.get(report.subject.id) || null, localEvidence, skillsLock, { worktreeDeleted }))
   }
 
   const rawSessItems = Array.isArray(bundle.sessions?.items) ? bundle.sessions.items : []
+  let droppedInvalidTimestampSessions = 0
   const sessItems = strictWin
     ? rawSessItems.filter(item => {
-      const ts = item?.endedAt ?? item?.startedAt
-      return Number.isFinite(ts) ? isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs) : true
+      const ts = parseTimestampMs(item?.endedAt) ?? parseTimestampMs(item?.startedAt)
+      if (ts === null) {
+        droppedInvalidTimestampSessions++
+        return false
+      }
+      return isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs)
     })
     : rawSessItems
 
-  for (const item of sessItems) {
-    if (!item?.sessionId) continue
-    if (runSessionIds.has(item.sessionId)) continue
-    if (item.runId || (Array.isArray(item.linkRunIds) && item.linkRunIds.length > 0)) continue
-    units.push(buildUnitFromStandaloneSession(item, localEvidence, skillsLock))
+  if (!targetRunId) {
+    for (const item of sessItems) {
+      if (!item?.sessionId) continue
+      if (runSessionIds.has(item.sessionId)) continue
+      if (item.runId || (Array.isArray(item.linkRunIds) && item.linkRunIds.length > 0)) continue
+      units.push(buildUnitFromStandaloneSession(item, localEvidence, skillsLock))
+    }
   }
 
   // Coverage computation
@@ -827,7 +963,21 @@ export function evaluateFromBundle({
   const exactSum = units.reduce((s, u) => s + Number(u.linkCounts?.exact || 0), 0)
   const infSum = units.reduce((s, u) => s + Number(u.linkCounts?.inferred || 0), 0)
   const unlSum = units.reduce((s, u) => s + Number(u.linkCounts?.unlinked || 0), 0)
-  const linkDenom = exactSum + infSum + unlSum
+  const ambSum = units.reduce((s, u) => s + Number(u.linkCounts?.ambiguous || 0), 0)
+  const linkDenom = exactSum + infSum + unlSum + ambSum
+
+  let exactLinkRatio = null
+  if (linkDenom > 0) {
+    exactLinkRatio = exactSum / linkDenom
+  } else if (scopeCov?.stateCounts && typeof scopeCov.stateCounts === 'object') {
+    const sc = scopeCov.stateCounts
+    const scExact = Number(sc.linkedExact ?? sc.exact ?? 0) || 0
+    const scInferred = Number(sc.linkedInferred ?? sc.inferred ?? 0) || 0
+    const scUnlinked = Number(sc.unlinked ?? 0) || 0
+    const scAmbiguous = Number(sc.ambiguous ?? 0) || 0
+    const scDenom = scExact + scInferred + scUnlinked + scAmbiguous
+    if (scDenom > 0) exactLinkRatio = scExact / scDenom
+  }
 
   const runUnits = units.filter(u => u.kind === 'run')
   const codeAvailCount = runUnits.filter(u => u.codeOutput && u.codeOutput.attribution && u.codeOutput.attribution !== 'unavailable').length
@@ -851,9 +1001,19 @@ export function evaluateFromBundle({
     avgCostCov = bundle.scopeRetro.facts.costCoveragePct
   }
 
+  const invalidTimestampDrops = {
+    runs: Math.max(droppedInvalidTimestampRuns, droppedInvalidTimestampRunList),
+    sessions: droppedInvalidTimestampSessions,
+    events: Number(localEvidence.invalidTimestampEvents || 0),
+    prs: Number(ghSummary?.invalidTimestampPrs || 0)
+  }
+
+  const computedOrcaStatus = scopeCov?.orcaSourceStatus ||
+    (orcaSourcePartial ? 'partial' : (runRetroList.length || sessItems.length ? 'available' : 'unavailable'))
+
   const coverageInput = {
-    orcaSourceStatus: scopeCov?.orcaSourceStatus || (runRetroList.length || sessItems.length ? 'available' : 'unavailable'),
-    exactLinkRatio: linkDenom > 0 ? exactSum / linkDenom : (scopeCov?.stateCounts?.linkedExact ? 1 : null),
+    orcaSourceStatus: orcaSourcePartial && computedOrcaStatus === 'available' ? 'partial' : computedOrcaStatus,
+    exactLinkRatio,
     costCoveragePct: avgCostCov,
     hasJskEvents: localEvidence.hasEvents,
     codeOutputAvailableRatio: runUnits.length > 0 ? codeAvailCount / runUnits.length : null,
@@ -862,11 +1022,18 @@ export function evaluateFromBundle({
     runsTruncated,
     runsSampled: runRetroList.length,
     runsTotal: runsTotal ?? runRetroList.length,
+    runsSelected: runsSelected ?? runRetroList.length,
+    failedRunFetchIds,
+    invalidTimestampDrops,
     sessionsTruncated,
     sessionsSampled,
     sessionsTotal,
     worktreeDeleted
   }
+
+  const jskSummary = targetRunId
+    ? summarizeJskEvents(collectUnitJskEvents(runSessionIds, localEvidence, targetRunId))
+    : localEvidence.summary
 
   return aggregateEvaluation({
     target,
@@ -877,6 +1044,7 @@ export function evaluateFromBundle({
     gitSummary: gitSummary?.available ? gitSummary : null,
     ghSummary: ghSummary?.available
       ? {
+        available: true,
         repo: ghSummary.repo,
         prCount: ghSummary.prs.length,
         mergedCount: ghSummary.mergedCount ?? ghSummary.prs.filter(p => p.state === 'MERGED' || Boolean(p.mergedAt)).length,
@@ -885,7 +1053,7 @@ export function evaluateFromBundle({
         prs: ghSummary.prs.slice(0, 10)
       }
       : null,
-    jskSummary: localEvidence.summary
+    jskSummary
   })
 }
 
@@ -1018,41 +1186,90 @@ function main() {
   let projectMeta = null
   let repoRoot = null
   let runsTotal = null
+  let runsSelected = null
   let runsTruncated = false
+  let failedRunFetchIds = []
+  let droppedInvalidTimestampRunList = 0
+  let orcaSourcePartial = false
   let sessionsTruncated = false
   let sessionsSampled = null
   let sessionsTotal = null
 
+  const isWeakCodeOutput = co =>
+    !co ||
+    co.attribution === 'unavailable' ||
+    co.attribution === 'uncommitted_only' ||
+    (Number(co.filesChanged || 0) === 0 && Number(co.commitsCount || 0) === 0)
+
   if (values.bundle) {
     bundle = loadBundle(values.bundle)
+    if (values.run) {
+      const rawRunRetros = bundle.runRetros || {}
+      const targetReport = rawRunRetros[values.run] ||
+        Object.values(rawRunRetros).find(r => r?.subject?.id === values.run) || null
+      if (!targetReport) {
+        throw new Error(`bundle 中未找到目标 Run: ${values.run}`)
+      }
+      const targetRunMeta = (bundle.runs?.runs || []).find(r => r?.runId === values.run) || null
+      const targetSids = collectRunSessionIds(targetReport)
+      const filteredSessions = (Array.isArray(bundle.sessions?.items) ? bundle.sessions.items : []).filter(item => {
+        if (!item?.sessionId) return false
+        return targetSids.has(item.sessionId) ||
+          item.runId === values.run ||
+          (Array.isArray(item.linkRunIds) && item.linkRunIds.includes(values.run))
+      })
+      bundle = {
+        ...bundle,
+        runs: { ...(bundle.runs || {}), runs: targetRunMeta ? [targetRunMeta] : [] },
+        sessions: { ...(bundle.sessions || {}), items: filteredSessions },
+        scopeRetro: null,
+        runRetros: { [values.run]: targetReport }
+      }
+    }
+
     projectMeta = resolveProjectMeta(bundle.catalog, { projectArg: values.project, worktreeArg: values.worktree })
     if (values.worktree && !existsSync(values.worktree)) worktreeDeleted = true
     repoRoot = projectMeta?.path || (values.worktree && existsSync(values.worktree) ? resolve(values.worktree) : null)
-    if (values.run && (!projectMeta || !repoRoot)) {
-      const targetReport = bundle.runRetros?.[values.run] || Object.values(bundle.runRetros || {})[0] || null
-      const wsPaths = targetReport?.subject?.workspacePaths
-      const inferred = inferProjectFromWorkspacePaths(bundle.catalog, wsPaths)
-      if (!projectMeta && inferred.projectMeta) projectMeta = inferred.projectMeta
-      if (!repoRoot && inferred.repoRoot) repoRoot = inferred.repoRoot
-      if (Array.isArray(wsPaths) && wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
+    if (values.run) {
+      const targetReport = bundle.runRetros[values.run]
+      const targetRunMeta = (bundle.runs?.runs || []).find(r => r?.runId === values.run) || null
+      const wsPaths = [...new Set([
+        ...(Array.isArray(targetReport?.subject?.workspacePaths) ? targetReport.subject.workspacePaths : []),
+        ...(Array.isArray(targetRunMeta?.workspacePaths) ? targetRunMeta.workspacePaths : [])
+      ].filter(Boolean))]
+      if (!projectMeta || !repoRoot) {
+        const inferred = inferProjectFromWorkspacePaths(bundle.catalog, wsPaths)
+        if (!projectMeta && inferred.projectMeta) projectMeta = inferred.projectMeta
+        if (!repoRoot && inferred.repoRoot) repoRoot = inferred.repoRoot
+      }
+      if (wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
     }
     const runRetrosObj = bundle.runRetros || {}
     const runsIndex = new Map((bundle.runs?.runs || []).map(r => [r.runId, r]))
     if (windowSpec.strictFilter) {
       const inWinRetros = Object.values(runRetrosObj).filter(r => {
         const meta = runsIndex.get(r?.subject?.id)
-        const ts = r?.subject?.endedAt ?? r?.subject?.startedAt ?? meta?.endedAt ?? meta?.startedAt
-        return Number.isFinite(ts) ? isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs) : true
+        const ts = parseTimestampMs(r?.subject?.endedAt) ??
+          parseTimestampMs(r?.subject?.startedAt) ??
+          parseTimestampMs(meta?.endedAt) ??
+          parseTimestampMs(meta?.startedAt)
+        return ts !== null && isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs)
       })
       const inWinRunList = (bundle.runs?.runs || []).filter(r => {
-        const ts = r?.endedAt ?? r?.startedAt
-        return Number.isFinite(ts) ? isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs) : true
+        const ts = parseTimestampMs(r?.endedAt) ?? parseTimestampMs(r?.startedAt)
+        if (ts === null) {
+          droppedInvalidTimestampRunList++
+          return false
+        }
+        return isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs)
       })
       runsTotal = Math.max(inWinRunList.length, inWinRetros.length)
+      runsSelected = inWinRetros.length
       runsTruncated = inWinRunList.length > inWinRetros.length
     } else {
       const listedRuns = Array.isArray(bundle.runs?.runs) ? bundle.runs.runs.length : 0
       runsTotal = Math.max(listedRuns, Object.keys(runRetrosObj).length)
+      runsSelected = Object.keys(runRetrosObj).length
       runsTruncated = listedRuns > Object.keys(runRetrosObj).length
     }
   } else {
@@ -1067,7 +1284,7 @@ function main() {
 
     const effectiveExtraRepos = [...new Set([
       ...extraRepos,
-      ...(worktreeDeleted && repoRoot && existsSync(repoRoot) ? [repoRoot] : [])
+      ...(worktreeDeleted && repoRoot && existsSync(repoRoot) ? [resolve(repoRoot)] : [])
     ])]
     const extraArgs = effectiveExtraRepos.flatMap(p => ['--extra-repo', p])
 
@@ -1075,20 +1292,32 @@ function main() {
       const runRes = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', ...extraArgs], { timeout: 30_000 })
       if (!runRes.ok || !runRes.data) throw new Error(`拉取 Run 复盘失败: ${runRes.error}`)
       let report = runRes.data
+      const wsPaths = Array.isArray(report.subject?.workspacePaths) ? report.subject.workspacePaths.filter(Boolean) : []
       if (!projectMeta || !repoRoot) {
-        const wsPaths = report.subject?.workspacePaths
         const inferred = inferProjectFromWorkspacePaths(catalog, wsPaths)
         if (!projectMeta && inferred.projectMeta) projectMeta = inferred.projectMeta
         if (!repoRoot && inferred.repoRoot) repoRoot = inferred.repoRoot
-        if (Array.isArray(wsPaths) && wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
       }
-      // Deleted-worktree fallback: retry with main repo if codeOutput came back unavailable
-      if ((!report.codeOutput || report.codeOutput.attribution === 'unavailable') && repoRoot && existsSync(repoRoot) && !effectiveExtraRepos.includes(repoRoot)) {
-        const retry = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', '--extra-repo', repoRoot, ...extraArgs], { timeout: 30_000 })
+      const hasMissingWs = worktreeDeleted || (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p)))
+      if (wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
+      // Deleted-worktree fallback: retry once merging inferred main repo + all --extra-repo (deduplicated) before degrading
+      const normRepoRoot = repoRoot ? resolve(repoRoot) : null
+      const normEffectiveExtras = new Set(effectiveExtraRepos.map(p => resolve(p)))
+      if (
+        normRepoRoot &&
+        existsSync(normRepoRoot) &&
+        !normEffectiveExtras.has(normRepoRoot) &&
+        isWeakCodeOutput(report.codeOutput) &&
+        (hasMissingWs || !report.codeOutput || report.codeOutput.attribution === 'unavailable')
+      ) {
+        const mergedExtraRepos = [...new Set([normRepoRoot, ...effectiveExtraRepos.map(p => resolve(p))])]
+        const retryArgs = mergedExtraRepos.flatMap(p => ['--extra-repo', p])
+        const retry = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', ...retryArgs], { timeout: 30_000 })
         if (retry.ok && retry.data) report = retry.data
       }
       bundle = { catalog, runs: { runs: [] }, sessions: { items: [] }, scopeRetro: null, runRetros: { [values.run]: report } }
       runsTotal = 1
+      runsSelected = 1
       runsTruncated = false
     } else {
       const scopeFlags = values.worktree
@@ -1105,6 +1334,7 @@ function main() {
       if (!runsRes.ok && !sessRes.ok && !scopeRes.ok) {
         throw new Error(`orca-insighter 采集全部失败: runs=${runsRes.error}; sessions=${sessRes.error}; scope=${scopeRes.error}`)
       }
+      if (!runsRes.ok || !sessRes.ok) orcaSourcePartial = true
 
       // Merge yesterday sessions when sliding window looks back >12h and upstream 7d sessions hit 100-item cap
       const mergedSessMap = new Map()
@@ -1128,8 +1358,8 @@ function main() {
       const mergedSessions = [...mergedSessMap.values()]
       if (upstreamTotalMatched > mergedSessions.length) {
         const oldestTs = mergedSessions.reduce((min, s) => {
-          const t = s.endedAt ?? s.startedAt
-          return Number.isFinite(t) && t < min ? t : min
+          const t = parseTimestampMs(s.endedAt) ?? parseTimestampMs(s.startedAt)
+          return t !== null && t < min ? t : min
         }, Infinity)
         if (!windowSpec.strictFilter || windowSpec.startMs === null || oldestTs > windowSpec.startMs) {
           sessionsTruncated = true
@@ -1167,9 +1397,12 @@ function main() {
           }
           stub.workerCount++
           stub.exactCount++
-          if (Number.isFinite(s.startedAt)) stub.startedAt = Math.min(stub.startedAt, s.startedAt)
-          if (Number.isFinite(s.endedAt)) stub.endedAt = Math.max(stub.endedAt, s.endedAt)
-          if (Number.isFinite(s.endedAt ?? s.startedAt)) stub.sessionTimestamps.push(s.endedAt ?? s.startedAt)
+          const sStart = parseTimestampMs(s.startedAt)
+          const sEnd = parseTimestampMs(s.endedAt)
+          if (sStart !== null) stub.startedAt = Math.min(stub.startedAt, sStart)
+          if (sEnd !== null) stub.endedAt = Math.max(stub.endedAt, sEnd)
+          const sRef = sEnd ?? sStart
+          if (sRef !== null) stub.sessionTimestamps.push(sRef)
           if (s.cwd) stub.workspacePaths.add(s.cwd)
         }
       }
@@ -1186,34 +1419,63 @@ function main() {
       const candidateRuns = windowSpec.strictFilter
         ? allRuns.filter(r => {
           if (r._recoveredFromSessions) {
-            return (r.sessionTimestamps || []).some(ts => isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs)) ||
-              isInTimeWindow(r.endedAt ?? r.startedAt, windowSpec.startMs, windowSpec.endMs)
+            const validSessionTs = (r.sessionTimestamps || []).map(parseTimestampMs).filter(t => t !== null)
+            const fallbackTs = parseTimestampMs(r.endedAt) ?? parseTimestampMs(r.startedAt)
+            if (!validSessionTs.length && fallbackTs === null) {
+              droppedInvalidTimestampRunList++
+              return false
+            }
+            return validSessionTs.some(ts => isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs)) ||
+              (fallbackTs !== null && isInTimeWindow(fallbackTs, windowSpec.startMs, windowSpec.endMs))
           }
-          const ts = r.endedAt ?? r.startedAt
-          return Number.isFinite(ts) ? isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs) : false
+          const ts = parseTimestampMs(r.endedAt) ?? parseTimestampMs(r.startedAt)
+          if (ts === null) {
+            droppedInvalidTimestampRunList++
+            return false
+          }
+          return isInTimeWindow(ts, windowSpec.startMs, windowSpec.endMs)
         })
         : allRuns
 
       const selected = selectRunsForDeepFetch(candidateRuns, maxRuns)
       const runRetros = {}
+      const failedRunFetches = []
       let excludedAfterFetch = 0
+      const normRepoRoot = repoRoot ? resolve(repoRoot) : null
       for (const r of selected) {
-        const allWsMissing = Array.isArray(r.workspacePaths) && r.workspacePaths.length > 0 && r.workspacePaths.every(p => !existsSync(p))
-        const rExtra = (allWsMissing || r._recoveredFromSessions) && repoRoot && existsSync(repoRoot) && !effectiveExtraRepos.includes(repoRoot)
-          ? [...extraArgs, '--extra-repo', repoRoot]
-          : extraArgs
+        const hasMissingWs = !Array.isArray(r.workspacePaths) || r.workspacePaths.length === 0 || r.workspacePaths.some(p => !existsSync(p))
+        const rExtraRepos = (hasMissingWs || r._recoveredFromSessions) && normRepoRoot && existsSync(normRepoRoot)
+          ? [...new Set([normRepoRoot, ...effectiveExtraRepos.map(p => resolve(p))])]
+          : effectiveExtraRepos
+        const rExtra = rExtraRepos.flatMap(p => ['--extra-repo', p])
         const rr = callInsighter(runner, ['retro', '--type', 'run', '--run', r.runId, '--detail', 'compact', '--format', 'json', '--lang', 'zh', ...rExtra], { timeout: 30_000 })
         if (rr.ok && rr.data) {
           if (windowSpec.strictFilter) {
-            const authTs = rr.data.subject?.endedAt ?? rr.data.subject?.startedAt ?? r.endedAt ?? r.startedAt
-            if (Number.isFinite(authTs) && !isInTimeWindow(authTs, windowSpec.startMs, windowSpec.endMs)) {
+            const authTs = parseTimestampMs(rr.data.subject?.endedAt) ??
+              parseTimestampMs(rr.data.subject?.startedAt) ??
+              parseTimestampMs(r.endedAt) ??
+              parseTimestampMs(r.startedAt)
+            if (authTs === null) {
+              excludedAfterFetch++
+              droppedInvalidTimestampRunList++
+              continue
+            }
+            if (!isInTimeWindow(authTs, windowSpec.startMs, windowSpec.endMs)) {
               excludedAfterFetch++
               continue
             }
           }
           runRetros[r.runId] = rr.data
+        } else {
+          failedRunFetches.push({ runId: r.runId, error: rr.error || 'unknown' })
         }
       }
+      if (selected.length > 0 && failedRunFetches.length === selected.length) {
+        const sampleErrs = failedRunFetches.slice(0, 3).map(f => `${f.runId}(${f.error})`).join('; ')
+        throw new Error(`选中的 ${selected.length} 个 Run 全部深拉失败: ${sampleErrs}`)
+      }
+      failedRunFetchIds = failedRunFetches.map(f => f.runId)
+      runsSelected = selected.length
       runsTotal = Math.max(0, candidateRuns.length - excludedAfterFetch)
       runsTruncated = candidateRuns.length > selected.length
 
@@ -1240,6 +1502,7 @@ function main() {
   const priorLedgerEntries = readJsonlLines(ledgerPath)
 
   const target = {
+    scope: values.run ? 'run' : values.worktree ? 'worktree' : 'project',
     project: projectLabel,
     projectId: projectMeta?.id || null,
     worktree: values.worktree ? resolve(values.worktree) : null,
@@ -1264,7 +1527,11 @@ function main() {
     priorLedgerEntries,
     worktreeDeleted,
     runsTotal,
+    runsSelected,
     runsTruncated,
+    failedRunFetchIds,
+    droppedInvalidTimestampRunList,
+    orcaSourcePartial,
     sessionsTruncated,
     sessionsSampled,
     sessionsTotal,

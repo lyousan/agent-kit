@@ -128,6 +128,14 @@ function tryAutoBind(cwd, issue) {
   } catch {}
 }
 
+function currentSessionKey(env = process.env) {
+  const sid = env.ORCA_ACP_DIRECT_MCP_AGENT === 'antigravity'
+    ? (env.ANTIGRAVITY_CONVERSATION_ID || null)
+    : (env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.ANTIGRAVITY_CONVERSATION_ID ||
+        env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null)
+  return sid ? createHash('sha256').update(sid).digest('hex') : null
+}
+
 function appendJskEvent(cwd, entry) {
   if (process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
@@ -139,7 +147,8 @@ function appendJskEvent(cwd, entry) {
     try {
       if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
     } catch {}
-    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+    const sessionKey = entry.sessionKey !== undefined ? entry.sessionKey : currentSessionKey()
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), sessionKey, ...entry }) + '\n', { mode: 0o600 })
   } catch {}
 }
 

@@ -34,6 +34,78 @@ const ANOMALY_BUCKETS = Object.freeze({
 
 export const FLAGSHIP_MODEL_RE = /(?:opus|gpt-5(?:\.\d+)?-pro|o1|o3|gemini-.*ultra|argon|carbon.*high|neon.*xhigh)/i
 
+const SEV_RANK = Object.freeze({ P0: 0, P1: 1, P2: 2 })
+
+function parseIsoOrNumMs(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+  if (typeof raw === 'string' && raw.trim()) {
+    const t = Date.parse(raw)
+    return Number.isFinite(t) ? t : null
+  }
+  return null
+}
+
+function getTargetScope(t = {}) {
+  if (t?.scope) return t.scope
+  if (t?.runId) return 'run'
+  if (t?.worktree) return 'worktree'
+  return 'project'
+}
+
+function isSameOrOverlappingWindow(aStart, aEnd, bStart, bEnd) {
+  if (!aStart || !aEnd || !bStart || !bEnd) return false
+  if (aStart === bStart && aEnd === bEnd) return true
+  const as = parseIsoOrNumMs(aStart)
+  const ae = parseIsoOrNumMs(aEnd)
+  const bs = parseIsoOrNumMs(bStart)
+  const be = parseIsoOrNumMs(bEnd)
+  if (as === null || ae === null || bs === null || be === null) return false
+  if (ae <= as || be <= bs) return false
+  const overlap = Math.min(ae, be) - Math.max(as, bs)
+  if (overlap <= 0) return false
+  const minDur = Math.min(ae - as, be - bs)
+  return overlap / minDur >= 0.8
+}
+
+function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
+  const curScope = getTargetScope(target)
+  const curStart = target?.windowStart || null
+  const curEnd = target?.windowEnd || null
+  const seenKeys = new Set()
+  const out = []
+
+  for (const e of priorLedgerEntries || []) {
+    if (!e || e.formulaVersion !== FORMULA_VERSION) continue
+    const et = e.target || null
+    if (et) {
+      const priorScope = getTargetScope(et)
+      if (priorScope !== curScope) continue
+      if (curScope === 'run') {
+        if (target.runId && et.runId && et.runId === target.runId) continue
+        if (target.project && et.project && et.project !== target.project) continue
+      } else if (curScope === 'worktree') {
+        if (target.worktree && et.worktree && et.worktree !== target.worktree) continue
+      } else if (curScope === 'project') {
+        if (target.project && et.project && et.project !== target.project) continue
+      }
+    }
+    const eStart = e.windowStart ?? et?.windowStart ?? null
+    const eEnd = e.windowEnd ?? et?.windowEnd ?? null
+    if (isSameOrOverlappingWindow(curStart, curEnd, eStart, eEnd)) continue
+
+    // Deduplicate prior replays of the same run or exact window so one historical run/window counts once
+    let dedupeKey = null
+    if (curScope === 'run' && et?.runId) dedupeKey = `run:${et.runId}`
+    else if (eStart && eEnd) dedupeKey = `win:${eStart}..${eEnd}`
+    if (dedupeKey) {
+      if (seenKeys.has(dedupeKey)) continue
+      seenKeys.add(dedupeKey)
+    }
+    out.push(e)
+  }
+  return out
+}
+
 const clampScore = v => Math.max(0, Math.min(100, Math.round(v)))
 const round1 = v => Math.round(v * 10) / 10
 const round2 = v => Math.round(v * 100) / 100
@@ -117,8 +189,21 @@ export function scoreUnit(unit) {
   }
 
   const addAnomaly = (codeName, severity, dimension, suggestedBucket, title, detail, evidence = ev) => {
-    if (anomalies.some(a => a.code === codeName)) return
-    anomalies.push({ code: codeName, severity, dimension, suggestedBucket, title, detail, evidence })
+    const existing = anomalies.find(a => a.code === codeName)
+    if (existing) {
+      if ((SEV_RANK[severity] ?? 99) < (SEV_RANK[existing.severity] ?? 99)) {
+        existing.severity = severity
+        existing.dimension = dimension
+        existing.suggestedBucket = suggestedBucket
+        existing.title = title
+        existing.detail = detail
+      }
+      for (const e of evidence || []) {
+        if (!existing.evidence.includes(e)) existing.evidence.push(e)
+      }
+      return
+    }
+    anomalies.push({ code: codeName, severity, dimension, suggestedBucket, title, detail, evidence: [...(evidence || [])] })
   }
 
   const addEndorsement = (codeName, title, detail, evidence = ev) => {
@@ -682,6 +767,22 @@ export function computeConfidence(cov = {}) {
     blindSpots.push('target_worktree_deleted_using_main_repo_fallback')
   }
 
+  if (Array.isArray(cov.failedRunFetchIds) && cov.failedRunFetchIds.length > 0) {
+    score -= Math.min(18, cov.failedRunFetchIds.length * 6)
+    const sample = cov.failedRunFetchIds.slice(0, 4).join(',')
+    const more = cov.failedRunFetchIds.length > 4 ? ',...' : ''
+    blindSpots.push(`run_deep_fetch_failed:${cov.failedRunFetchIds.length}/${cov.runsSelected || cov.failedRunFetchIds.length}(${sample}${more})`)
+  }
+
+  if (cov.invalidTimestampDrops && typeof cov.invalidTimestampDrops === 'object') {
+    const parts = Object.entries(cov.invalidTimestampDrops)
+      .filter(([, n]) => typeof n === 'number' && n > 0)
+      .map(([k, n]) => `${k}=${n}`)
+    if (parts.length) {
+      blindSpots.push(`invalid_timestamp_excluded:${parts.join(',')}`)
+    }
+  }
+
   const finalScore = clampScore(score)
   const level = finalScore >= 80 ? 'High' : finalScore >= 55 ? 'Medium' : 'Low'
   return { level, score: finalScore, blindSpots }
@@ -759,7 +860,7 @@ export function aggregateEvaluation({
   const endorsementMap = new Map()
   const unitBlindSpots = new Set()
 
-  const sevRank = { P0: 0, P1: 1, P2: 2 }
+  const sevRank = SEV_RANK
   for (const u of engineeringUnits) {
     for (const bs of u.blindSpots) unitBlindSpots.add(bs)
     for (const a of u.anomalies) {
@@ -768,8 +869,10 @@ export function aggregateEvaluation({
         anomalyMap.set(a.code, { ...a, count: 1, evidence: [...a.evidence] })
       } else {
         prev.count++
-        if (sevRank[a.severity] < sevRank[prev.severity]) {
+        if ((sevRank[a.severity] ?? 99) < (sevRank[prev.severity] ?? 99)) {
           prev.severity = a.severity
+          prev.dimension = a.dimension
+          prev.suggestedBucket = a.suggestedBucket
           prev.title = a.title
           prev.detail = a.detail
         }
@@ -786,8 +889,8 @@ export function aggregateEvaluation({
     }
   }
 
-  // Trend & recurrence vs prior ledger entries sharing the same formulaVersion
-  const compatiblePrior = (priorLedgerEntries || []).filter(e => e && e.formulaVersion === FORMULA_VERSION)
+  // Trend & recurrence vs comparable independent prior ledger entries sharing the same formulaVersion
+  const compatiblePrior = filterComparablePriorEntries(target, priorLedgerEntries)
   const recentPrior = compatiblePrior.slice(-5)
   const priorScores = recentPrior.map(e => optNum(e.primaryScore)).filter(v => v !== null)
   const rollingBaseline = priorScores.length

@@ -352,3 +352,420 @@ test('eval-flow degrades deleted-worktree uncommitted_only/zero-window codeOutpu
   assert.ok(!data.anomalies.some(a => a.code === 'tool_io_flood'))
   assert.ok(!data.confidence.blindSpots.includes('event_graph_inbox_unavailable'))
 })
+
+test('R2: --bundle with --run isolates target Run & its sessions, and exits 1 when Run ID is missing', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const bad = makeBundle(root, root, { badRun: true })
+  const runB = structuredClone(bad.runRetros.run_test_1)
+  runB.subject.id = 'run_B'
+  runB.subject.coordinatorLink = { sessionId: 'coord-B', status: 'bound_exact', compactionCount: 3 }
+  const multiBundle = {
+    ...base,
+    runs: {
+      totalRunsCount: 2,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_A' },
+        { ...base.runs.runs[0], runId: 'run_B' }
+      ]
+    },
+    runRetros: {
+      run_A: { ...base.runRetros.run_test_1, subject: { ...base.runRetros.run_test_1.subject, id: 'run_A' } },
+      run_B: runB
+    }
+  }
+  const bundleFile = join(outDir, 'multi-run.json')
+  writeFileSync(bundleFile, JSON.stringify(multiBundle))
+
+  // Target run_A must NOT include run_B's P0 or unrelated standalone sessions
+  const resA = spawnSync(process.execPath, [
+    script, '--run', 'run_A', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(resA.status, 0, resA.stderr)
+  const dataA = JSON.parse(resA.stdout)
+  assert.equal(dataA.flowCohort.count, 1)
+  assert.equal(dataA.standaloneCohort.count, 0)
+  assert.equal(dataA.excludedTrivialCount, 0)
+  assert.deepEqual(dataA.units.map(u => u.id), ['run_A'])
+
+  // Missing Run ID must fail with exit 1
+  const resMissing = spawnSync(process.execPath, [
+    script, '--run', 'run_does_not_exist', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(resMissing.status, 1)
+  assert.match(resMissing.stderr, /未找到目标 Run/)
+})
+
+test('R3: sliding windows reject missing/invalid timestamps from all windows and report counts in blindSpots', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const now = Date.now()
+  const h6 = now - 6 * 3600_000
+  const sessionsDir = join(root, '.git', 'jsk-sessions')
+  writeFileSync(join(sessionsDir, 'events.jsonl'), [
+    JSON.stringify({ ts: new Date(h6).toISOString(), kind: 'handoff', ok: true, sessionKey: sha256('coord-valid') }),
+    JSON.stringify({ ts: 'not-a-timestamp', kind: 'guard_denied', rule: 'heavy_build', sessionKey: sha256('coord-valid') })
+  ].join('\n') + '\n')
+
+  const base = makeBundle(root, root, { badRun: false })
+  const validRun = structuredClone(base.runRetros.run_test_1)
+  validRun.subject.id = 'run_valid_iso'
+  validRun.subject.startedAt = new Date(h6 - 60_000).toISOString()
+  validRun.subject.endedAt = new Date(h6).toISOString()
+  validRun.subject.coordinatorLink = { sessionId: 'coord-valid', status: 'bound_exact', compactionCount: 0 }
+
+  const badTsRun = structuredClone(base.runRetros.run_test_1)
+  badTsRun.subject.id = 'run_missing_ts'
+  delete badTsRun.subject.startedAt
+  delete badTsRun.subject.endedAt
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 2,
+      runs: [
+        { runId: 'run_valid_iso', source: 'orca', startedAt: new Date(h6 - 60_000).toISOString(), endedAt: new Date(h6).toISOString(), exactCount: 2 },
+        { runId: 'run_missing_ts', source: 'orca', startedAt: 'bad-date', endedAt: null, exactCount: 2 }
+      ]
+    },
+    sessions: {
+      items: [
+        { ...base.sessions.items[1], sessionId: 'solo-valid-iso', startedAt: new Date(h6 - 60_000).toISOString(), endedAt: new Date(h6).toISOString() },
+        { ...base.sessions.items[1], sessionId: 'solo-no-ts', startedAt: null, endedAt: undefined }
+      ],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: { run_valid_iso: validRun, run_missing_ts: badTsRun }
+  }
+  const bundleFile = join(outDir, 'bad-ts-bundle.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const r0 = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+    '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(r0.status, 0, r0.stderr)
+  const d0 = JSON.parse(r0.stdout)
+  assert.deepEqual(d0.units.map(u => u.id).sort(), ['run_valid_iso', 'session:solo-valid-iso'])
+  assert.ok(d0.confidence.blindSpots.some(b => /invalid_timestamp_excluded:.*runs=1.*sessions=1.*events=1/.test(b)), JSON.stringify(d0.confidence.blindSpots))
+
+  const r1 = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '48', '--until-hours', '24',
+    '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(r1.status, 0, r1.stderr)
+  const d1 = JSON.parse(r1.stdout)
+  assert.deepEqual(d1.units, [])
+  assert.ok(d1.confidence.blindSpots.some(b => /invalid_timestamp_excluded:.*runs=1.*sessions=1.*events=1/.test(b)), JSON.stringify(d1.confidence.blindSpots))
+})
+
+test('R4: deleted --worktree recovered run with empty report.workspacePaths degrades zero-commit codeOutput to unavailable', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const deletedWt = join(root, 'already-deleted-wt')
+  const bundle = makeBundle(root, deletedWt, { badRun: false })
+  bundle.runRetros.run_test_1.subject.workspacePaths = []
+  bundle.runRetros.run_test_1.facts.totalTokens = 160_000
+  bundle.runRetros.run_test_1.codeOutput = { attribution: 'worktree_window', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 }
+  const bundleFile = join(outDir, 'r4-deleted-wt.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const res = spawnSync(process.execPath, [
+    script, '--worktree', deletedWt, '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.flowCohort.dimensions.roi, 100)
+  assert.equal(data.units[0].rawMetrics.codeAttribution, 'unavailable')
+  assert.ok(data.confidence.blindSpots.includes('code_output_unavailable:run_test_1'))
+})
+
+test('R5: live --run with --extra-repo retries with deduplicated inferred main repo before degrading', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const extraRepo = mkdtempSync(join(tmpdir(), 'jsk-extra-repo-'))
+  t.after(() => rmSync(extraRepo, { recursive: true, force: true }))
+  const deletedWt = join(root, 'deleted-wt-r5')
+  const callsLog = join(outDir, 'insighter-calls.jsonl')
+  const fakeBin = join(outDir, 'fake-insighter.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({
+    projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }],
+    workspaces: [{ id: 'wt-1', projectId: 'proj-1', path: ${JSON.stringify(deletedWt)} }]
+  }))
+  process.exit(0)
+}
+const extras = []
+for (let i = 0; i < args.length; i++) if (args[i] === '--extra-repo') extras.push(args[i + 1])
+const hasMain = extras.includes(${JSON.stringify(root)})
+const codeOutput = hasMain
+  ? { attribution: 'worktree_window', commitsCount: 2, filesChanged: 3, insertions: 80, deletions: 10, costPer100LinesUsd: 1.0 }
+  : { attribution: 'uncommitted_only', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 }
+console.log(JSON.stringify({
+  subject: {
+    id: 'run_r5',
+    label: 'R5 Run',
+    workspacePaths: [${JSON.stringify(deletedWt)}],
+    linkCounts: { exact: 2, inferred: 0, unlinked: 0 },
+    coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 }
+  },
+  facts: {
+    totalTokens: 200_000, estimatedCostUsd: 1.0, costCoveragePct: 100,
+    wallMs: 200_000, llmMs: 120_000, toolMs: 60_000, waitMs: 20_000,
+    sessionCount: 2, requestCount: 20, taskCount: 2, dispatchCount: 2,
+    reworkTotal: 0, maxChainDepth: 1, cacheHitRate: 0.85, parallelismRatio: 1.8
+  },
+  breakdowns: { byRole: [{ key: 'implementer', dispatches: 2 }], bottlenecks: [], topSessions: [] },
+  eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+  findings: [],
+  codeOutput,
+  contextSamples: []
+}))
+`, { mode: 0o755 })
+
+  const res = spawnSync(process.execPath, [
+    script, '--run', 'run_r5', '--extra-repo', extraRepo, '--insighter-bin', fakeBin,
+    '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.units[0].rawMetrics.filesChanged, 3)
+  assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
+  assert.equal(data.flowCohort.dimensions.roi, 100)
+
+  const calls = readFileSync(callsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  const retroCalls = calls.filter(c => c[0] === 'retro')
+  assert.equal(retroCalls.length, 2)
+  const retryExtras = retroCalls[1].filter((_, i, a) => a[i - 1] === '--extra-repo')
+  assert.deepEqual(retryExtras.sort(), [root, extraRepo].sort())
+})
+
+test('R6: live scope distinguishes real empty window (exit 0), all deep-fetch failed (exit 1), and partial failure (blindSpot)', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const fakeBin = join(outDir, 'fake-insighter-r6.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const mode = process.env.R6_MODE
+const now = Date.now()
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
+  process.exit(0)
+}
+if (args[0] === 'runs') {
+  const runs = mode === 'empty' ? [] : [
+    { runId: 'run_ok', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 2, exactCount: 2 },
+    { runId: 'run_fail', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 2, exactCount: 2 }
+  ]
+  console.log(JSON.stringify({ totalRunsCount: runs.length, runs }))
+  process.exit(0)
+}
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({
+    totalMatched: mode === 'empty' ? 0 : 1,
+    items: mode === 'empty' ? [] : [{ sessionId: 'coord-1', runId: 'run_fail', startedAt: now - 300_000, endedAt: now - 60_000 }],
+    linkCoverage: { orcaSourceStatus: 'available' }
+  }))
+  process.exit(0)
+}
+if (args[0] === 'retro' && args.includes('--run')) {
+  const rid = args[args.indexOf('--run') + 1]
+  if (mode === 'all_fail' || (mode === 'partial' && rid === 'run_fail')) {
+    console.error('upstream crash for ' + rid)
+    process.exit(1)
+  }
+  console.log(JSON.stringify({
+    subject: { id: rid, label: rid, startedAt: now - 300_000, endedAt: now - 60_000, linkCounts: { exact: 2, inferred: 0, unlinked: 0 }, coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 } },
+    facts: { totalTokens: 120_000, estimatedCostUsd: 0.8, costCoveragePct: 100, wallMs: 120_000, llmMs: 80_000, toolMs: 40_000, waitMs: 0, sessionCount: 2, requestCount: 15, taskCount: 2, dispatchCount: 2, reworkTotal: 0, cacheHitRate: 0.85, parallelismRatio: 1.8 },
+    breakdowns: { byRole: [{ key: 'implementer', dispatches: 2 }], bottlenecks: [], topSessions: [] },
+    eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+    findings: [],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 30, deletions: 5, costPer100LinesUsd: 2.0 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+console.log(JSON.stringify({}))
+`, { mode: 0o755 })
+
+  const runMode = mode => spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+    '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8', env: { ...process.env, R6_MODE: mode } })
+
+  // 1. Real empty window -> exit 0
+  const emptyRes = runMode('empty')
+  assert.equal(emptyRes.status, 0, emptyRes.stderr)
+  assert.equal(JSON.parse(emptyRes.stdout).flowCohort.count, 0)
+
+  // 2. All selected runs failed deep-fetch -> exit 1
+  const allFailRes = runMode('all_fail')
+  assert.equal(allFailRes.status, 1)
+  assert.match(allFailRes.stderr, /全部深拉失败/)
+
+  // 3. Partial deep-fetch failure -> exit 0 with explicit blindSpot (count & runId)
+  const partialRes = runMode('partial')
+  assert.equal(partialRes.status, 0, partialRes.stderr)
+  const partialData = JSON.parse(partialRes.stdout)
+  assert.equal(partialData.flowCohort.count, 1)
+  assert.ok(partialData.confidence.blindSpots.some(b => b.includes('run_deep_fetch_failed:1/2(run_fail)')), JSON.stringify(partialData.confidence.blindSpots))
+})
+
+test('R7 & R8: checkpoint/merge-gate events attribute by sessionKey only and never penalize pending/timeout', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const sessionsDir = join(root, '.git', 'jsk-sessions')
+  const nowIso = new Date().toISOString()
+  writeFileSync(join(sessionsDir, 'events.jsonl'), [
+    // Attributed to coord-A: 2 checkpoint conflicts -> -8 on run_A only
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false, sessionKey: sha256('coord-A') }),
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false, sessionKey: sha256('coord-A') }),
+    // Unattributed historical conflicts -> project jskSummary only, never deducted from run_A or run_B
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false, sessionKey: null }),
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false }),
+    // Attributed to coord-B: 2 pending + 2 timeout + 2 legacy hardFail:false -> 0 deduction!
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'pending', hardFail: false, pending: true, sessionKey: sha256('coord-B') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'pending', hardFail: false, pending: true, sessionKey: sha256('coord-B') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'timeout', hardFail: false, sessionKey: sha256('coord-B') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'timeout', hardFail: false, sessionKey: sha256('coord-B') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'blocked', hardFail: false, sessionKey: sha256('coord-B') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'blocked', hardFail: false, sessionKey: sha256('coord-B') }),
+    // Attributed to coord-A: 2 real hardFail merge_gate blocks -> -6 on run_A only
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'blocked', hardFail: true, sessionKey: sha256('coord-A') }),
+    JSON.stringify({ ts: nowIso, kind: 'merge_gate', outcome: 'blocked', hardFail: true, sessionKey: sha256('coord-A') })
+  ].join('\n') + '\n')
+
+  const base = makeBundle(root, root, { badRun: false })
+  const runA = structuredClone(base.runRetros.run_test_1)
+  runA.subject.id = 'run_A'
+  runA.subject.coordinatorLink = { sessionId: 'coord-A', status: 'bound_exact', compactionCount: 0 }
+  runA.breakdowns.bottlenecks = [{ sessionId: 'coord-A', wallMs: 150_000, sharePct: 50 }]
+  runA.breakdowns.topSessions = [{ sessionId: 'coord-A', sharePct: 50 }]
+
+  const runB = structuredClone(base.runRetros.run_test_1)
+  runB.subject.id = 'run_B'
+  runB.subject.coordinatorLink = { sessionId: 'coord-B', status: 'bound_exact', compactionCount: 0 }
+  runB.breakdowns.bottlenecks = [{ sessionId: 'coord-B', wallMs: 150_000, sharePct: 50 }]
+  runB.breakdowns.topSessions = [{ sessionId: 'coord-B', sharePct: 50 }]
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: { totalRunsCount: 2, runs: [{ ...base.runs.runs[0], runId: 'run_A' }, { ...base.runs.runs[0], runId: 'run_B' }] },
+    sessions: { items: [], linkCoverage: { orcaSourceStatus: 'available' } },
+    scopeRetro: null,
+    runRetros: { run_A: runA, run_B: runB }
+  }
+  const bundleFile = join(outDir, 'r7-r8-bundle.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  // Project scope: run_A gets -8 (checkpoint) -6 (merge_gate) = 86; run_B gets 100 (pending/timeout/unattributed ignored)
+  const projRes = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(projRes.status, 0, projRes.stderr)
+  const projData = JSON.parse(projRes.stdout)
+  const uA = projData.units.find(u => u.id === 'run_A')
+  const uB = projData.units.find(u => u.id === 'run_B')
+  assert.equal(uA.dimensions.flow, 86)
+  assert.equal(uB.dimensions.flow, 100)
+  assert.equal(projData.jskSummary.checkpointConflicts, 4) // includes unattributed in project summary
+  assert.equal(projData.jskSummary.mergeGateBlockedCount, 2)
+  assert.equal(projData.jskSummary.mergeGatePendingCount, 4)
+  assert.equal(projData.jskSummary.mergeGateTimeoutCount, 2)
+
+  // Single --run B: does NOT inherit unattributed whole-repo checkpoint conflicts in score OR jskSummary
+  const runBRes = spawnSync(process.execPath, [
+    script, '--run', 'run_B', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(runBRes.status, 0, runBRes.stderr)
+  const runBData = JSON.parse(runBRes.stdout)
+  assert.equal(runBData.units[0].dimensions.flow, 100)
+  assert.equal(runBData.jskSummary.checkpointConflicts, 0)
+  assert.equal(runBData.jskSummary.mergeGateBlockedCount, 0)
+  assert.equal(runBData.jskSummary.mergeGatePendingCount, 4)
+  assert.equal(runBData.jskSummary.mergeGateTimeoutCount, 2)
+})
+
+test('R10: scope linkCoverage stateCounts uses full denominator (linkedExact=1, unlinked=9 -> -22 confidence)', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const bundle = {
+    catalog: base.catalog,
+    runs: { totalRunsCount: 0, runs: [] },
+    sessions: {
+      items: [{ ...base.sessions.items[1], estimatedCostUsd: 0.5 }],
+      linkCoverage: {
+        orcaSourceStatus: 'available',
+        stateCounts: { linkedExact: 1, unlinked: 9 }
+      }
+    },
+    scopeRetro: { facts: { costCoveragePct: 100 } },
+    runRetros: {}
+  }
+  const bundleFile = join(outDir, 'r10-link-ratio.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  // Base 100 - 22 (low_exact_link_ratio:10%) - 5 (no-gh) = 73
+  assert.equal(data.confidence.score, 73)
+  assert.ok(data.confidence.blindSpots.includes('low_exact_link_ratio:10%'), JSON.stringify(data.confidence.blindSpots))
+})
+
+test('R11: ghSummary preserves available:true and Markdown report renders PR count instead of PR=N/A', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  assert.equal(spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/org/demo.git'], { cwd: root }).status, 0)
+  const fakeGhDir = mkdtempSync(join(tmpdir(), 'jsk-fake-gh-'))
+  t.after(() => rmSync(fakeGhDir, { recursive: true, force: true }))
+  const nowIso = new Date().toISOString()
+  writeFileSync(join(fakeGhDir, 'gh'), `#!/usr/bin/env node
+console.log(JSON.stringify([{
+  number: 77,
+  headRefName: 'feat/demo',
+  state: 'MERGED',
+  createdAt: ${JSON.stringify(nowIso)},
+  updatedAt: ${JSON.stringify(nowIso)},
+  mergedAt: ${JSON.stringify(nowIso)},
+  closedAt: ${JSON.stringify(nowIso)},
+  reviewDecision: 'APPROVED',
+  statusCheckRollup: [{ conclusion: 'SUCCESS', state: 'COMPLETED' }]
+}]))
+`, { mode: 0o755 })
+
+  const bundleFile = join(outDir, 'r11-gh.json')
+  writeFileSync(bundleFile, JSON.stringify(makeBundle(root, root, { badRun: false })))
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-ledger', '--report', '--json'
+  ], { encoding: 'utf8', env: { ...process.env, PATH: `${fakeGhDir}:${process.env.PATH}` } })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.ghSummary.available, true)
+  assert.equal(data.ghSummary.prCount, 1)
+  assert.equal(data.ghSummary.mergedCount, 1)
+  const md = readFileSync(data.paths.report, 'utf8')
+  assert.match(md, /PR=1 \(merged=1\)/)
+  assert.doesNotMatch(md, /PR=N\/A/)
+})
+
+test('R12: SKILL.md cron snippet triggers only on exit 2, stays silent on exit 0, and propagates exit 1', () => {
+  const skillMd = readFileSync(join(process.cwd(), 'skills/jsk-retro/SKILL.md'), 'utf8')
+  const sec4 = skillMd.slice(skillMd.indexOf('## 4.'))
+  const m = sec4.match(/```sh\n([\s\S]*?)```/)
+  assert.ok(m, 'missing section 4 shell snippet')
+  const snippet = m[1]
+
+  for (const [mockExit, wantTrigger, wantShellExit] of [
+    [0, false, 0],
+    [2, true, 0],
+    [1, false, 1]
+  ]) {
+    const cmd = snippet.replace(/node\s+\S+[^\n|]*/, `sh -c "exit ${mockExit}" `)
+    const res = spawnSync('sh', ['-c', cmd], { encoding: 'utf8' })
+    assert.equal(res.status, wantShellExit, `mockExit=${mockExit} stderr=${res.stderr}`)
+    assert.equal(res.stdout.includes('TRIGGER_LLM_RETRO'), wantTrigger, `mockExit=${mockExit} stdout=${res.stdout}`)
+  }
+})

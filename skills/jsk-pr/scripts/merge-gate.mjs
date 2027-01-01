@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, mkdirSync, realpathSync, renameSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -11,6 +12,14 @@ const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed?
 const syncSleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 // Self-contained copy (skills are installed and hashed independently).
+function currentSessionKey(env = process.env) {
+  const sid = env.ORCA_ACP_DIRECT_MCP_AGENT === 'antigravity'
+    ? (env.ANTIGRAVITY_CONVERSATION_ID || null)
+    : (env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.ANTIGRAVITY_CONVERSATION_ID ||
+        env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null)
+  return sid ? createHash('sha256').update(sid).digest('hex') : null
+}
+
 function appendJskEvent(cwd, entry) {
   if (process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
@@ -22,7 +31,8 @@ function appendJskEvent(cwd, entry) {
     try {
       if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
     } catch {}
-    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+    const sessionKey = entry.sessionKey !== undefined ? entry.sessionKey : currentSessionKey()
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), sessionKey, ...entry }) + '\n', { mode: 0o600 })
   } catch {}
 }
 
@@ -379,8 +389,9 @@ async function main() {
           pr: result.pr,
           outcome: state.action === 'fail' ? 'blocked' : state.action,
           blockCount: result.blocks.length,
-          hardFail: Boolean(result.hardFail),
-          drift: Boolean(result.drift),
+          hardFail: Boolean(result.hardFail || state.action === 'fail'),
+          pending: false,
+          drift: Boolean(result.drift || state.action === 'drift'),
           headSha: result.headSha ? result.headSha.slice(0, 12) : null,
           baseRef: result.baseRef || null
         })
@@ -395,6 +406,7 @@ async function main() {
       outcome: 'timeout',
       blockCount: 0,
       hardFail: false,
+      pending: false,
       drift: false,
       headSha: null,
       baseRef: null
@@ -408,9 +420,10 @@ async function main() {
   appendJskEvent(cwd, {
     kind: 'merge_gate',
     pr: result.pr,
-    outcome: result.ok ? 'pass' : result.drift ? 'drift' : 'blocked',
+    outcome: result.ok ? 'pass' : result.drift ? 'drift' : result.pending ? 'pending' : 'blocked',
     blockCount: result.blocks.length,
     hardFail: Boolean(result.hardFail),
+    pending: Boolean(result.pending),
     drift: Boolean(result.drift),
     headSha: result.headSha ? result.headSha.slice(0, 12) : null,
     baseRef: result.baseRef || null
