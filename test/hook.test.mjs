@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,8 +29,8 @@ function skillV2Hash(entries) {
   return hash.digest('hex')
 }
 
-function runHook(input, { cwd = rootDir, args = [], env = {} } = {}) {
-  const res = spawnSync(process.execPath, [hookPath, ...args], {
+function runHook(input, { cwd = rootDir, args = [], env = {}, entry = hookPath } = {}) {
+  const res = spawnSync(process.execPath, [entry, ...args], {
     cwd,
     env: { ...baseEnv, ...env },
     input: input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input),
@@ -70,7 +70,7 @@ test('Codex SessionStart reminds on compact/resume, includes bound task, and ign
   const bound = runHook({ hook_event_name: 'SessionStart', source: 'compact', session_id: 's1', cwd: dir }, { cwd: dir })
   assert.match(bound.systemMessage, /#1238/)
   assert.match(bound.hookSpecificOutput.additionalContext, /#1238 执行快照/)
-  assert.match(bound.hookSpecificOutput.additionalContext, /派工后结束回合等唤醒（禁 sleep\/轮询）/)
+  assert.match(bound.hookSpecificOutput.additionalContext, /派工后结束回合等唤醒（禁轮询，可单次查收）/)
   assert.match(bound.hookSpecificOutput.additionalContext, /orca skills get orchestration/)
 
   // Different session stays unbound.
@@ -177,14 +177,16 @@ test('JSK_HOOK_NO_RECORD preserves hook output without recording fire or compact
   assert.equal(existsSync(join(cwd, '.git', 'jsk-sessions')), false)
 })
 
-test('linked git worktrees share bind/unbind via git-common-dir', t => {
+function linkedTrees(t) {
   const mainDir = makeTemp(t)
   const wtDir = join(makeTemp(t), 'wt-feat')
   git(mainDir, 'init', '-b', 'main')
-  writeFileSync(join(mainDir, 'README.md'), 'init\n')
-  git(mainDir, 'add', 'README.md')
-  git(mainDir, 'commit', '-m', 'init')
-  git(mainDir, 'worktree', 'add', '-b', 'feat/wt', wtDir)
+  git(mainDir, 'worktree', 'add', '--orphan', '-b', 'feat/wt', wtDir)
+  return { mainDir, wtDir }
+}
+
+test('linked git worktrees share bind/unbind via git-common-dir', t => {
+  const { mainDir, wtDir } = linkedTrees(t)
 
   const bindOut = runHook(undefined, { cwd: mainDir, args: ['bind', '#456', '--root', mainDir], env: { CODEX_SESSION_ID: 'shared-1' } })
   assert.match(bindOut, /已绑定 #456/)
@@ -196,6 +198,41 @@ test('linked git worktrees share bind/unbind via git-common-dir', t => {
   runHook(undefined, { cwd: wtDir, args: ['unbind', '--root', wtDir], env: { CODEX_SESSION_ID: 'shared-1' } })
   const inMainAfter = runHook({ hook_event_name: 'SessionStart', source: 'resume', session_id: 'shared-1', cwd: mainDir }, { cwd: mainDir })
   assert.doesNotMatch(inMainAfter.systemMessage, /#456/)
+})
+
+test('doctor cleans only old pre-handoff pointers, preserving shared recovery state and locks', t => {
+  const { mainDir, wtDir } = linkedTrees(t)
+  const sessions = join(mainDir, '.git', 'jsk-sessions')
+  mkdirSync(sessions)
+  const ago = days => new Date(Date.now() - days * 86400000)
+  const done = { handedOffTo: 'next', handedOffAt: ago(9).toISOString() }
+  const pointer = (id, meta, boundAt = ago(10), updatedAt = ago(9)) => {
+    const file = join(sessions, createHash('sha256').update(id).digest('hex'))
+    writeFileSync(file, '#456\n')
+    utimesSync(file, boundAt, boundAt)
+    if (meta) {
+      writeFileSync(file + '.meta.json', JSON.stringify(meta))
+      utimesSync(file + '.meta.json', updatedAt, updatedAt)
+    }
+    return file
+  }
+  const orphan = pointer('old', done)
+  writeFileSync(orphan + '.softWarned.lock', '')
+  const kept = [
+    orphan + '.softWarned.lock', orphan + '.meta.json',
+    pointer('summary'), pointer('worker', { role: 'implementer' }),
+    pointer('recoverable', { compactionCount: 1 }), pointer('current', done),
+    pointer('rebound', done, ago(8)), pointer('active', done, ago(10), ago(1)),
+    pointer('resumed', done, ago(10), ago(8)),
+    pointer('recent', { ...done, handedOffAt: ago(1).toISOString() }),
+    pointer('unknown', { handedOffAt: done.handedOffAt })
+  ]
+  const opts = { cwd: wtDir, args: ['doctor'], env: { CODEX_SESSION_ID: 'current' } }
+  runHook(undefined, { ...opts, env: { ...opts.env, JSK_HOOK_NO_RECORD: '1' } })
+  assert.ok(existsSync(orphan))
+  assert.match(runHook(undefined, opts), /清理已交接残留指针: 1/)
+  assert.ok(!existsSync(orphan))
+  for (const file of kept) assert.ok(existsSync(file), file)
 })
 
 test('PreCompact and PostCompact fire for both hook_event_name and hookEventName', t => {
@@ -765,7 +802,7 @@ test('read-only reviewer/scout roles auto-detect from transcript head 8KiB or me
   assert.match(legacyCoord.injectSteps[0].systemMessage.systemMessage, /hook\.mjs handoff/)
 })
 
-test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), checks repo AGY PreToolUse, and stays read-only', t => {
+test('doctor verifies Codex config.toml trust and repo AGY PreToolUse without recording synthetic events', t => {
   const dir = makeTemp(t)
   const codexHome = makeTemp(t)
   const globalHooks = join(codexHome, 'hooks.json')
@@ -887,15 +924,56 @@ test('doctor verifies Codex config.toml trust (SessionStart & PreToolUse), check
   assert.ok(unrelated.includes(`${globalHooks}: 未识别到有效的 SessionStart / PreToolUse hook.mjs`))
 })
 
+test('SessionStart checks the executing installation and event worktree against their own locks', t => {
+  const { mainDir, wtDir } = linkedTrees(t)
+  function install(root, version) {
+    const dir = join(root, '.agents/skills/jsk-workflow-orca')
+    const files = { 'SKILL.md': 'same\n', 'scripts/hook.mjs': readFileSync(hookPath, 'utf8') + '\n// ' + version }
+    mkdirSync(join(dir, 'scripts'), { recursive: true })
+    for (const [name, data] of Object.entries(files)) writeFileSync(join(dir, name), data)
+    const computedHash = skillV2Hash(files)
+    writeFileSync(join(root, 'skills-lock.json'), JSON.stringify({
+      version: 2, skills: { 'jsk-workflow-orca': { computedHash } }
+    }))
+    return { entry: join(dir, 'scripts/hook.mjs'), hash: computedHash }
+  }
+  const main = install(mainDir, 'main')
+  const wt = install(wtDir, 'wt')
+  const codex = { hook_event_name: 'SessionStart', source: 'startup', cwd: wtDir }
+  const agy = { hookEventName: 'SessionStart', cwd: mainDir }
+  for (const [event, runtime, work, client] of [[codex, main, wt, 'codex'], [agy, wt, main, 'agy']]) {
+    assert.deepEqual(runHook(event, { cwd: event.cwd, entry: work.entry }), {})
+    const warning = runHook(event, { cwd: event.cwd, entry: runtime.entry })
+    const msg = warning.hookSpecificOutput?.additionalContext ?? warning.injectSteps[0].systemMessage.systemMessage
+    assert.match(msg, /实际执行/)
+    for (const token of [runtime.entry, runtime.hash.slice(0, 12), work.hash.slice(0, 12)]) assert.ok(msg.includes(token), msg)
+    const fire = JSON.parse(readFileSync(join(mainDir, '.git/jsk-sessions', 'last-fire-' + client + '.json')))
+    assert.equal(fire.entry, runtime.entry)
+    assert.equal(fire.cwd, event.cwd)
+    assert.equal(fire.skillHash, runtime.hash)
+  }
+  install(wtDir, 'main')
+  assert.deepEqual(runHook(codex, { cwd: wtDir, entry: main.entry }), {})
+  writeFileSync(main.entry, readFileSync(main.entry, 'utf8') + '\n// drift')
+  const actual = runHook(codex, { cwd: wtDir, entry: main.entry })
+  assert.match(actual.hookSpecificOutput.additionalContext, /实际执行.*skills-lock\.json/)
+  assert.match(runHook(undefined, { cwd: wtDir, entry: main.entry, args: ['doctor'] }), /实际执行.*skills-lock\.json/)
+  rmSync(join(mainDir, 'skills-lock.json'))
+  assert.match(runHook(codex, { cwd: wtDir, entry: main.entry }).hookSpecificOutput.additionalContext, /实际执行.*未检测到/)
+  rmSync(wt.entry)
+  assert.match(runHook(undefined, { cwd: wtDir, args: ['doctor'] }), /缺失.*hook\.mjs/)
+})
+
 test('SessionStart detects skills-lock.json v2 drift and fails open on non-v2 lock', t => {
   const dir = makeTemp(t)
   git(dir, 'init', '-b', 'main')
   const skillDir = join(dir, '.agents', 'skills', 'jsk-workflow-orca')
-  mkdirSync(skillDir, { recursive: true })
+  mkdirSync(join(skillDir, 'scripts'), { recursive: true })
   const skillContent = '---\nname: jsk-workflow-orca\n---\nhello\n'
   writeFileSync(join(skillDir, 'SKILL.md'), skillContent)
+  writeFileSync(join(skillDir, 'scripts/hook.mjs'), '// hook\r\n')
   writeFileSync(join(skillDir, 'metadata.json'), '{"local":true}\n')
-  const expected = skillV2Hash({ 'SKILL.md': skillContent })
+  const expected = skillV2Hash({ 'SKILL.md': skillContent, 'scripts/hook.mjs': '// hook\n' })
   writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({
     version: 2,
     skills: { 'jsk-workflow-orca': { computedHash: expected } }
@@ -910,10 +988,10 @@ test('SessionStart detects skills-lock.json v2 drift and fails open on non-v2 lo
   writeFileSync(join(skillDir, 'SKILL.md'), 'stale content\n')
   const codexDrift = runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'd1', cwd: dir }, { cwd: dir })
   assert.match(codexDrift.systemMessage, /技能漂移提醒/)
-  assert.match(codexDrift.hookSpecificOutput.additionalContext, /落后于 skills-lock\.json/)
+  assert.match(codexDrift.hookSpecificOutput.additionalContext, /与 skills-lock\.json 不一致/)
   const agyDrift = runHook({ hookEventName: 'SessionStart', conversationId: 'd2', cwd: dir }, { cwd: dir })
-  assert.match(agyDrift.injectSteps[0].systemMessage.systemMessage, /落后于 skills-lock\.json/)
-  assert.match(runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] }), /落后于 skills-lock\.json/)
+  assert.match(agyDrift.injectSteps[0].systemMessage.systemMessage, /与 skills-lock\.json 不一致/)
+  assert.match(runHook(undefined, { cwd: dir, args: ['doctor', '--root', dir] }), /与 skills-lock\.json 不一致/)
 
   // Non-v2 lock fails open silently.
   writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({ version: 1, skills: { 'jsk-workflow-orca': { computedHash: expected } } }))
@@ -946,8 +1024,6 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
     ['Bash', { command: 'sh -c "git status | vitest"' }],
     ['Bash', { command: "rg 'a|vitest|b' && node --test" }],
     ['Bash', { command: 'orca orchestration worker-read --task t1' }],
-    ['Bash', { command: 'rtk orca orchestration worker-show' }],
-    ['Bash', { command: "sh -c 'orca orchestration inbox'" }],
     ['write_stdin', { session_id: 1, chars: '' }],
     ['apply_patch', { input: '*** Begin Patch\n*** Update File: README.md\n@@\n' }],
     ['apply_patch', { input: '*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n' }]
@@ -957,6 +1033,8 @@ test('Coordinator PreToolUse enforces hard guardrails on Codex and Agy without b
   }
 
   for (const [tool_name, tool_input] of [
+    ['Bash', { command: 'rtk orca orchestration worker-show' }],
+    ['Bash', { command: "sh -c 'orca orchestration inbox'" }],
     ['Bash', { command: 'git status --short' }],
     ['Bash', { command: "rg 'a|vitest|b'" }],
     ['Bash', { command: 'rg -n "test|node --test|sleep 15|orca orchestration inbox"' }],

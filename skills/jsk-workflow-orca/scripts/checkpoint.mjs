@@ -133,12 +133,18 @@ export function formatSnapshotField(field, value, { full = false, limit = SUMMAR
   return `${field}：${v.slice(0, limit)}…（详见原评论，或加 --full）`
 }
 
-function writeVerified(repo, issue, expected, body, reader, { createAllowed = true } = {}) {
-  const normalized = normalizeBody(body)
+function writeVerified(repo, issue, current, body, reader, rebase) {
   const before = reader()
+  if (before.revision !== current.revision) {
+    if (rebase && current.comment && current.comment.id === before.comment?.id) {
+      const merged = rebase(before.comment.body)
+      // Recheck once without another rebase. GitHub PATCH is not an atomic compare-and-swap.
+      if (merged !== undefined) return writeVerified(repo, issue, before, merged, reader)
+    }
+    throw new Error('评论版本已变化，请先重读核对人工编辑与在途任务')
+  }
+  const normalized = normalizeBody(body)
   if (before.comment && normalizeBody(before.comment.body) === normalized) return before
-  if (before.revision !== expected) throw new Error('评论版本已变化，请先重读核对人工编辑与在途任务')
-  if (!before.comment && !createAllowed) throw new Error('目标评论不存在，无法更新')
 
   const path = before.comment
     ? `repos/${repo}/issues/comments/${before.comment.id}`
@@ -153,7 +159,8 @@ function writeVerified(repo, issue, expected, body, reader, { createAllowed = tr
       console.error(`写入响应异常，正在回读核实: ${err.message}`)
     }
     const after = reader()
-    if (after.comment && normalizeBody(after.comment.body) === normalized) return after
+    if (after.comment && (!before.comment || before.comment.id === after.comment.id) &&
+        normalizeBody(after.comment.body) === normalized) return after
     if (attempt === 0 && method === 'PATCH' && writeErr && TRANSIENT_RE.test(writeErr.message) &&
         after.revision === before.revision) continue
     throw new Error(`回读不一致，请先重读核对现场，禁止盲目重发${writeErr ? `（${writeErr.message}）` : ''}`)
@@ -330,6 +337,7 @@ export function updatePlanRow(body, wave, updates, repoName = null) {
     body: lines.join('\n') + (trailing ? '\n' : ''),
     wave: waveKey,
     line: targetIdx + 1,
+    row: targetIdx - tblStart - 1,
     before: beforeLine,
     after: afterLine,
     changed: beforeLine !== afterLine
@@ -347,7 +355,7 @@ function findDeferredAnchors(lines, repoName = null) {
   }
 }
 
-export function parseDeferredItems(body, repoName = null) {
+export function parseDeferredItems(body, repoName = null, { preserveWhitespace = false } = {}) {
   const normalized = normalizeBody(body)
   if (!normalized.trim()) return []
   const lines = normalized.split('\n')
@@ -364,10 +372,19 @@ export function parseDeferredItems(body, repoName = null) {
       checked: m[1].toLowerCase() === 'x',
       tag: redact(m[2].trim()),
       text: redact(m[3].trim()),
-      raw: redact(trimmed)
+      raw: redact(preserveWhitespace ? rawLine : trimmed)
     })
   }
   return items
+}
+
+// A numbered selection must still refer to exactly one original entry. Only allow appends.
+function deferredPrefixUnchanged(original, latest, repoName) {
+  const lines = body => parseDeferredItems(body, repoName, { preserveWhitespace: true }).map(item => item.raw)
+  const prev = lines(original)
+  const next = lines(latest)
+  return prev.every((line, i) => line === next[i]) &&
+    !next.includes('[敏感字段已隐藏]') && new Set(next.map(line => line.trim())).size === next.length
 }
 
 export function appendDeferredItem(body, opts = {}) {
@@ -611,11 +628,13 @@ function main() {
     const repo = detectRepo(cwd, values.repo)
     const markers = markerSet(repo).impl
     const reader = () => readMarked(repo, issue, markers, '执行快照')
-    const existing = reader().comment
+    const current = reader()
+    if (current.revision !== expected) throw new Error('执行评论版本已变化，请先 summary')
+    const existing = current.comment
     const marker = existing ? markers.find(m => normalizeBody(existing.body).startsWith(m)) : markers[0]
     const draft = draftArg === '-' ? readFileSync(0, 'utf8') : readFileSync(draftArg, 'utf8')
     const body = buildSnapshotBody(issue, draft, marker)
-    const res = writeVerified(repo, issue, expected, body, reader, { createAllowed: true })
+    const res = writeVerified(repo, issue, current, body, reader)
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
@@ -637,7 +656,16 @@ function main() {
       console.log(`preview ${current.revision} ${JSON.stringify(applied)}`)
       return
     }
-    const res = writeVerified(repo, issue, expected, body, reader, { createAllowed: false })
+    const res = writeVerified(repo, issue, current, body, reader, latest => {
+      for (const field of Object.keys(applied)) {
+        const pattern = new RegExp(`^- ${field}[：:]`)
+        const lines = text => normalizeBody(text).split('\n').filter(line => pattern.test(line))
+        const prev = lines(current.comment.body)
+        const next = lines(latest)
+        if (prev.length !== 1 || next.length !== 1 || prev[0] !== next[0]) return
+      }
+      return patchSnapshotBody(latest, updates).body
+    })
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}`)
     return
@@ -661,14 +689,21 @@ function main() {
     const current = reader()
     if (!current.comment) throw new Error(`#${issue} 中未找到 Wave 计划评论`)
     if (values.apply && current.revision !== values.revision) throw new Error('计划版本已变化，请重新预览核对人工编辑')
-    const info = updatePlanRow(current.comment.body, values.wave, updates, repo.split('/')[1])
+    const update = body => updatePlanRow(body, values.wave, updates, repo.split('/')[1])
+    let info = update(current.comment.body)
     if (values.output) writeFileSync(values.output, info.body, 'utf8')
     if (!values.apply) {
       tryAutoBind(cwd, issue)
       console.log(showRowPreview(info, current.revision))
       return
     }
-    const res = writeVerified(repo, issue, values.revision, info.body, reader, { createAllowed: false })
+    const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+      const next = update(latest)
+      if (next.row !== info.row || next.before !== info.before) return
+      info = next
+      if (values.output) writeFileSync(values.output, info.body, 'utf8')
+      return info.body
+    })
     tryAutoBind(cwd, issue)
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n${showRowPreview(info)}`)
     return
@@ -724,12 +759,17 @@ function main() {
       const current = reader()
       if (!current.comment) throw new Error(`#${issue} 中未找到非阻塞暂存评论`)
       if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
-      const info = resolveDeferredItem(current.comment.body, { match: values.match, disposition: values.disposition, repoName })
+      const resolve = body => resolveDeferredItem(body, { match: values.match, disposition: values.disposition, repoName })
+      const info = resolve(current.comment.body)
       if (!values.apply) {
         console.log(`revision ${current.revision}\n[preview] defer resolve #${info.index} (changed=${info.changed})\n- ${info.before}\n+ ${info.after}`)
         return
       }
-      const res = writeVerified(repo, issue, values.revision, info.body, reader, { createAllowed: false })
+      const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+        if (!deferredPrefixUnchanged(current.comment.body, latest, repoName)) return
+        const next = resolve(latest)
+        if (next.index === info.index && next.before === info.before) return next.body
+      })
       console.log(`revision ${res.revision}\n${res.comment.html_url}\n- ${info.before}\n+ ${info.after}`)
       return
     }
@@ -737,7 +777,7 @@ function main() {
     const current = reader()
     if (values.apply && current.revision !== values.revision) throw new Error('非阻塞暂存版本已变化，请先 defer list 核对人工编辑')
     const marker = current.comment ? markers.find(m => normalizeBody(current.comment.body).startsWith(m)) : markers[0]
-    const info = appendDeferredItem(current.comment ? current.comment.body : null, {
+    const append = body => appendDeferredItem(body, {
       issue,
       source: values.source,
       kind: values.kind,
@@ -746,12 +786,15 @@ function main() {
       marker,
       repoName
     })
+    const info = append(current.comment?.body)
     if (!values.apply) {
       console.log(`revision ${current.revision}\n[preview] defer (changed=${info.changed})\n+ ${info.line}`)
       return
     }
-    const res = writeVerified(repo, issue, values.revision, info.body, reader, {
-      createAllowed: values.revision === 'new'
+    const res = writeVerified(repo, issue, current, info.body, reader, latest => {
+      if (!deferredPrefixUnchanged(current.comment.body, latest, repoName)) return
+      const next = append(latest)
+      if (next.changed && deferredPrefixUnchanged(latest, next.body, repoName)) return next.body
     })
     console.log(`revision ${res.revision}\n${res.comment.html_url}\n+ ${info.line}`)
     return

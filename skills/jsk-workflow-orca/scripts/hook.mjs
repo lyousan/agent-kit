@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -85,8 +85,49 @@ export function unbindTarget(cwd, sessionId = envSessionId()) {
 function readBound(cwd, sessionId) {
   if (!cwd || !sessionId) return null
   const file = pointerPath(cwd, sessionId)
-  if (!existsSync(file)) return null
-  return readFileSync(file, 'utf8').trim() || null
+  try {
+    return readFileSync(file, 'utf8').trim() || null
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    return null
+  }
+}
+
+// Only a completed handoff proves a binding was meant to be removed. A bare
+// pointer may still be an active checkpoint summary in another worktree.
+function cleanHandedOffPointers(dir, sessionId) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return 0
+  const current = sessionId && sessionKey(sessionId)
+  const cutoff = Date.now() - 7 * 86400000
+  let count = 0
+  let keys
+  try {
+    keys = readdirSync(dir)
+  } catch { return 0 }
+  for (const key of keys) {
+    if (key === current || !/^[a-f0-9]{64}$/.test(key)) continue
+    const file = join(dir, key)
+    const meta = file + '.meta.json'
+    try {
+      const info = lstatSync(meta)
+      if (!info.isFile() || info.mtimeMs >= cutoff) continue
+      const { handedOffAt, handedOffTo } = JSON.parse(readFileSync(meta, 'utf8'))
+      if (typeof handedOffTo !== 'string' || !handedOffTo.trim() || typeof handedOffAt !== 'string') continue
+      const ended = Date.parse(handedOffAt)
+      if (new Date(ended).toISOString() !== handedOffAt || info.mtimeMs > ended + 1000) continue
+      const before = lstatSync(file)
+      if (!before.isFile() || !(before.mtimeMs < ended && ended < cutoff)) continue
+      // Claim the inode before deleting. Restore a concurrent atomic rebind
+      // only if a later writer has not already replaced it.
+      const tmp = file + '.cleanup-' + randomBytes(8).toString('hex')
+      renameSync(file, tmp)
+      if (lstatSync(tmp).ino !== before.ino || lstatSync(meta, { throwIfNoEntry: false })?.ino !== info.ino) {
+        try { linkSync(tmp, file) } catch (err) { if (err.code !== 'EEXIST') throw err }
+      } else count++
+      rmSync(tmp)
+    } catch {} // Unknown sessions and inaccessible files are never grounds for deletion.
+  }
+  return count
 }
 
 function readMeta(cwd, sessionId) {
@@ -110,66 +151,76 @@ function writeMeta(cwd, sessionId, meta) {
 function recordLastFire(cwd, entry) {
   if (process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
-    writeAtomic(lastFirePath(cwd || process.cwd(), entry.client || 'unknown'), JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n')
+    writeAtomic(lastFirePath(cwd || process.cwd(), entry.client || 'unknown'), JSON.stringify({ ts: new Date().toISOString(), cwd, entry: HOOK_PATH, ...entry }) + '\n')
   } catch {}
 }
 
-// shortcut: validates skills-lock.json v2 (skills@1.12.2) hash only; degrades to no-op on other lock versions.
-function readSkillLockEntry(cwd) {
-  if (!cwd) return null
-  const root = git(cwd, 'rev-parse', '--show-toplevel') || resolve(cwd)
-  const lockPath = join(root, 'skills-lock.json')
-  if (!existsSync(lockPath)) return null
-  let lock
+const SKILL_REL = join('.agents', 'skills', 'jsk-workflow-orca')
+const RUNNING_DIR = dirname(dirname(HOOK_PATH))
+
+function readSkillLockEntry(root) {
   try {
-    lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-  } catch {
-    return null
-  }
-  const expectedHash = lock?.version === 2 ? lock?.skills?.['jsk-workflow-orca']?.computedHash : null
-  if (typeof expectedHash !== 'string' || !expectedHash) return null
-  return { root, expectedHash }
+    const lock = JSON.parse(readFileSync(join(root, 'skills-lock.json'), 'utf8'))
+    if (lock?.version === 2) return lock.skills?.['jsk-workflow-orca']?.computedHash
+  } catch {}
 }
 
-export function checkSkillDrift(cwd, entry = readSkillLockEntry(cwd)) {
-  if (!entry) return null
-  const skillDir = join(entry.root, '.agents', 'skills', 'jsk-workflow-orca')
-  if (!existsSync(skillDir)) {
-    return '本地 .agents/skills/jsk-workflow-orca 缺失（与 skills-lock.json 不一致），请先同步仓内技能'
-  }
+// skills-lock.json v2 (skills@1.12.2) covers the whole skill, not hook.mjs alone.
+function skillHash(skillDir) {
   const files = []
-  try {
-    for (const item of readdirSync(skillDir, { recursive: true, withFileTypes: true })) {
-      if (item.isDirectory()) continue
-      const rel = relative(skillDir, join(item.parentPath, item.name)).split(sep).join('/')
-      if (SKILL_LOCK_IGNORED_RE.test(rel)) continue
-      if (!item.isFile()) {
-        return '⚠️ 本地 .agents/skills/jsk-workflow-orca 含非普通文件，与 skills-lock.json 不一致，请先同步技能'
-      }
-      files.push(rel)
-    }
-  } catch {
-    return null
+  for (const item of readdirSync(skillDir, { recursive: true, withFileTypes: true })) {
+    if (item.isDirectory()) continue
+    const rel = relative(skillDir, join(item.parentPath, item.name)).split(sep).join('/')
+    if (SKILL_LOCK_IGNORED_RE.test(rel)) continue
+    if (!item.isFile()) throw new Error('含非普通文件')
+    files.push(rel)
   }
-  if (!files.includes('SKILL.md')) {
-    return '本地 .agents/skills/jsk-workflow-orca 缺失 SKILL.md（与 skills-lock.json 不一致），请先同步技能'
-  }
+  if (!files.includes('SKILL.md')) throw new Error('缺失 SKILL.md')
+  if (!files.includes('scripts/hook.mjs')) throw new Error('缺失 scripts/hook.mjs')
   const hash = createHash('sha256')
   files.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-  try {
-    for (const rel of files) {
-      let data = readFileSync(join(skillDir, rel))
-      if (!data.includes(0) && data.includes('\r\n')) {
-        data = Buffer.from(data.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')
-      }
-      hash.update(`${rel}\0${data.length}\0`).update(data)
+  for (const rel of files) {
+    let data = readFileSync(join(skillDir, rel))
+    if (!data.includes(0) && data.includes('\r\n')) {
+      data = Buffer.from(data.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')
     }
-  } catch {
-    return null
+    hash.update(`${rel}\0${data.length}\0`).update(data)
   }
-  return hash.digest('hex') === entry.expectedHash
-    ? null
-    : '⚠️ 本地 .agents/skills/jsk-workflow-orca 落后于 skills-lock.json，继续前请先同步技能（如 just skills-install 或从主 worktree 同步）'
+  return hash.digest('hex')
+}
+
+function inspectSkills(cwd, entry) {
+  const root = entry?.root || git(cwd, 'rev-parse', '--show-toplevel') || resolve(cwd)
+  const workDir = join(root, SKILL_REL)
+  const expected = entry?.expectedHash || readSkillLockEntry(root)
+  const installed = RUNNING_DIR.endsWith(sep + SKILL_REL)
+  if (!installed && !expected) return { checked: false }
+  const warnings = []
+  const hashes = new Map()
+  function verify(label, dir, lock) {
+    try {
+      const path = realpathSync(dir)
+      if (!hashes.has(path)) hashes.set(path, skillHash(path))
+      const hash = hashes.get(path)
+      if (!lock) warnings.push(`${label} ${dir} 未检测到 v2 skills-lock.json 哈希`)
+      else if (hash !== lock) warnings.push(`${label} ${dir} 与 skills-lock.json 不一致（磁盘 ${hash.slice(0, 12)}，锁 ${String(lock).slice(0, 12)}）`)
+      return hash
+    } catch (err) {
+      warnings.push(`${label} ${dir} ${err.code === 'ENOENT' ? '缺失技能目录' : err.message}`)
+    }
+  }
+  const same = RUNNING_DIR === workDir
+  const work = verify(same ? '工作树及实际执行' : '工作树', workDir, expected)
+  const actual = !installed ? undefined : same ? work :
+    verify('实际执行', RUNNING_DIR, readSkillLockEntry(resolve(RUNNING_DIR, '../../..')))
+  if (actual && work && actual !== work) {
+    warnings.push(`实际执行 ${HOOK_PATH}（${actual.slice(0, 12)}）与工作树 ${workDir}（${work.slice(0, 12)}）版本不同`)
+  }
+  return { checked: true, actual, drift: warnings.length ? '⚠️ ' + warnings.join('；') + '。请核对入口并同步技能。' : null }
+}
+
+export function checkSkillDrift(cwd, entry) {
+  return cwd ? inspectSkills(cwd, entry).drift || null : null
 }
 
 export function latestCheckpointStep(transcriptPath) {
@@ -413,7 +464,7 @@ function buildMessage(mode, bound, branch, trigger = null) {
   }
   if (mode === 'worker-wrap') {
     const banner = `jsk · 上下文逼近压缩区（${trigger}）`
-    const text = '请立即停止新排错与扩面改动：1) 保留干净现场（必要时做阶段性 commit）；2) 记录已验/未验命令与当前卡点；3) 若为受托子任务，在回执首行标注 HANDOFF_NEEDED 并尽早交回换新 Fixer 接力，普通会话建议整理现状后开新会话（单会话仅提醒一次，设 JSK_HARD_HANDOFF_TOKENS=0 可关闭）。'
+    const text = '请停止扩面改动。候选已通过且只剩回执、收日志或交接，可在约 10–15 请求内直接收尾。否则或遇新红灯，保留现场并记录已验/未验命令与卡点，受托子任务在回执首行标注 HANDOFF_NEEDED 交回，普通会话整理后换新会话（单会话仅提醒一次，设 JSK_HARD_HANDOFF_TOKENS=0 可关闭）。'
     return { banner, text }
   }
   if (mode === 'readonly-soft') {
@@ -428,14 +479,14 @@ function buildMessage(mode, bound, branch, trigger = null) {
   }
   const banner = 'jsk · 会话已压缩或续接' + (scope ? ` · ${scope}` : '')
   const text = bound
-    ? `当前会话绑定任务 ${bound}。继续改动前先核对：1) AGENTS.md 与 ${bound} 执行快照/当前 Wave 行；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场；4) 派工后结束回合等唤醒（禁 sleep/轮询），查编排用法走 orca skills get orchestration。`
+    ? `当前会话绑定任务 ${bound}。继续改动前先核对：1) AGENTS.md 与 ${bound} 执行快照/当前 Wave 行；2) 用户约束、暂停状态与停止点；3) git status 与工作树实际现场；4) 派工后结束回合等唤醒（禁轮询，可单次查收），查编排用法走 orca skills get orchestration。`
     : '继续改动前先核对 AGENTS.md、当前任务与用户约束、暂停状态与停止点、git status 与工作树实际现场。'
   return { banner, text }
 }
 
 const SHELL_TOOLS = new Set(['Bash', 'exec', 'exec_command', 'shell_command', 'run_command', 'mcp_agy-fast_fast_run_checks'])
 const WRITE_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch', 'Edit', 'Write', 'mcp_agy-fast_fast_apply_edits'])
-const CMD_PREFIX = String.raw`(?:^|[\r\n;&|(\x60]|(?:ba|z)?sh\s+-\w*c\s+['"]?)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|env|rtk|command|time)\s+)*`
+const CMD_PREFIX = String.raw`(?:^|[\r\n;&|(\x60]|(?:ba|z)?sh\s+-\w*c\s+['"]?)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|env|rtk|command|time|then|else|do|\{)\s+)*`
 const CMD_SUFFIX = String.raw`(?=$|[\s;&|)'"])`
 const HEAVY_BUILD_RE = new RegExp(
   `${CMD_PREFIX}(?:` +
@@ -448,8 +499,17 @@ const HEAVY_BUILD_RE = new RegExp(
     String.raw`(?:gradle|\.?\/?gradlew|mvn)\s+(?:test|check|build|verify)\b` +
   `)`
 )
+// Scope --help to this command. Other commands still pass through every guard.
+const NOT_HELP = String.raw`(?![^\r\n;&|()]*[ \t]--help${CMD_SUFFIX})`
+const STATUS_QUERY = String.raw`orca\s+orchestration\s+(?:worker-show|inbox)${CMD_SUFFIX}${NOT_HELP}`
 const POLL_LOOP_RE = new RegExp(
-  `${CMD_PREFIX}(?:sleep\\s+\\d+|orca\\s+orchestration\\s+(?:worker-read|worker-show|inbox)${CMD_SUFFIX}|while\\s+true\\b[\\s\\S]*\\b(?:orca|gh\\s+(?:run|pr))\\b)`
+  `${CMD_PREFIX}(?:` +
+    String.raw`sleep\s+(?![1-5]s?[ \t]*(?:$|[\r\n;&|)]))\d+|` +
+    String.raw`orca\s+orchestration\s+worker-read${CMD_SUFFIX}${NOT_HELP}|` +
+    String.raw`while\s+(?:true|:)${CMD_SUFFIX}|` +
+    String.raw`(?:while|until|for|watch)\s+(?:(?!\bdone\b)[\s\S])*?\b(?:${STATUS_QUERY}|sleep\s+\d|gh\s+(?:run|pr)\b)|` +
+    String.raw`(?<query>${STATUS_QUERY})[\s\S]*?${CMD_PREFIX}\k<query>${CMD_SUFFIX}${NOT_HELP}` +
+  `)`
 )
 const PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm
 
@@ -582,7 +642,7 @@ export function evaluateCoordinatorPreToolUse(event, { cwd, sessionId, bound, me
   let reason = null
 
   if (toolName === 'write_stdin' || POLL_LOOP_RE.test(cmdText)) {
-    reason = `Coordinator 硬护栏${scope}：禁止 sleep / write_stdin / worker-read / worker-show / inbox 或轮询 CI。请结束回合等待 Orca 唤醒，或改用 merge-gate.mjs --watch。`
+    reason = `Coordinator 硬护栏${scope}：禁止轮询、长等待、write_stdin 和 worker-read。可单次查 inbox 或 worker-show，短重试限 1–5 秒。派工后结束回合等待 Orca 唤醒，CI 用 merge-gate.mjs --watch。`
   } else if (SHELL_TOOLS.has(toolName) && HEAVY_BUILD_RE.test(cmdText)) {
     reason = `Coordinator 硬护栏${scope}：纯调度器禁止亲自执行重型构建/验证命令。请派给 Implementer 或验证 Worker 执行并回传 ≤20 行回执。`
   } else if (WRITE_TOOLS.has(toolName) || /\*\*\* (?:Update|Add|Delete) File:/.test(rawCommand)) {
@@ -710,10 +770,10 @@ export function reminder(event, { dryRun = false } = {}) {
   }
 
   const isSessionStart = agy ? eventName === 'SessionStart' : (pi || event?.hook_event_name === 'SessionStart')
-  const drift = isSessionStart && cwd ? checkSkillDrift(cwd) : null
+  const { drift, actual } = isSessionStart && cwd ? inspectSkills(cwd) : {}
   const injected = Boolean(mode || drift)
   if (!dryRun) {
-    recordLastFire(cwd || process.cwd(), { client, event: eventName, source, bound, injected })
+    recordLastFire(cwd || process.cwd(), { client, event: eventName, source, bound, injected, skillHash: actual })
   }
   if (!injected) return {}
 
@@ -868,9 +928,8 @@ function runDoctor(cwd) {
   const repoCodexPreTool = repoCodexFile && codexHookTrust(codexConfigFile, repoCodexFile, 'PreToolUse', missingCodex)
   const repoAgy = checkHookConfig(repoAgyFile, missingAgy)
   const globalAgy = checkHookConfig(globalAgyFile)
-  const lockEntry = readSkillLockEntry(baseDir)
-  const drift = checkSkillDrift(baseDir, lockEntry)
-  const lockStatus = !lockEntry ? '未检测到 v2 skills-lock.json 中的 jsk-workflow-orca 哈希' : (drift || '一致')
+  const { drift, actual, checked } = inspectSkills(baseDir)
+  const lockStatus = checked ? drift || '一致' : '未检测到 v2 skills-lock.json 中的 jsk-workflow-orca 哈希'
 
   const fmtCfg = cfg => {
     if (!cfg.exists) return '不存在'
@@ -896,6 +955,7 @@ function runDoctor(cwd) {
   const lines = [
     `Git root: ${gitRoot || '(非 Git 仓库)'}`,
     `共享会话目录: ${sessionsDir}`,
+    `清理已交接残留指针: ${cleanHandedOffPointers(sessionsDir, sessionId)}`,
     `Worktree 类型: ${isLinkedWorktree ? 'linked worktree' : (gitRoot ? 'main worktree' : 'non-git')}`,
     `当前会话 ID: ${sessionId || '(未检测到环境变量)'}`,
     `绑定票号: ${bound || '(未绑定)'}`,
@@ -903,6 +963,7 @@ function runDoctor(cwd) {
     `软水位 (JSK_SOFT_WARN_TOKENS): ${softTokens === null ? '默认 Coordinator Codex 140k/Agy 160k · Worker Codex 190k/Agy 260k · 只读 180k' : (softTokens > 0 ? `${softTokens} tokens` : '已关闭 (0)')}（缺 token 时 AGY 字节兜底 JSK_SOFT_WARN_BYTES=${warnBytes > 0 ? `${warnBytes} bytes` : '0'}）`,
     `高水位 / 硬交接 (JSK_HARD_HANDOFF_TOKENS): ${hardTokens === null ? '默认 Coordinator Codex 190k/Agy 240k · Worker Codex 230k/Agy 360k / 55%（只读不触发）' : (hardTokens > 0 ? `${hardTokens} tokens / 55%` : '已关闭 (0)')}`,
     `技能锁一致性 (skills-lock.json): ${lockStatus}`,
+    `实际执行: ${HOOK_PATH}${actual ? ' · ' + actual : ''}`,
     'Hook 挂载检查:',
     `  - ${globalCodexFile}: ${fmtCodexCfg(globalCodexFile, globalCodexSession, globalCodexPreTool)}`,
     `  - ${repoCodexFile || '<root>/.codex/hooks.json'}: ${repoCodexFile ? fmtCodexCfg(repoCodexFile, repoCodexSession, repoCodexPreTool) : '不适用（非 Git 仓）'}`,
@@ -1199,6 +1260,7 @@ export function handoffCoordinator(cwd, options = {}, env = process.env) {
   if (sessionId) {
     writeMeta(baseDir, sessionId, { ...readMeta(baseDir, sessionId), handedOffTo: newHandle, handedOffAt: new Date().toISOString() })
     unbindTarget(baseDir, sessionId)
+    cleanHandedOffPointers(pointerDir(baseDir), sessionId)
   }
 
   return { dryRun: false, agent, target: target || null, runId, newHandle, outcomeKind, promptOutcome, newTitle, oldTitle, worktreeSelector, warnings }
@@ -1213,7 +1275,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       '  bind <target>    绑定当前会话到票号（如 #1238，加 --role coordinator 开启 PreToolUse 硬护栏）',
       '  unbind           解除当前会话绑定并清理 role / compactionCount',
       '  handoff          自动拉起并聚焦新 Coordinator 会话、双改名标签、刷新卡片并解绑当前会话',
-      '  doctor           检查共享目录、挂载配置、last-fire-<client>.json 与四路内存自测'
+      '  doctor           检查挂载与实际入口、最近触发和四路自测，清理已交接超过 7 天的残留票号指针'
     ].join('\n'))
   } else if (cmd === 'handoff' && (rest.includes('--help') || rest.includes('-h'))) {
     console.log([

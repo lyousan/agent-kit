@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  appendDeferredItem, buildSnapshotBody, commentRevision, detectRepo, extractActiveWaveRows, formatSnapshotField,
+  appendDeferredItem, buildSnapshotBody, commentRevision, detectRepo, extractActiveWaveRows, FIELDS, formatSnapshotField,
   parseDeferredItems, parseSnapshotFields, patchSnapshotBody, redact, repoFromUrl,
   resolveDeferredItem, SUMMARY_FIELD_LIMIT, updatePlanRow
 } from '../skills/jsk-workflow-orca/scripts/checkpoint.mjs'
@@ -74,6 +74,69 @@ test('checkpoint retries a transient PATCH once only after reading the original 
     assert.equal(readFileSync(patches, 'utf8'), attempts === 1 ? '\n' : '\nhttp2client=0\n', scenario)
     if (status === 1) assert.match(result.stderr, /回读不一致/)
   }
+})
+
+test('checkpoint replays one disjoint edit during this invocation and refuses unsafe revisions', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'jsk-race-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const state = join(cwd, 'state.json')
+  writeFileSync(join(cwd, 'gh'), `#!/usr/bin/env node
+    const fs = require('node:fs')
+    const s = JSON.parse(fs.readFileSync('state.json'))
+    if (process.argv.includes('GET')) {
+      s.comment = s.reads.shift() ?? s.comment
+      console.log(JSON.stringify([[s.comment]]))
+    } else {
+      s.comment.body = JSON.parse(fs.readFileSync(0)).body
+      s.writes++
+      console.log(JSON.stringify(s.comment))
+    }
+    fs.writeFileSync('state.json', JSON.stringify(s))
+  `, { mode: 0o755 })
+
+  const draft = FIELDS.map(f => '- ' + f + '：原值').join('\n')
+  const snapshot = buildSnapshotBody('1', draft)
+  const patch = ['patch', '1', 'REV', '下一步=交验', '候选=abc', '--apply']
+  const row = ['row', '--issue', '1', '--wave', '1', '--status', '施工中', '--revision', 'REV', '--apply', '--output', 'plan.md']
+  const resolve = ['defer', 'resolve', '1', '--match', '1', '--disposition', '完成', '--revision', 'REV', '--apply']
+  const add = ['defer', 'add', '1', '--source', 'W3', '--summary', '丙', '--revision', 'REV', '--apply']
+  const list = '<!-- jsk-deferred -->\n<!-- jsk-deferred:start -->\n- [ ] [W1] 甲\n- [ ] [W2] 乙\n<!-- jsk-deferred:end -->'
+  const run = (args, body, revisions, expected) => {
+    const rev = commentRevision({ id: 42, body })
+    const reads = revisions.map(v => typeof v === 'string' ? { id: 42, body: v } : v)
+    writeFileSync(state, JSON.stringify({ reads, writes: 0 }))
+    const result = spawnSync(process.execPath, [script, ...args.map(v => v === 'REV' ? rev : v), '--repo', 'org/bodapi'], {
+      cwd, input: draft, encoding: 'utf8', env: { ...process.env, PATH: cwd + ':' + process.env.PATH }
+    })
+    const actual = JSON.parse(readFileSync(state, 'utf8'))
+    assert.equal(result.status, expected ? 0 : 1, args.join(' ') + result.stderr)
+    assert.equal(actual.writes, expected ? 1 : 0)
+    assert.equal(actual.reads.length, 0)
+    if (expected) assert.equal(actual.comment.body, expected)
+  }
+
+  const changed = snapshot.replace('范围：原值', '范围：人工')
+  run(patch, snapshot, [snapshot, changed], changed.replace('下一步：原值', '下一步：交验').replace('候选：原值', '候选：abc'))
+  run(patch, snapshot, [changed]) // Already stale on entry.
+  run(patch, snapshot, [snapshot, changed, changed + '\n再次变化'])
+  run(patch, snapshot, [snapshot, changed.replace('候选：原值', '候选：冲突')])
+  run(patch, snapshot, [snapshot, changed + '\n- 候选：重复'])
+  run(patch, snapshot, [snapshot, { id: 43, body: changed }])
+  run(['save', '1', 'REV', '-'], snapshot, [snapshot, changed])
+  run(['save', '1', 'REV', '-'], changed, [snapshot]) // Even if the draft matches the live comment.
+  const otherWave = samplePlan.replace('### 进度', '备注\n### 进度').replace('| 2 | 待开始', '| 2 | 施工中')
+  const merged = otherWave.replace('| 1 | 待开始', '| 1 | 施工中')
+  run(row, samplePlan, [samplePlan, otherWave], merged)
+  assert.equal(readFileSync(join(cwd, 'plan.md'), 'utf8'), merged)
+  run(row, samplePlan, [samplePlan, samplePlan.replace('| 1 | 待开始 | -', '| 1 | 待开始 | Alice')])
+  run(row, samplePlan, [samplePlan, samplePlan.replace('| 2 |', '| 1 |')])
+  run(row, samplePlan, [samplePlan, samplePlan.replace(/(\| 1 \| 待开始.*)\n(\| 2 \| 待开始.*)/, '$2\n$1')])
+  const more = list.replace('乙', '乙\n- [ ] [W4] 丁')
+  run(resolve, list, [list, more], more.replace('[ ] [W1] 甲', '[x] [W1] 甲 → 处置：完成'))
+  run(resolve, list, [list, list.replace(/(.*甲)\n(.*乙)/, '$2\n$1')])
+  run(resolve, list, [list, list.replace('乙', '乙\n- [ ] [W1] 甲')])
+  run(resolve, list, [list, list.replace('甲', '甲 ')])
+  run(add, list, [list, more], appendDeferredItem(more, { source: 'W3', summary: '丙' }).body)
 })
 
 test('parses repo URLs and redacts secrets', () => {

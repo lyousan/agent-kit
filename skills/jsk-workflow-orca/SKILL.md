@@ -12,24 +12,22 @@ disable-model-invocation: true
 
 - **纯调度器三不碰**：Coordinator 不跑全量构建/重型集成验证栈、不亲自解多文件合并冲突、不直接调用 `view_image` 看图（截图交只读子代理返纯文本）。
 - **回执瘦身 & 禁贴长聊天**：Worker 日志落盘，仅回传 ≤20 行结构化回执；派工严禁粘贴历史长聊天。
-- **Coordinator 主动交接**：Wave 收口、命中硬水位（默认 Codex `190k` / Agy `240k` 或窗口 `55%`）或 `compactionCount >= 1` 即同步快照、执行 `hook.mjs handoff` 并停手（软水位仅剩收尾/关 PR ≤20 请求可热会话直完，多 Run 并行将平行活跃 Run ID 写入 `--note`）。接棒依次跑 `checkpoint.mjs summary`、`orca orchestration run-use --id <run_id>`、`hook.mjs bind ... --role coordinator`。
-- **事件等待**：派工成功即结束回合等 `worker_done` / `ask` 唤醒，禁 `sleep` 或脚本轮询 `inbox` / `worker-read` / `worker-show`。
-- **停止与熔断**：用户叫停即停写汇报。同一 `R#` 过 Round 2 未清或同票连续两轮 `REQUEST_CHANGES` 未收敛，禁派第 3 个同设计 Fixer，按 [Coordinator 裁决](references/roles/coordinator.md#裁决与水位探测) 升级。自动独审最多 3 轮（首审 + 2 次复审）。
-- **阶段会话隔离**：单会话不串跑 `/jsk-spec` → `/jsk-workflow-orca` → `/jsk-pr`，防多套 Skill 正文在压缩后永久重注。
+- 派工后等 `worker_done` / `ask` 唤醒。可单次查收 inbox、查看 worker-show、查帮助或短重试 1–5 秒，禁循环轮询。
+- 用户叫停即停写汇报。驳回或交回先按 [Coordinator 裁决](references/roles/coordinator.md#裁决与水位探测) 判断停派，再选 Fixer。
+- 规划、施工、交付分会话。每波由一个独立 [交付会话](../jsk-pr/SKILL.md) 承接全部 PR，各自核对 base、head、CI 与合并证据。
 
 ## 1. 角色机制与 Orca 派工
 
 按职责读取随包指引并优先叠加项目补充（先看 `AGENTS.md` 链接，缺省读 `docs/agents/<role>.md`）：
-- [coordinator.md](references/roles/coordinator.md) · [implementer.md](references/roles/implementer.md) · [reviewer.md](references/roles/reviewer.md) · [fixer.md](references/roles/fixer.md)
+- [Coordinator 派工、交接与多 Run 恢复](references/roles/coordinator.md) · [implementer.md](references/roles/implementer.md) · [reviewer.md](references/roles/reviewer.md) · [fixer.md](references/roles/fixer.md)
 - 多分支写入、DB 加外部副作用或跨票并行对接时，派工前参考 [pre-design.md](references/pre-design.md)。
 
-派工前用 `orca agent installed --json` 核对执行端；**Scout 与机械取证验证显式传低价模型**（如 Codex `--model auto/gpt-6.2-sol` 或 Agy），仅重波架构预审与终审 Reviewer 用旗舰异模型；Implementer / Fixer 交接或返修按 [Coordinator 指引](references/roles/coordinator.md) 沿用原 `--agent` 与 `model` / `effort`（指定前用 `orca agent models --agent <agent> --json` 核验）。按 [Coordinator 指引](references/roles/coordinator.md) 建 Run、准备 Scout 交接包与派工元数据。
-- Worktree 初始化优先从主树离线复用已校验 `.agents/skills/*`，升级主线后对活跃 worktree 同步 `just skills-install`；查编排走 `orca skills get orchestration`，盯 CI 用项目阻塞器或 `merge-gate.mjs --watch`。
+编排命令查 `orca skills get orchestration`，CI 用项目阻塞器或 `merge-gate.mjs --watch`。
 
 ## 2. 执行与停止点纪律
 
 - 动手前或触发 Hook / 换会话恢复时先核对：① `AGENTS.md`、原票与最新 Wave 评论（优先 `checkpoint.mjs summary`）；② 用户约束、暂停状态与停止点；③ `git status`、`git diff`、`gh pr list --state all` 与 Orca 实际现场；升级 `agent-kit` 后核对仓内 `docs/agents/coordinator.md` / `AGENTS.md` 是否与纯调度器规则冲突。
-- 严守用户停止点与暂停指令；用户改用更轻量指令（如 `$pr` / 仅建 PR）时立即终止编排按最新最小范围执行。
+- 用户改用更轻量指令（如 `$pr` / 仅建 PR）时立即终止编排按最新最小范围执行。
 
 ## 3. 三轴独立审查与收官
 
@@ -43,13 +41,13 @@ disable-model-invocation: true
 - **父票快照、进度行与非阻塞暂存（[scripts/checkpoint.mjs](scripts/checkpoint.mjs)）**：零依赖通用脚本，兼容 `<!-- jsk-* -->` 与历史 `<!-- <repo>-* -->` 标记，自带 `revision` 乐观锁与写后回读；`summary` 单次 API 拉取快照 + 活跃 Wave 行 + 暂存统计（默认 600 字截断，`--full` 全量），并自动绑定当前会话票号：
 
 ```sh
-# 1) 单次恢复 9 行快照 + 活跃 Wave 行 + 暂存统计（--full 取消 600 字截断）
+# 恢复
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs summary 1238 [--full]
-# 2) 保存 / 增量更新快照字段与单行 Wave 进度（默认预览，加 --apply 写回）
+# save 直接保存整篇，patch 和 row 默认预览，加 --apply 写回
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs save 1238 new draft.md
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs patch 1238 REVISION '下一步=交独立复审' --apply
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs row --issue 1238 --wave 1 --status '施工中' --revision REV --apply
-# 3) 非阻塞项暂存与核销闭环（list 输出 1-based 序号，resolve 按序号或唯一子串）
+# 非阻塞项暂存与核销闭环（list 输出 1-based 序号，resolve 按序号或唯一子串）
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer list 1238
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer add 1238 --source 'W2 #1240 R6' --kind 'Should fix' --summary '清理过期夹具' --revision REV --apply
 node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 --match 1 --disposition '已随 PR #1250 清理' --revision REV --apply
@@ -57,11 +55,14 @@ node .agents/skills/jsk-workflow-orca/scripts/checkpoint.mjs defer resolve 1238 
 
 快照固定 9 字段：`范围`、`约束`、`派工`、`候选`、`验收`、`审查`、`阻塞`、`裁决`、`下一步`。
 
-**[会话 Hook](scripts/hook.mjs)** 跨 worktree 共享 `<git-common-dir>/jsk-sessions`。Agy 的 `bind`、`unbind`、`handoff` 须用内置 `run_command`，MCP `run_checks` 可能缺失会话 ID。
+增量写入仅在本次调用内发现无关并发变动且目标未变、身份唯一时重算一次。过期输入、整篇覆盖冲突、目标变化或条目换序先重读再裁决。GitHub 读写仍有竞态，父票尽量单人写。Git stash 冲突留在原树处理。
 
-- Agy `SessionStart` 查 CHECKPOINT 与技能锁漂移，`PreInvocation` 按递增 `step_index` 恢复。AGY `PreInvocation` 与 Codex `PreToolUse` 优先按真实 token + 原子锁防重触发（支持 `JSK_SOFT_WARN_TOKENS` / `JSK_HARD_HANDOFF_TOKENS` 覆盖与 `=0` 关闭）：Coordinator 默认 Codex `140k/190k`、Agy `160k/240k`（或 55%，软提醒含收尾豁免）；Worker 默认 Codex `190k/230k`、Agy `260k/360k`；只读 `reviewer`/`scout` 自动识别并仅 `180k` 发收敛提醒、永不触发 `worker-wrap`（缺 token 时 AGY 走 `250KB`/`500KB`、Codex Coordinator 硬门走 `1.5MB` 兜底）。
-- `--role coordinator` 或 `JSK_ROLE=coordinator` 启用硬护栏，拦截重型构建、轮询和文件写入（仅放行仓外 `/tmp/`、`/chat-scratch/`），压缩后或命中硬水位时禁新派工；临时关闭用 `JSK_COORDINATOR_GUARD=0`。
-- `handoff` 聚焦同端新会话、更新双标签与卡片、记录 `handedOffTo` 防重并解绑。`doctor` 核对角色、授权、matcher、技能锁与最近触发。测试设 `JSK_HOOK_NO_RECORD=1` 跳过 `last-fire-<client>.json` 与 meta 写入。
+**[会话 Hook](scripts/hook.mjs)** 用 `<git-common-dir>/jsk-sessions` 跨树共享。Worker 自动识别角色，无需手动绑定。
+
+- Agy 在 `PreInvocation` 按递增 `step_index` 恢复。与 Codex `PreToolUse` 均按真实 token 和原子锁提醒一次。阈值可用 `JSK_SOFT_WARN_TOKENS` / `JSK_HARD_HANDOFF_TOKENS` 覆盖（0 关闭）。
+- Coordinator 交接见角色页。Worker 软提醒 / 收尾为 Codex 190k/230k、Agy 260k/360k。只读 Reviewer / Scout 仅 180k 提醒收敛。缺 token 时 Agy 回退到 250KB/500KB，Codex Coordinator 硬门回退到 1.5MB。
+- `--role coordinator` 或 `JSK_ROLE=coordinator` 启用构建、轮询与仓内写保护。压缩或硬水位后禁新派工。临时关闭用 `JSK_COORDINATOR_GUARD=0`。
+- 漂移只告警，缺入口或旧脚本可能静默。测试用 `JSK_HOOK_NO_RECORD=1` 跳过触发记录。
 
 ```sh
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs bind '#1238' --role coordinator
@@ -70,8 +71,4 @@ node .agents/skills/jsk-workflow-orca/scripts/hook.mjs unbind
 node .agents/skills/jsk-workflow-orca/scripts/hook.mjs doctor
 ```
 
-- **Hook 挂载**：
-  - **Codex**：仓内 Hook 按绝对 worktree 路径授权。将下方条目合入当前账号的 `$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`），在 `/hooks` 启用。新建 linked worktree 后用 `doctor` 核对授权，并在该树启动会话核实 Codex 触发时间，再移除仓内重复的 jsk 条目。
-    `{"hooks":{"SessionStart":[{"matcher":"^(startup|compact|resume)$","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}],"PreToolUse":[{"matcher":"Bash|exec|exec_command|shell_command|write_stdin|apply_patch","hooks":[{"type":"command","command":"entry=\"$(git rev-parse --show-toplevel 2>/dev/null)/.agents/skills/jsk-workflow-orca/scripts/hook.mjs\"; if [ -f \"$entry\" ]; then node \"$entry\"; fi","timeout":5}]}]}}`
-  - **AGY（推荐仓内 `.agents/hooks.json`）**：自动发现（`cwd` 为 `.agents/`），无需手动放行：
-    `{"jsk-recovery":{"SessionStart":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreInvocation":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}],"PreToolUse":[{"matcher":"run_command|edit_file|write_file|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits","hooks":[{"type":"command","command":"if [ -f ./skills/jsk-workflow-orca/scripts/hook.mjs ]; then node ./skills/jsk-workflow-orca/scripts/hook.mjs; else printf '{}\\n'; fi","timeout":5}]}]}}`
+安装、升级或查漏触发时见 [双端挂载与验收](references/hooks.md)。

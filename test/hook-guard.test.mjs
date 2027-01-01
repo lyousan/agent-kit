@@ -1,0 +1,71 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { evaluateCoordinatorPreToolUse, reminder } from '../skills/jsk-workflow-orca/scripts/hook.mjs'
+
+for (const key of Object.keys(process.env)) if (key.startsWith('JSK_')) delete process.env[key]
+
+const checks = [
+  ['orca orchestration worker-show --task t1 --json'],
+  ["sh -c 'orca orchestration inbox --json'"],
+  ['orca orchestration inbox --help'],
+  ['orca orchestration worker-read --help'],
+  ['orca orchestration inbox && orca orchestration worker-show --task t1'],
+  ['for i in 1 2; do git status; done; orca orchestration inbox'],
+  ['retry_gh() { gh api /user || { sleep 1; gh api /user; }; }'],
+  ...[1, 2, 3, 4, 5].map(n => [`sleep ${n} && git status`]),
+  ['rg "while true; do orca orchestration inbox; done"'],
+  ['orca orchestration worker-read --task t1; echo --help', /轮询/],
+  ['orca orchestration inbox --help && sleep 10', /轮询/],
+  ['sleep 5; cargo test', /重型/],
+  ['orca orchestration worker-show | node --test', /重型/],
+  ['sleep 6', /轮询/],
+  ['sleep 50', /轮询/],
+  ['sleep 1m', /轮询/],
+  ['sleep 2 15', /轮询/],
+  ['git status || { sleep 10; git status; }', /轮询/],
+  ['if true; then sleep 10; fi', /轮询/],
+  ['while true; do sleep 1; done', /轮询/],
+  ['while [ -d /tmp ]; do sleep 2; done', /轮询/],
+  ['for x in 1 2 3; do sleep 5; done', /轮询/],
+  ['for x in 1 2; do echo "$x"; done; sleep 1'],
+  ['while true; do gh pr checks; done', /轮询/],
+  ["bash -lc 'while :; do orca orchestration inbox; sleep 2; done'", /轮询/],
+  ['until orca orchestration worker-show --task t1; do sleep 1; done', /轮询/],
+  ['for i in 1 2; do orca orchestration inbox; done', /轮询/],
+  ['orca orchestration inbox; sleep 1; orca orchestration inbox', /轮询/],
+  ['orca orchestration worker-show --task t1; sleep 2; orca orchestration worker-show --task t1', /轮询/],
+  ['watch -n 2 orca orchestration worker-show', /轮询/]
+]
+
+for (const agy of [false, true]) {
+  test(`${agy ? 'Agy' : 'Codex'} distinguishes one-shot checks from polling and still checks sibling commands`, () => {
+    for (const [command, denied] of checks) {
+      const event = agy
+        ? { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: command } } }
+        : { hook_event_name: 'PreToolUse', tool_name: 'exec_command', tool_input: { cmd: command } }
+      const result = evaluateCoordinatorPreToolUse(event, { meta: { role: 'coordinator' }, dryRun: true })
+      if (!denied) assert.deepEqual(result, {}, command)
+      else {
+        assert.equal(agy ? result.decision : result.hookSpecificOutput?.permissionDecision, 'deny', command)
+        assert.match(agy ? result.reason : result.hookSpecificOutput.permissionDecisionReason, denied, command)
+      }
+    }
+  })
+}
+
+test('worker-wrap limits warm completion to verified work and hands back fresh failures', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-wrap-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const transcript_path = join(dir, 'worker.jsonl')
+  writeFileSync(transcript_path, JSON.stringify({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 230_000 } } }
+  }))
+  const event = { hook_event_name: 'PreToolUse', transcript_path, tool_name: 'Bash' }
+  const { hookSpecificOutput } = reminder(event, { dryRun: true })
+  assert.equal(hookSpecificOutput.permissionDecision, undefined)
+  assert.match(hookSpecificOutput.additionalContext, /已通过.*10–15 请求.*收尾/)
+  assert.match(hookSpecificOutput.additionalContext, /新红灯.*HANDOFF_NEEDED/)
+})
