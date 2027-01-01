@@ -597,32 +597,53 @@ export function inferProjectFromWorkspacePaths(catalog, workspacePaths) {
   return { projectMeta: fallbackMeta, repoRoot }
 }
 
+function isValidRunReport(report, expectedRunId) {
+  return Boolean(
+    report &&
+    typeof report === 'object' &&
+    typeof report.subject?.id === 'string' &&
+    report.subject.id.length > 0 &&
+    report.subject.id === expectedRunId
+  )
+}
+
 function selectRunsForDeepFetch(runs, maxRuns) {
   const arr = Array.isArray(runs) ? [...runs] : []
   arr.sort((a, b) => {
     const riskA = (a.unlinkedCount || 0) * 3 + (a.workerCount || 0)
     const riskB = (b.unlinkedCount || 0) * 3 + (b.workerCount || 0)
-    const timeA = a.endedAt || a.startedAt || 0
-    const timeB = b.endedAt || b.startedAt || 0
-    return (a.source === 'orca' ? 0 : 1) - (b.source === 'orca' ? 0 : 1) || riskB - riskA || timeB - timeA
+    const timeA = parseTimestampMs(a.endedAt) ?? parseTimestampMs(a.startedAt) ?? -Infinity
+    const timeB = parseTimestampMs(b.endedAt) ?? parseTimestampMs(b.startedAt) ?? -Infinity
+    const timeCmp = timeA === timeB ? 0 : (timeB > timeA ? 1 : -1)
+    return (a.source === 'orca' ? 0 : 1) - (b.source === 'orca' ? 0 : 1) || riskB - riskA || timeCmp
   })
   return arr.slice(0, maxRuns)
 }
 
-function collectRunSessionIds(report) {
+function collectRunSessionIds(report, extraSessionIds = null) {
   const ids = new Set()
   if (report?.subject?.coordinatorLink?.sessionId) ids.add(report.subject.coordinatorLink.sessionId)
   for (const cl of report?.subject?.coordinatorLinks || []) if (cl?.sessionId) ids.add(cl.sessionId)
   for (const row of report?.breakdowns?.topSessions || []) if (row?.sessionId) ids.add(row.sessionId)
   for (const row of report?.breakdowns?.bottlenecks || []) if (row?.sessionId) ids.add(row.sessionId)
   for (const cs of report?.contextSamples || []) if (cs?.sessionId) ids.add(cs.sessionId)
+  if (extraSessionIds) {
+    for (const sid of extraSessionIds) if (sid) ids.add(sid)
+  }
   return ids
+}
+
+function eventMatchesUnitRun(ev, runId) {
+  const evRunId = typeof ev?.runId === 'string' && ev.runId.trim() ? ev.runId.trim() : null
+  if (!evRunId) return true
+  return Boolean(runId && evRunId === runId)
 }
 
 function collectUnitJskEvents(sessionIds, localEvidence, runId = null) {
   const seen = new Set()
   const out = []
   const add = ev => {
+    if (!eventMatchesUnitRun(ev, runId)) return
     if (!seen.has(ev)) {
       seen.add(ev)
       out.push(ev)
@@ -701,10 +722,10 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
   }
 }
 
-function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false } = {}) {
+function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false, extraSessionIds = null } = {}) {
   const f = report.facts || {}
   const sub = report.subject || {}
-  const sids = collectRunSessionIds(report)
+  const sids = collectRunSessionIds(report, extraSessionIds)
   const coordSids = new Set([
     sub.coordinatorLink?.sessionId,
     ...(sub.coordinatorLinks || []).map(c => c?.sessionId)
@@ -770,8 +791,8 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
   const wsPaths = [...new Set([...subWsPaths, ...metaWsPaths])]
   const hasMissingWorkspace = Boolean(
     worktreeDeleted ||
-    (runMeta?._recoveredFromSessions && (subWsPaths.length === 0 || wsPaths.some(p => !existsSync(p)))) ||
-    (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p)))
+    (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p))) ||
+    (runMeta?._recoveredFromSessions && wsPaths.length === 0)
   )
   let normalizedCodeOutput = report.codeOutput || null
   if (hasMissingWorkspace && normalizedCodeOutput && normalizedCodeOutput.attribution !== 'unavailable') {
@@ -928,14 +949,6 @@ export function evaluateFromBundle({
     }
     return isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs)
   })
-  const runSessionIds = new Set()
-  const units = []
-
-  for (const report of runRetroList) {
-    for (const sid of collectRunSessionIds(report)) runSessionIds.add(sid)
-    units.push(buildUnitFromRunRetro(report, runsIndex.get(report.subject.id) || null, localEvidence, skillsLock, { worktreeDeleted }))
-  }
-
   const rawSessItems = Array.isArray(bundle.sessions?.items) ? bundle.sessions.items : []
   let droppedInvalidTimestampSessions = 0
   const sessItems = strictWin
@@ -949,6 +962,26 @@ export function evaluateFromBundle({
     })
     : rawSessItems
 
+  const linkedSessionIdsByRunId = new Map()
+  for (const item of sessItems) {
+    if (!item?.sessionId) continue
+    const rids = [item.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean)
+    for (const rid of rids) {
+      let s = linkedSessionIdsByRunId.get(rid)
+      if (!s) linkedSessionIdsByRunId.set(rid, s = new Set())
+      s.add(item.sessionId)
+    }
+  }
+
+  const runSessionIds = new Set()
+  const units = []
+
+  for (const report of runRetroList) {
+    const extraSids = linkedSessionIdsByRunId.get(report.subject.id) || null
+    for (const sid of collectRunSessionIds(report, extraSids)) runSessionIds.add(sid)
+    units.push(buildUnitFromRunRetro(report, runsIndex.get(report.subject.id) || null, localEvidence, skillsLock, { worktreeDeleted, extraSessionIds: extraSids }))
+  }
+
   if (!targetRunId) {
     for (const item of sessItems) {
       if (!item?.sessionId) continue
@@ -958,8 +991,11 @@ export function evaluateFromBundle({
     }
   }
 
-  // Coverage computation
-  const scopeCov = bundle.sessions?.linkCoverage || bundle.scopeRetro?.subject?.linkCoverage || null
+  // Coverage computation (single --run never inherits project/bundle-wide linkCoverage)
+  const targetReportForCov = targetRunId ? runRetroList[0] || null : null
+  const scopeCov = targetRunId
+    ? (targetReportForCov?.subject?.linkCoverage || null)
+    : (bundle.sessions?.linkCoverage || bundle.scopeRetro?.subject?.linkCoverage || null)
   const exactSum = units.reduce((s, u) => s + Number(u.linkCounts?.exact || 0), 0)
   const infSum = units.reduce((s, u) => s + Number(u.linkCounts?.inferred || 0), 0)
   const unlSum = units.reduce((s, u) => s + Number(u.linkCounts?.unlinked || 0), 0)
@@ -1205,10 +1241,12 @@ function main() {
     bundle = loadBundle(values.bundle)
     if (values.run) {
       const rawRunRetros = bundle.runRetros || {}
-      const targetReport = rawRunRetros[values.run] ||
-        Object.values(rawRunRetros).find(r => r?.subject?.id === values.run) || null
+      const keyedReport = rawRunRetros[values.run]
+      const targetReport = isValidRunReport(keyedReport, values.run)
+        ? keyedReport
+        : Object.values(rawRunRetros).find(r => isValidRunReport(r, values.run)) || null
       if (!targetReport) {
-        throw new Error(`bundle 中未找到目标 Run: ${values.run}`)
+        throw new Error(`bundle 中未找到目标 Run（或 subject.id 不匹配）: ${values.run}`)
       }
       const targetRunMeta = (bundle.runs?.runs || []).find(r => r?.runId === values.run) || null
       const targetSids = collectRunSessionIds(targetReport)
@@ -1221,7 +1259,7 @@ function main() {
       bundle = {
         ...bundle,
         runs: { ...(bundle.runs || {}), runs: targetRunMeta ? [targetRunMeta] : [] },
-        sessions: { ...(bundle.sessions || {}), items: filteredSessions },
+        sessions: { items: filteredSessions },
         scopeRetro: null,
         runRetros: { [values.run]: targetReport }
       }
@@ -1290,7 +1328,10 @@ function main() {
 
     if (values.run) {
       const runRes = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', ...extraArgs], { timeout: 30_000 })
-      if (!runRes.ok || !runRes.data) throw new Error(`拉取 Run 复盘失败: ${runRes.error}`)
+      if (!runRes.ok || !isValidRunReport(runRes.data, values.run)) {
+        const detail = !runRes.ok ? runRes.error : `返回 subject.id=${runRes.data?.subject?.id || 'missing'} 与目标不匹配`
+        throw new Error(`拉取 Run 复盘失败 (${values.run}): ${detail}`)
+      }
       let report = runRes.data
       const wsPaths = Array.isArray(report.subject?.workspacePaths) ? report.subject.workspacePaths.filter(Boolean) : []
       if (!projectMeta || !repoRoot) {
@@ -1313,7 +1354,7 @@ function main() {
         const mergedExtraRepos = [...new Set([normRepoRoot, ...effectiveExtraRepos.map(p => resolve(p))])]
         const retryArgs = mergedExtraRepos.flatMap(p => ['--extra-repo', p])
         const retry = callInsighter(runner, ['retro', '--type', 'run', '--run', values.run, '--detail', 'full', '--format', 'json', '--lang', 'zh', ...retryArgs], { timeout: 30_000 })
-        if (retry.ok && retry.data) report = retry.data
+        if (retry.ok && isValidRunReport(retry.data, values.run)) report = retry.data
       }
       bundle = { catalog, runs: { runs: [] }, sessions: { items: [] }, scopeRetro: null, runRetros: { [values.run]: report } }
       runsTotal = 1
@@ -1449,7 +1490,7 @@ function main() {
           : effectiveExtraRepos
         const rExtra = rExtraRepos.flatMap(p => ['--extra-repo', p])
         const rr = callInsighter(runner, ['retro', '--type', 'run', '--run', r.runId, '--detail', 'compact', '--format', 'json', '--lang', 'zh', ...rExtra], { timeout: 30_000 })
-        if (rr.ok && rr.data) {
+        if (rr.ok && isValidRunReport(rr.data, r.runId)) {
           if (windowSpec.strictFilter) {
             const authTs = parseTimestampMs(rr.data.subject?.endedAt) ??
               parseTimestampMs(rr.data.subject?.startedAt) ??
@@ -1467,7 +1508,8 @@ function main() {
           }
           runRetros[r.runId] = rr.data
         } else {
-          failedRunFetches.push({ runId: r.runId, error: rr.error || 'unknown' })
+          const errDetail = !rr.ok ? (rr.error || 'unknown') : `subject.id=${rr.data?.subject?.id || 'missing'}`
+          failedRunFetches.push({ runId: r.runId, error: errDetail })
         }
       }
       if (selected.length > 0 && failedRunFetches.length === selected.length) {

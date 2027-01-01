@@ -769,3 +769,310 @@ test('R12: SKILL.md cron snippet triggers only on exit 2, stays silent on exit 0
     assert.equal(res.stdout.includes('TRIGGER_LLM_RETRO'), wantTrigger, `mockExit=${mockExit} stdout=${res.stdout}`)
   }
 })
+
+test('Round 2 #1 (R2/R6): rejects mismatched or empty subject.id in --bundle --run, live --run, and live batch deep fetch', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+
+  // 1a. --bundle --run A where key A points to subject.id=B -> exit 1
+  const badKeyBundle = structuredClone(base)
+  badKeyBundle.runRetros = {
+    run_A: { ...base.runRetros.run_test_1, subject: { ...base.runRetros.run_test_1.subject, id: 'run_B' } }
+  }
+  const badKeyFile = join(outDir, 'bad-key.json')
+  writeFileSync(badKeyFile, JSON.stringify(badKeyBundle))
+  const r1a = spawnSync(process.execPath, [
+    script, '--run', 'run_A', '--bundle', badKeyFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(r1a.status, 1)
+  assert.match(r1a.stderr, /未找到目标 Run/)
+
+  // 1b & 1c. Live --run and live batch deep fetch returning {} or mismatched subject.id=run_B
+  const fakeBin = join(outDir, 'fake-insighter-r2-mismatch.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const mode = process.env.MISMATCH_MODE
+const now = Date.now()
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
+  process.exit(0)
+}
+if (args[0] === 'runs') {
+  const runs = mode === 'batch_partial'
+    ? [
+      { runId: 'run_ok', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 2, exactCount: 2 },
+      { runId: 'run_A', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 2, exactCount: 2 }
+    ]
+    : [{ runId: 'run_A', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 2, exactCount: 2 }]
+  console.log(JSON.stringify({ totalRunsCount: runs.length, runs }))
+  process.exit(0)
+}
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({ totalMatched: 0, items: [], linkCoverage: { orcaSourceStatus: 'available' } }))
+  process.exit(0)
+}
+if (args[0] === 'retro' && args.includes('--run')) {
+  const rid = args[args.indexOf('--run') + 1]
+  if (mode === 'empty_obj' && rid === 'run_A') {
+    console.log('{}')
+    process.exit(0)
+  }
+  const actualId = (rid === 'run_A' && (mode === 'wrong_id' || mode === 'batch_partial')) ? 'run_B' : rid
+  console.log(JSON.stringify({
+    subject: { id: actualId, label: actualId, startedAt: now - 300_000, endedAt: now - 60_000, linkCounts: { exact: 2, inferred: 0, unlinked: 0 }, coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 } },
+    facts: { totalTokens: 100_000, estimatedCostUsd: 0.5, costCoveragePct: 100, wallMs: 100_000, llmMs: 60_000, toolMs: 40_000, waitMs: 0, sessionCount: 2, requestCount: 10, taskCount: 2, dispatchCount: 2, reworkTotal: 0, cacheHitRate: 0.85, parallelismRatio: 1.8 },
+    breakdowns: { byRole: [{ key: 'implementer', dispatches: 2 }], bottlenecks: [], topSessions: [] },
+    eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+    findings: [],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 30, deletions: 5, costPer100LinesUsd: 1.5 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+console.log('{}')
+`, { mode: 0o755 })
+
+  for (const mode of ['empty_obj', 'wrong_id']) {
+    const liveSingle = spawnSync(process.execPath, [
+      script, '--run', 'run_A', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8', env: { ...process.env, MISMATCH_MODE: mode } })
+    assert.equal(liveSingle.status, 1, `live --run ${mode} must exit 1`)
+
+    const liveBatchAll = spawnSync(process.execPath, [
+      script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+      '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8', env: { ...process.env, MISMATCH_MODE: mode } })
+    assert.equal(liveBatchAll.status, 1, `live batch ${mode} must exit 1`)
+  }
+
+  const liveBatchPartial = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+    '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8', env: { ...process.env, MISMATCH_MODE: 'batch_partial' } })
+  assert.equal(liveBatchPartial.status, 0, liveBatchPartial.stderr)
+  const partialData = JSON.parse(liveBatchPartial.stdout)
+  assert.deepEqual(partialData.units.map(u => u.id), ['run_ok'])
+  assert.ok(partialData.confidence.blindSpots.some(b => b.includes('run_deep_fetch_failed:1/2(run_A)')), JSON.stringify(partialData.confidence.blindSpots))
+})
+
+test('Round 2 #2 (R2): single --run does not inherit project/bundle-wide linkCoverage', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const bundle = makeBundle(root, root, { badRun: false })
+  bundle.runs.runs[0].exactCount = 0
+  bundle.runs.runs[0].inferredCount = 0
+  bundle.runs.runs[0].unlinkedCount = 0
+  bundle.runRetros.run_test_1.subject.linkCounts = { exact: 0, inferred: 0, unlinked: 0 }
+  bundle.runRetros.run_test_1.codeOutput = { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 40, deletions: 5, costPer100LinesUsd: 1.5 }
+  bundle.sessions.linkCoverage = {
+    orcaSourceStatus: 'available',
+    stateCounts: { linkedExact: 1, unlinked: 9 }
+  }
+  const bundleFile = join(outDir, 'r2-no-global-cov.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const res = spawnSync(process.execPath, [
+    script, '--run', 'run_test_1', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  // No global -22 penalty from unrelated bundle.sessions.linkCoverage (only -5 from --no-gh -> 95)
+  assert.equal(data.confidence.score, 95)
+  assert.ok(!data.confidence.blindSpots.some(b => b.includes('exact_link_ratio')), JSON.stringify(data.confidence.blindSpots))
+})
+
+test('Round 2 #3 (R3): selectRunsForDeepFetch sorts ISO string timestamps numerically so --max-runs 1 picks newest P0 run', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const now = Date.now()
+  const olderIso = new Date(now - 5 * 3600_000).toISOString()
+  const newerIso = new Date(now - 1 * 3600_000).toISOString()
+  const fakeBin = join(outDir, 'fake-insighter-iso-sort.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
+  process.exit(0)
+}
+if (args[0] === 'runs') {
+  // Ordered oldest -> newest with identical risk and ISO timestamps
+  console.log(JSON.stringify({
+    totalRunsCount: 2,
+    runs: [
+      { runId: 'run_old', source: 'orca', startedAt: ${JSON.stringify(olderIso)}, endedAt: ${JSON.stringify(olderIso)}, workerCount: 2, unlinkedCount: 0, exactCount: 2 },
+      { runId: 'run_new_p0', source: 'orca', startedAt: ${JSON.stringify(newerIso)}, endedAt: ${JSON.stringify(newerIso)}, workerCount: 2, unlinkedCount: 0, exactCount: 2 }
+    ]
+  }))
+  process.exit(0)
+}
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({ totalMatched: 0, items: [], linkCoverage: { orcaSourceStatus: 'available' } }))
+  process.exit(0)
+}
+if (args[0] === 'retro' && args.includes('--run')) {
+  const rid = args[args.indexOf('--run') + 1]
+  const isNew = rid === 'run_new_p0'
+  console.log(JSON.stringify({
+    subject: {
+      id: rid, label: rid,
+      startedAt: isNew ? ${JSON.stringify(newerIso)} : ${JSON.stringify(olderIso)},
+      endedAt: isNew ? ${JSON.stringify(newerIso)} : ${JSON.stringify(olderIso)},
+      linkCounts: { exact: 2, inferred: 0, unlinked: 0 },
+      coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 }
+    },
+    facts: {
+      totalTokens: 150_000, estimatedCostUsd: 1.0, costCoveragePct: 100,
+      wallMs: 200_000, llmMs: 120_000, toolMs: 60_000, waitMs: 20_000,
+      sessionCount: 2, requestCount: 20, taskCount: 2, dispatchCount: 2,
+      reworkTotal: 0, compactionCount: isNew ? 5 : 0, cacheHitRate: 0.85, parallelismRatio: 1.8
+    },
+    breakdowns: { byRole: [{ key: 'implementer', dispatches: 2 }], bottlenecks: [], topSessions: [] },
+    eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+    findings: [],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 30, deletions: 5, costPer100LinesUsd: 2.0 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+console.log('{}')
+`, { mode: 0o755 })
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0', '--max-runs', '1',
+    '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 2, `expected exit 2 from newest P0 run, got ${res.status}: ${res.stderr}`)
+  const data = JSON.parse(res.stdout)
+  assert.deepEqual(data.units.map(u => u.id), ['run_new_p0'])
+})
+
+test('Round 2 #4 (R4): recovered run whose session cwd exists on disk keeps real zero-change ROI=75 instead of degrading', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const now = Date.now()
+  const fakeBin = join(outDir, 'fake-insighter-r4-live-cwd.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const now = ${now}
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
+  process.exit(0)
+}
+if (args[0] === 'runs') {
+  // Run missing from runs list -> recovered via sessions.items with EXISTING cwd on disk
+  console.log(JSON.stringify({ totalRunsCount: 0, runs: [] }))
+  process.exit(0)
+}
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({
+    totalMatched: 1,
+    items: [{ sessionId: 'coord-1', runId: 'run_live_cwd', cwd: ${JSON.stringify(root)}, startedAt: now - 300_000, endedAt: now - 60_000 }],
+    linkCoverage: { orcaSourceStatus: 'available' }
+  }))
+  process.exit(0)
+}
+if (args[0] === 'retro' && args.includes('--run')) {
+  console.log(JSON.stringify({
+    subject: {
+      id: 'run_live_cwd', label: 'Recovered with existing cwd',
+      workspacePaths: [],
+      startedAt: now - 300_000, endedAt: now - 60_000,
+      linkCounts: { exact: 1, inferred: 0, unlinked: 0 },
+      coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 }
+    },
+    facts: {
+      totalTokens: 160_000, estimatedCostUsd: 1.0, costCoveragePct: 100,
+      wallMs: 200_000, llmMs: 120_000, toolMs: 60_000, waitMs: 20_000,
+      sessionCount: 1, requestCount: 20, taskCount: 1, dispatchCount: 1,
+      reworkTotal: 0, cacheHitRate: 0.85, parallelismRatio: 1.8
+    },
+    breakdowns: { byRole: [{ key: 'implementer', dispatches: 1 }], bottlenecks: [], topSessions: [] },
+    eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } },
+    findings: [],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+console.log('{}')
+`, { mode: 0o755 })
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+    '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
+  assert.equal(data.flowCohort.dimensions.roi, 75)
+  assert.ok(data.anomalies.some(a => a.code === 'high_spend_low_yield'))
+})
+
+test('Round 2 #5 & #6 (R7a/R7b): explicit event.runId blocks cross-run inheritance, and linked sessions.items attribute hidden worker events', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const sessionsDir = join(root, '.git', 'jsk-sessions')
+  const nowIso = new Date().toISOString()
+  writeFileSync(join(sessionsDir, 'events.jsonl'), [
+    // R7a: shared coordinator session handed off in run_B (explicit runId=run_B) MUST NOT mask run_A's compaction P0
+    JSON.stringify({ ts: nowIso, kind: 'handoff', ok: true, runId: 'run_B', sessionKey: sha256('shared-coord') }),
+    // R7b: worker-hidden linked via sessions.items (runId=run_A) had 2 checkpoint conflicts -> flow -8 (92)
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false, sessionKey: sha256('worker-hidden') }),
+    JSON.stringify({ ts: nowIso, kind: 'checkpoint', action: 'conflict', ok: false, sessionKey: sha256('worker-hidden') })
+  ].join('\n') + '\n')
+
+  const base = makeBundle(root, root, { badRun: false })
+  const runA = structuredClone(base.runRetros.run_test_1)
+  runA.subject.id = 'run_A'
+  runA.subject.coordinatorLink = { sessionId: 'shared-coord', status: 'bound_exact', compactionCount: 1 }
+  runA.breakdowns.bottlenecks = [{ sessionId: 'shared-coord', wallMs: 150_000, sharePct: 50 }]
+  runA.breakdowns.topSessions = [{ sessionId: 'shared-coord', sharePct: 50 }] // worker-hidden intentionally omitted!
+
+  const runWorkerOnly = structuredClone(base.runRetros.run_test_1)
+  runWorkerOnly.subject.id = 'run_W'
+  runWorkerOnly.subject.coordinatorLink = { sessionId: 'coord-W', status: 'bound_exact', compactionCount: 0 }
+  runWorkerOnly.breakdowns.bottlenecks = [{ sessionId: 'coord-W', wallMs: 150_000, sharePct: 50 }]
+  runWorkerOnly.breakdowns.topSessions = [{ sessionId: 'coord-W', sharePct: 50 }]
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 2,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_A' },
+        { ...base.runs.runs[0], runId: 'run_W' }
+      ]
+    },
+    sessions: {
+      items: [
+        { sessionId: 'shared-coord', runId: 'run_A', startedAt: Date.now() - 120_000, endedAt: Date.now() - 60_000 },
+        { sessionId: 'worker-hidden', runId: 'run_W', startedAt: Date.now() - 120_000, endedAt: Date.now() - 60_000 }
+      ],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: { run_A: runA, run_W: runWorkerOnly }
+  }
+  const bundleFile = join(outDir, 'r7a-r7b.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  // R7a: run_A alone must trigger P0 coordinator_guard_miss_or_compaction and exit 2
+  const resA = spawnSync(process.execPath, [
+    script, '--run', 'run_A', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(resA.status, 2, `expected exit 2 for run_A compaction P0, got ${resA.status}: ${resA.stderr}`)
+  const dataA = JSON.parse(resA.stdout)
+  assert.ok(dataA.anomalies.some(a => a.code === 'coordinator_guard_miss_or_compaction' && a.severity === 'P0'))
+
+  // R7b: run_W must pick up worker-hidden's 2 checkpoint conflicts via sessions.items -> flow 92 (both --run and --project)
+  const resW = spawnSync(process.execPath, [
+    script, '--run', 'run_W', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(resW.status, 0, resW.stderr)
+  const dataW = JSON.parse(resW.stdout)
+  assert.equal(dataW.units[0].dimensions.flow, 92)
+  assert.equal(dataW.jskSummary.checkpointConflicts, 2)
+
+  const resProj = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(resProj.status, 2) // due to run_A's P0
+  const dataProj = JSON.parse(resProj.stdout)
+  assert.equal(dataProj.units.find(u => u.id === 'run_W').dimensions.flow, 92)
+})

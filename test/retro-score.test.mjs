@@ -410,3 +410,60 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
   assert.equal(projDisjoint.alert.exitCode, 2)
   assert.equal(projDisjoint.anomalies.find(a => a.code === 'tool_io_flood').recurrence, 2)
 })
+
+test('R9 Round 2: clusters >=80% overlapping prior ledger entries keeping latest so replays never skew rolling baseline', () => {
+  const mkEntry = (startIso, endIso, score, tsIso) => ({
+    ts: tsIso,
+    formulaVersion: FORMULA_VERSION,
+    target: { scope: 'project', project: 'demo', windowStart: startIso, windowEnd: endIso },
+    windowStart: startIso,
+    windowEnd: endIso,
+    primaryScore: score,
+    anomalyCodes: []
+  })
+  // Day 1: 80; Day 2: re-run 4 times 1 minute apart (92, 95, 98, 100 -> latest 100)
+  const prior = [
+    mkEntry('2026-04-01T00:00:00.000Z', '2026-04-02T00:00:00.000Z', 80, '2026-04-02T00:00:00.000Z'),
+    mkEntry('2026-04-02T00:00:00.000Z', '2026-04-03T00:00:00.000Z', 92, '2026-04-03T00:00:00.000Z'),
+    mkEntry('2026-04-02T00:01:00.000Z', '2026-04-03T00:01:00.000Z', 95, '2026-04-03T00:01:00.000Z'),
+    mkEntry('2026-04-02T00:02:00.000Z', '2026-04-03T00:02:00.000Z', 98, '2026-04-03T00:02:00.000Z'),
+    mkEntry('2026-04-02T00:03:00.000Z', '2026-04-03T00:03:00.000Z', 100, '2026-04-03T00:03:00.000Z')
+  ]
+  // Current Day 3 unit scoring exactly 87 (unclustered baseline 96 -> delta -9 -> false exit 2; clustered baseline 90 -> delta -3 -> exit 0)
+  const curUnit = makeHealthyRun({
+    id: 'run_day3',
+    metrics: {
+      ...makeHealthyRun().metrics,
+      compactionCount: 1,
+      peakContextPct: 95,
+      toolMs: 270_000,
+      llmMs: 30_000,
+      wallMs: 300_000,
+      waitMs: 0,
+      waitBreakdown: { humanGateMs: 0, workerWaitMs: 0 },
+      topBottleneckSharePct: 70,
+      topNodeSharePct: 75
+    },
+    codeOutput: {
+      ...makeHealthyRun().codeOutput,
+      costPer100LinesUsd: 12
+    }
+  })
+  const ev = aggregateEvaluation({
+    target: {
+      scope: 'project',
+      project: 'demo',
+      windowStart: '2026-04-03T00:00:00.000Z',
+      windowEnd: '2026-04-04T00:00:00.000Z'
+    },
+    units: [curUnit],
+    priorLedgerEntries: prior,
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(ev.trend.priorEntryCount, 2)
+  assert.equal(ev.trend.rollingBaseline, 90) // avg(80, 100) = 90, NOT 96
+  assert.equal(ev.primaryScore, 87)
+  assert.equal(ev.trend.deltaVsBaseline, -3)
+  assert.equal(ev.alert.exitCode, 0)
+  assert.ok(!ev.alert.reasons.some(r => r.startsWith('score_drop_vs_baseline')))
+})

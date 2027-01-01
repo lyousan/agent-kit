@@ -67,12 +67,37 @@ function isSameOrOverlappingWindow(aStart, aEnd, bStart, bEnd) {
   return overlap / minDur >= 0.8
 }
 
+function entryTargetKey(e, curScope) {
+  const et = e?.target || null
+  if (!et) return `${curScope}:*`
+  if (curScope === 'run') return `run:${et.project || '*'}`
+  if (curScope === 'worktree') return `worktree:${et.worktree || '*'}`
+  return `project:${et.project || '*'}`
+}
+
+function entryTsMs(e) {
+  return parseIsoOrNumMs(e?.ts) ?? parseIsoOrNumMs(e?.windowEnd ?? e?.target?.windowEnd) ?? null
+}
+
+function isSamePriorCluster(a, b, curScope) {
+  if (entryTargetKey(a, curScope) !== entryTargetKey(b, curScope)) return false
+  if (curScope === 'run') {
+    const aRun = a?.target?.runId || null
+    const bRun = b?.target?.runId || null
+    if (aRun && bRun && aRun === bRun) return true
+  }
+  const aStart = a?.windowStart ?? a?.target?.windowStart ?? null
+  const aEnd = a?.windowEnd ?? a?.target?.windowEnd ?? null
+  const bStart = b?.windowStart ?? b?.target?.windowStart ?? null
+  const bEnd = b?.windowEnd ?? b?.target?.windowEnd ?? null
+  return isSameOrOverlappingWindow(aStart, aEnd, bStart, bEnd)
+}
+
 function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
   const curScope = getTargetScope(target)
   const curStart = target?.windowStart || null
   const curEnd = target?.windowEnd || null
-  const seenKeys = new Set()
-  const out = []
+  const clusters = []
 
   for (const e of priorLedgerEntries || []) {
     if (!e || e.formulaVersion !== FORMULA_VERSION) continue
@@ -93,17 +118,20 @@ function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
     const eEnd = e.windowEnd ?? et?.windowEnd ?? null
     if (isSameOrOverlappingWindow(curStart, curEnd, eStart, eEnd)) continue
 
-    // Deduplicate prior replays of the same run or exact window so one historical run/window counts once
-    let dedupeKey = null
-    if (curScope === 'run' && et?.runId) dedupeKey = `run:${et.runId}`
-    else if (eStart && eEnd) dedupeKey = `win:${eStart}..${eEnd}`
-    if (dedupeKey) {
-      if (seenKeys.has(dedupeKey)) continue
-      seenKeys.add(dedupeKey)
+    // Cluster prior replays by same target + same runId or >=80% overlapping window, keeping latest
+    const matchIdx = clusters.findIndex(existing => isSamePriorCluster(existing, e, curScope))
+    if (matchIdx === -1) {
+      clusters.push(e)
+    } else {
+      const prevTs = entryTsMs(clusters[matchIdx])
+      const curTs = entryTsMs(e)
+      if (prevTs === null || curTs === null || curTs >= prevTs) {
+        clusters.splice(matchIdx, 1)
+        clusters.push(e)
+      }
     }
-    out.push(e)
   }
-  return out
+  return clusters
 }
 
 const clampScore = v => Math.max(0, Math.min(100, Math.round(v)))
