@@ -415,8 +415,10 @@ function parseHashTab() {
 }
 
 const hashInit = parseHashTab();
-const defaultScopeKind = (FACTS && FACTS.initialScope && FACTS.initialScope.scopeKind) || (PAYLOAD.target && PAYLOAD.target.scopeKind) || 'flow';
-const defaultSelectedIds = (FACTS && FACTS.initialScope && Array.isArray(FACTS.initialScope.selectedIds)) ? FACTS.initialScope.selectedIds.slice() : null;
+const initSel = (FACTS && (FACTS.initialSelection || FACTS.initialScope)) || PAYLOAD.initialSelection || PAYLOAD.target || {};
+const defaultScopeKind = initSel.scopeKind || (PAYLOAD.target && PAYLOAD.target.scopeKind) || 'flow';
+const defaultSelectedIds = Array.isArray(initSel.selectedIds) ? initSel.selectedIds.slice() : null;
+const defaultProject = (initSel.project && initSel.project !== 'all' && HAS_FACTS && (FACTS.projects || []).length > 1) ? initSel.project : 'all';
 
 const state = {
   tab: hashInit ? hashInit.tab : INIT_TAB_INFO.tab,
@@ -429,7 +431,7 @@ const state = {
   eventFilter: 'all',
   gapMs: (FACTS && FACTS.gapMs) || (PAYLOAD.target && PAYLOAD.target.gapMs) || V2.DEFAULT_PROXY_GAP_MS,
   scope: {
-    project: 'all',
+    project: defaultProject,
     mode: defaultScopeKind,
     ids: defaultSelectedIds
   },
@@ -825,6 +827,86 @@ function summarizeRequests(reqs, sessRoleMap) {
   };
 }
 
+function resolveProvenLoadedHashClient(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  const src = typeof rec.skillVersionSource === 'string' ? rec.skillVersionSource.trim().toLowerCase() : '';
+  const explicitLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null;
+  const skillHash = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null;
+  if (src === 'repo_lock') return null;
+  if (src === 'runtime_loaded' || src === 'annotation_loaded') return explicitLoaded || skillHash;
+  if (explicitLoaded) return explicitLoaded;
+  return null;
+}
+
+function computeScopedVersionEvidence(baseVe, scopedSessionIds, scopedEvents) {
+  const ve = baseVe || {};
+  const activeSids = scopedSessionIds instanceof Set ? scopedSessionIds : new Set();
+  const hashMap = new Map();
+  const repoLockMap = new Map();
+  const addLoaded = function(hash, sid, source) {
+    if (!hash || !sid || !activeSids.has(sid)) return;
+    let entry = hashMap.get(hash);
+    if (!entry) {
+      entry = { hash: hash, sessionIds: new Set(), sources: new Set() };
+      hashMap.set(hash, entry);
+    }
+    entry.sessionIds.add(sid);
+    if (source) entry.sources.add(source);
+  };
+  const addRepoLock = function(hash, source) {
+    if (!hash || typeof hash !== 'string') return;
+    if (!repoLockMap.has(hash)) repoLockMap.set(hash, { primaryHash: hash, source: source || 'repo_lock' });
+  };
+
+  if (ve.sessionLoadedHashes && typeof ve.sessionLoadedHashes === 'object') {
+    Object.keys(ve.sessionLoadedHashes).forEach(function(h) {
+      const rec = ve.sessionLoadedHashes[h];
+      if (!rec || typeof rec !== 'object') return;
+      const srcs = Array.isArray(rec.sources) ? rec.sources : [];
+      if (srcs.length > 0 && srcs.every(function(s) { return s === 'repo_lock'; })) {
+        addRepoLock(rec.hash || h, 'repo_lock');
+        return;
+      }
+      (rec.sessionIds || []).forEach(function(sid) {
+        addLoaded(rec.hash || h, sid, srcs[0] || 'runtime_loaded');
+      });
+    });
+  }
+  (scopedEvents || []).forEach(function(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    const src = typeof ev.skillVersionSource === 'string' ? ev.skillVersionSource.trim().toLowerCase() : '';
+    const proven = resolveProvenLoadedHashClient(ev);
+    if (proven) addLoaded(proven, ev.sessionId, src || 'runtime_loaded');
+    else if (src === 'repo_lock' && ev.skillHash) addRepoLock(ev.skillHash, 'repo_lock');
+  });
+
+  const known = new Set();
+  const sessionLoadedHashes = {};
+  hashMap.forEach(function(entry, h) {
+    entry.sessionIds.forEach(function(sid) { known.add(sid); });
+    sessionLoadedHashes[h] = {
+      hash: h,
+      sessionIds: Array.from(entry.sessionIds).sort(),
+      count: entry.sessionIds.size,
+      sources: Array.from(entry.sources).sort()
+    };
+  });
+  let unknownCount = 0;
+  activeSids.forEach(function(sid) { if (!known.has(sid)) unknownCount++; });
+  const repoLocks = Array.from(repoLockMap.values());
+  const repoTimeLock = ve.repoTimeLock || (repoLocks.length ? repoLocks[0] : null);
+  return {
+    reportTimeLock: ve.reportTimeLock || null,
+    reportTimeLocks: ve.reportTimeLocks || (ve.reportTimeLock ? [ve.reportTimeLock] : []),
+    repoTimeLock: repoTimeLock,
+    repoLockHashes: ve.repoLockHashes || repoLocks,
+    sessionLoadedHashes: sessionLoadedHashes,
+    knownSessionCount: known.size,
+    unknownSessionCount: unknownCount,
+    driftEventsCount: (scopedEvents || []).filter(function(e) { return e.kind === 'skill_drift'; }).length
+  };
+}
+
 function hydrateEffortBucket(bucket) {
   if (!bucket || typeof bucket !== 'object') return null;
   const out = Object.assign({}, bucket);
@@ -1130,7 +1212,7 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
       (m.deliveryKey && scopedDeliveries.some(function(d) { return d.key === m.deliveryKey; }));
   });
 
-  const p0Events = scopedMajorEvents.filter(function(m) { return m.severity === 'P0'; }).map(function(m) {
+  const p0Events = scopedMajorEvents.filter(function(m) { return m.severity === 'P0' && m.triggersAlert !== false; }).map(function(m) {
     return { kind: m.kind, severity: 'P0', deliveryKey: m.deliveryKey, detail: m.detail };
   });
   const guardDeniedEvents = scopedEvents.filter(function(e) { return e.kind === 'guard_denied'; }).map(function(e) {
@@ -1277,7 +1359,7 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
     },
     agentKitEvents: scopedEvents,
     majorEvents: scopedMajorEvents,
-    versionEvidence: FACTS.versionEvidence || PAYLOAD.versionEvidence || {},
+    versionEvidence: computeScopedVersionEvidence(FACTS.versionEvidence || PAYLOAD.versionEvidence || {}, scopedSessionIds, scopedEvents),
     confidence: PAYLOAD.confidence || { level: 'Low', score: 0, blindSpots: [] },
     coverage: PAYLOAD.coverage || {},
     attributionSummary: {
@@ -1510,9 +1592,26 @@ function renderOverview(v) {
     crossProjectHtml = panel('跨项目对照', scrollTable('<table><thead><tr><th>项目</th><th>会话</th><th>请求</th><th>新增 token</th><th>估价 USD</th><th>计分/合入</th><th>样本分</th></tr></thead><tbody>' + rows + '</tbody></table>'));
   }
 
+  const hasPartial = v.status === 'needs_evidence' && v.partialMetrics;
+  const partialSummaryHtml = hasPartial
+    ? (function() {
+        const items = V2.V2_METRICS.map(function(def) {
+          const pm = v.partialMetrics[def.id];
+          if (!pm || pm.status === 'pending') return '';
+          const val = pm.status === 'not_applicable' ? 'N/A' : pm.isRange ? (pm.scoreLow + '–' + pm.scoreHigh) : (pm.score != null ? pm.score.toFixed(1) : '—');
+          const frac = pm.status === 'not_applicable' ? '不适用' : pm.isRange ? (pm.numerator + '–' + pm.numeratorHigh + '/' + pm.denominator) : (pm.numerator + '/' + pm.denominator);
+          return '<span class="chip ' + (pm.status === 'not_applicable' ? 'dim' : scoreTone(pm.scoreLow != null ? pm.scoreLow : pm.score)) + '">' + esc(def.id + ' ' + def.label + '：' + val + ' (' + frac + ')') + '</span>';
+        }).filter(Boolean);
+        return items.length
+          ? '<div class="hint"><b>可核分项（partialMetrics，因缺证未合成总分）：</b><div class="badge-row" style="margin-top:6px">' + items.join('') + '</div></div>'
+          : '';
+      })()
+    : '';
+
   const showWaitCard = !v.isSessionScope && tl.rows.length > 0;
   return kpiHtml +
     '<div class="hero">' + scoreCard + dimsCard + '</div>' +
+    partialSummaryHtml +
     waitHint +
     '<div class="grid">' +
       panel('关键与高风险事件（全量 ' + v.majorEvents.length + ' 项）', majorHtml) +
@@ -1926,7 +2025,7 @@ function renderAgentKit(v) {
       '<span><small>会话实际加载已证 / 未知</small><b>' + (ve.knownSessionCount || 0) + ' / ' + (ve.unknownSessionCount || 0) + '</b></span>' +
     '</div>' + (loadedKeys.length ? '<div class="badge-row" style="margin-top:10px">' + loadedKeys.map(function(h) {
       return chip(h.slice(0, 12) + ' ×' + ve.sessionLoadedHashes[h].count, 'dim');
-    }).join('') + '</div>' : '<p class="tip" style="margin-top:8px">会话实际加载版本：未知（缺少 session/event skillHash 证据）。</p>') + '</div>'
+    }).join('') + '</div>' : '<p class="tip" style="margin-top:8px">会话实际加载版本：未知（仅 repository lock 或缺少 runtime_loaded / sessionLoadedHash 证据）。</p>') + '</div>'
   );
 
   const filterBar = '<div class="filters">' + AGENTKIT_FILTER_DEFS.map(function(f) {
@@ -1947,13 +2046,18 @@ function renderAgentKit(v) {
 }
 
 function renderRubric(v) {
+  const hasPartial = v.status === 'needs_evidence' && v.partialMetrics;
   const metricRows = V2.V2_METRICS.map(function(def) {
-    const m = (v.metrics && v.metrics[def.id]) || {};
+    const rawM = (v.metrics && v.metrics[def.id]) || {};
+    const pm = hasPartial ? v.partialMetrics[def.id] : null;
+    const usePartial = hasPartial && pm && pm.status !== 'pending';
+    const m = usePartial ? pm : rawM;
     const frac = m.status === 'not_applicable' ? '不适用' : m.isRange ? (m.numerator + '–' + m.numeratorHigh + '/' + m.denominator) : ((m.numerator != null ? m.numerator : 0) + '/' + (m.denominator != null ? m.denominator : 0));
     const scoreTxt = m.status === 'not_applicable' ? 'N/A' : m.status === 'pending' ? '待核' : m.isRange ? (m.scoreLow + '–' + m.scoreHigh) : (m.score != null ? m.score.toFixed(1) : '待核');
-    const contribTxt = m.status === 'not_applicable' || m.status === 'pending' ? '—' : m.isRange ? (m.contributionLow + '–' + m.contributionHigh) : (m.contribution != null ? m.contribution.toFixed(1) : '—');
+    const contribTxt = usePartial || m.status === 'not_applicable' || m.status === 'pending' ? '—' : m.isRange ? (m.contributionLow + '–' + m.contributionHigh) : (m.contribution != null ? m.contribution.toFixed(1) : '—');
     const tone = m.status === 'not_applicable' || m.status === 'pending' ? 'dim' : scoreTone(m.scoreLow != null ? m.scoreLow : m.score);
-    return '<tr><td><b>' + def.id + '</b> ' + esc(def.label) + '</td><td>' + esc(DIM_LABELS[def.dimension] || def.dimension) + '</td><td>' + def.weight + '</td><td>' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</td><td>' + esc(frac) + '</td><td>' + chip(scoreTxt, tone) + '</td><td>' + esc(contribTxt) + '</td><td>' + esc(m.status || 'pending') + '</td></tr>';
+    const statusLabel = usePartial ? (m.status + '（可核·未合总分）') : (m.status || 'pending');
+    return '<tr><td><b>' + def.id + '</b> ' + esc(def.label) + '</td><td>' + esc(DIM_LABELS[def.dimension] || def.dimension) + '</td><td>' + def.weight + '</td><td>' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</td><td>' + esc(frac) + '</td><td>' + chip(scoreTxt, tone) + '</td><td>' + esc(contribTxt) + '</td><td>' + esc(statusLabel) + '</td></tr>';
   }).join('');
 
   const qdRows = v.deliveries.map(function(d) {
@@ -2003,8 +2107,11 @@ function renderRubric(v) {
     (blinds.length ? '<div><small>数据盲区（Blind Spots）：</small><div class="badge-row" style="margin-top:6px">' + blinds.map(function(b) { return '<span class="chip mid" title="' + esc(b) + '">' + esc(fmtBlindSpot(b)) + '</span>'; }).join('') + '</div></div>' : '<p class="tip">无登记数据盲区。</p>') +
   '</div>';
 
+  const partialBanner = hasPartial
+    ? '<div class="hint"><b>共同样本为 0（待补证）：</b>以下展示 <code>partialMetrics</code> 中所有可核分项（不合成总分，贡献列留空）。</div>'
+    : '';
   return panel('规则版本、告警策略与盲区', metaHtml) +
-    panel('五维十项明细（M01–M10）', scrollTable('<table><thead><tr><th>指标</th><th>维度</th><th>原权重</th><th>实际权重</th><th>分子 / 分母</th><th>得分</th><th>贡献</th><th>状态</th></tr></thead><tbody>' + metricRows + '</tbody></table>')) +
+    panel('五维十项明细（M01–M10）', partialBanner + scrollTable('<table><thead><tr><th>指标</th><th>维度</th><th>原权重</th><th>实际权重</th><th>分子 / 分母</th><th>得分</th><th>贡献</th><th>状态</th></tr></thead><tbody>' + metricRows + '</tbody></table>')) +
     panel('质量与交付矩阵（三树核对）', qdRows ? scrollTable('<table><thead><tr><th>交付</th><th>M01</th><th>M02</th><th>M03</th><th>独审候选树</th><th>门禁 PASS 树</th><th>合入树</th></tr></thead><tbody>' + qdRows + '</tbody></table>') : emptyBox('无合入交付记录。')) +
     panel('成本、编排与介入矩阵（全量逐笔核对）', costRows ? scrollTable('<table><thead><tr><th>交付</th><th>M06 首版/直接</th><th>M07 首版/直接</th><th>M08</th><th>M09</th><th>M10</th><th>样本状态/原因</th></tr></thead><tbody>' + costRows + '</tbody></table>') : emptyBox('无合入交付记录。'));
 }
@@ -2049,17 +2156,40 @@ function closeModal() {
   }
 }
 
+function formatDeliveryMetricResult(d, mid) {
+  const key = mid.toLowerCase();
+  const m = d && d[key];
+  if (!m) return '—';
+  if (mid === 'M02') return m.status === 'scored' ? (m.closed + '/' + m.total) : (m.status || 'pending');
+  if (mid === 'M06') return m.status === 'scored' ? (fmtCompact(m.initialTokens) + '/' + fmtCompact(m.totalTokens)) : (m.status || 'pending');
+  if (mid === 'M07') return m.status === 'scored' ? (fmtDurFloor(m.initialMs) + '/' + fmtDurFloor(m.totalMs)) : (m.status || 'pending');
+  if (mid === 'M09') return (m.status || 'pending') + (m.exception && m.exception !== m.status ? (' (' + m.exception + ')') : '');
+  if (mid === 'M10') return m.status === 'scored' ? (((m.countedRounds || []).length) + ' 轮') : (m.status || 'pending');
+  return m.status || 'pending';
+}
+
 function showDimDetail(dimId) {
   const v = currentView;
   const dim = V2.V2_DIMENSIONS.find(function(d) { return d.id === dimId; });
   if (!dim) return;
+  const hasPartial = v.status === 'needs_evidence' && v.partialMetrics;
   const rows = dim.metricIds.map(function(mid) {
     const def = V2.V2_METRICS.find(function(x) { return x.id === mid; });
-    const m = (v.metrics && v.metrics[mid]) || {};
+    const rawM = (v.metrics && v.metrics[mid]) || {};
+    const pm = hasPartial ? v.partialMetrics[mid] : null;
+    const usePartial = hasPartial && pm && pm.status !== 'pending';
+    const m = usePartial ? pm : rawM;
     const frac = m.status === 'not_applicable' ? '不适用' : m.isRange ? (m.numerator + '–' + m.numeratorHigh + '/' + m.denominator) : ((m.numerator != null ? m.numerator : 0) + '/' + (m.denominator != null ? m.denominator : 0));
     const score = m.status === 'not_applicable' ? 'N/A' : m.status === 'pending' ? '待核' : m.isRange ? (m.scoreLow + '–' + m.scoreHigh) : (m.score != null ? m.score.toFixed(1) : '待核');
-    return '<div class="moment"><div class="between"><b>' + def.id + ' ' + esc(def.label) + '</b><small>权 ' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</small></div>' +
-      '<p>分子/分母：<b>' + esc(frac) + '</b> · 得分：<b>' + esc(score) + '</b> · 贡献：<b>' + esc(m.isRange ? (m.contributionLow + '–' + m.contributionHigh) : (m.contribution != null ? m.contribution.toFixed(1) : '—')) + '</b></p></div>';
+    const contrib = usePartial ? '—（未合总分）' : (m.isRange ? (m.contributionLow + '–' + m.contributionHigh) : (m.contribution != null ? m.contribution.toFixed(1) : '—'));
+    const perDelivHtml = (v.deliveries || []).length
+      ? '<div class="stack" style="margin-top:6px">' + v.deliveries.map(function(d) {
+          return btn('<span class="grow"><b class="id">' + esc(d.key) + '</b></span><span>' + esc(formatDeliveryMetricResult(d, mid)) + '</span>', 'deliveryDetail', d.key, 'item');
+        }).join('') + '</div>'
+      : '<p class="small" style="margin-top:4px">无交付记录。</p>';
+    return '<div class="moment"><div class="between"><b>' + def.id + ' ' + esc(def.label) + (usePartial ? ' ' + chip('可核·未合总分', 'dim') : '') + '</b><small>权 ' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</small></div>' +
+      '<p>分子/分母：<b>' + esc(frac) + '</b> · 得分：<b>' + esc(score) + '</b> · 贡献：<b>' + esc(contrib) + '</b> · 状态：<b>' + esc(m.status || 'pending') + '</b></p>' +
+      perDelivHtml + '</div>';
   }).join('');
   openModal(dim.label + '（权重 ' + dim.weight + '）', rows, btn('查看完整评分依据 →', 'jumpRubric', '', 'btn primary'));
 }
@@ -2078,10 +2208,25 @@ function showEventDetail(eventId) {
     '<div><small>触发条件 / 动作 / 后果</small><p>' + esc(ev.detail || ev.outcome || '—') + '</p></div>' +
     (ev.cause ? '<div><small>直接诱因 / 根因</small><p>' + esc(ev.cause) + '</p></div>' : '') +
     '<div><small>关联对象</small><p class="id">' + esc([ev.deliveryKey, ev.runId, ev.sessionId, ev.worktree].filter(Boolean).join(' · ') || '—') + '</p></div>' +
-    (ev.skillHash ? '<div><small>事件记录 skillHash</small><code class="id">' + esc(ev.skillHash) + '</code></div>' : '') +
+    (ev.skillHash || ev.sessionLoadedHash ? '<div><small>版本记录</small><p><code class="id">' + esc(ev.sessionLoadedHash || ev.skillHash) + '</code> ' + (ev.skillVersionSource ? chip(ev.skillVersionSource, ev.skillVersionSource === 'runtime_loaded' ? 'good' : 'dim') : '') + '</p></div>' : '') +
     '<div><small>证据引用</small><div style="margin-top:6px">' + renderEvidenceRefs(ev.refs) + '</div></div>' +
   '</div>';
   openModal('事件详情 · ' + ev.kind, html);
+}
+
+function renderBlockerRows(items, emptyText, defaultTone) {
+  if (!Array.isArray(items) || !items.length) return '<p class="small">' + esc(emptyText) + '</p>';
+  return items.map(function(b) {
+    const st = String((b && b.status) || 'pending').toLowerCase();
+    const tone = st === 'closed' ? 'good' : (st === 'open' || st === 'reopened' || st === 'new_regression' ? 'bad' : (defaultTone || 'mid'));
+    const idTxt = [b && b.id, b && b.counterexampleId].filter(Boolean).join(' · ') || '—';
+    return '<div class="moment">' +
+      '<div class="between"><b class="id">' + esc(idTxt) + '</b>' + chip(st, tone) + '</div>' +
+      '<p><b>入口：</b>' + esc((b && b.entry) || '—') + '</p>' +
+      '<p><b>失败条件：</b>' + esc((b && b.condition) || '—') + '</p>' +
+      '<p><b>核销回执：</b>' + esc((b && b.verificationReceipt) || '—') + (b && b.resolution ? (' · <b>处置：</b>' + esc(b.resolution)) : '') + '</p>' +
+    '</div>';
+  }).join('');
 }
 
 function showDeliveryDetail(deliveryKey) {
@@ -2089,6 +2234,40 @@ function showDeliveryDetail(deliveryKey) {
   const d = v.deliveries.find(function(x) { return x.key === deliveryKey; });
   const raw = v.rawDeliveries.find(function(x) { return x.key === deliveryKey; }) || {};
   if (!d) return;
+
+  const origBlockers = Array.isArray(d.originalBlockers) ? d.originalBlockers : [];
+  const newRegs = Array.isArray(d.newRegressions) ? d.newRegressions : [];
+  const rounds = Array.isArray(d.reviewRounds) ? d.reviewRounds : [];
+  const delta = d.postReviewDelta || null;
+  const reworkChains = Array.isArray(d.reworkChains) ? d.reworkChains : [];
+  const excReasons = Array.isArray(d.exclusionReasons) ? d.exclusionReasons : [];
+
+  const roundsHtml = rounds.length
+    ? rounds.map(function(rr) {
+        return '<div class="moment"><div class="between"><b>R' + esc(rr.round != null ? rr.round : '?') + ' · ' + esc(rr.verdict || '—') + '</b><code class="id">' + esc(rr.candidateTreeSha ? rr.candidateTreeSha.slice(0, 12) : '—') + '</code></div>' +
+          '<p><b>候选提交：</b><code class="id">' + esc(rr.candidateSha ? rr.candidateSha.slice(0, 12) : '—') + '</code> · <b>回执：</b>' + esc(rr.receipt || '—') + '</p>' +
+          ((rr.closedBlockerIds && rr.closedBlockerIds.length) ? '<p><b>核销原反例：</b>' + esc(rr.closedBlockerIds.join(', ')) + '</p>' : '') +
+          ((rr.newRegressionIds && rr.newRegressionIds.length) ? '<p><b>发现新增回归：</b>' + esc(rr.newRegressionIds.join(', ')) + '</p>' : '') +
+        '</div>';
+      }).join('')
+    : '<p class="small">无独立审查轮次明细。</p>';
+
+  const deltaHtml = delta
+    ? '<div class="moment"><div class="between"><b>末审后增量 · ' + esc(delta.kind || 'unknown') + '</b><small>' + esc((delta.filesChanged != null ? delta.filesChanged : '?') + ' 文件 +' + (delta.insertions != null ? delta.insertions : '?') + '/-' + (delta.deletions != null ? delta.deletions : '?')) + '</small></div>' +
+      '<p><b>核销者：</b>' + esc(delta.verifier || '—') + ' · <b>回执：</b>' + esc(delta.receipt || '—') + ' · <b>例外：</b>' + esc(delta.exception || '—') + '</p>' +
+      (delta.summary ? '<p>' + esc(delta.summary) + '</p>' : '') +
+    '</div>'
+    : '<p class="small">无末审后增量记录。</p>';
+
+  const reworkHtml = reworkChains.length
+    ? reworkChains.map(function(rc) {
+        return '<div class="moment"><div class="between"><b>' + esc(rc.kind || 'unknown') + (rc.role ? (' · ' + esc(rc.role)) : '') + '</b>' + chip(rc.status || '—', rc.status === 'closed' || rc.status === 'completed' || rc.status === 'pass' ? 'good' : 'dim') + '</div>' +
+          '<p><b>会话：</b><code class="id">' + esc(rc.sessionId || '—') + '</code>' + (rc.dispatchId ? (' · <b>派工：</b><code class="id">' + esc(rc.dispatchId) + '</code>') : '') + (rc.successor ? (' · <b>后继：</b><code class="id">' + esc(rc.successor) + '</code>') : '') + '</p>' +
+          (rc.receipt ? '<p><b>回执：</b>' + esc(rc.receipt) + '</p>' : '') +
+        '</div>';
+      }).join('')
+    : '<p class="small">无返修与接续链记录。</p>';
+
   const html = '<div class="stack">' +
     '<div class="hint">' + esc(raw.title || d.key) + ' · 合入 ' + esc(d.mergedAt ? fmtDateTime(d.mergedAt) : '未知') + '</div>' +
     '<div class="mini">' +
@@ -2097,11 +2276,18 @@ function showDeliveryDetail(deliveryKey) {
       '<span><small>独审候选树</small><b class="id">' + esc(d.reviewTreeSha ? d.reviewTreeSha.slice(0, 12) : '?') + '</b></span>' +
       '<span><small>门禁 PASS 树</small><b class="id">' + esc(d.passTreeSha ? d.passTreeSha.slice(0, 12) : '?') + '</b></span>' +
     '</div>' +
-    '<div><small>样本判定</small><p>' + (d.inCommonSample ? '纳入共同样本' : ('排除原因：' + (d.exclusionReasons || []).join(', '))) + '</p></div>' +
+    '<div><small>样本判定与排除原因</small><p>' + (d.inCommonSample ? chip('纳入共同样本', 'good') : (chip('已排除', 'mid') + ' ' + esc(excReasons.join(', ')))) + '</p></div>' +
+    '<section data-section="originalBlockers"><h3>原反例明细（M02 · ' + origBlockers.length + ' 条）</h3>' + renderBlockerRows(origBlockers, '无原反例记录。', 'mid') + '</section>' +
+    '<section data-section="newRegressions"><h3>新增回归（独立分区 · ' + newRegs.length + ' 条）</h3>' + renderBlockerRows(newRegs, '无新增回归记录。', 'bad') + '</section>' +
+    '<section data-section="reviewRounds"><h3>审查轮次与候选树（' + rounds.length + ' 轮）</h3>' + roundsHtml + '</section>' +
+    '<section data-section="postReviewDelta"><h3>末审后增量与例外</h3>' + deltaHtml + '</section>' +
+    '<section data-section="reworkChains"><h3>返修与接续链（' + reworkChains.length + ' 条）</h3>' + reworkHtml + '</section>' +
     '<div><small>关联 Run / 会话</small><p class="id">' + esc([].concat(d.runIds || [], d.sessionIds || []).join(', ') || '—') + '</p></div>' +
     '<div><small>证据引用</small><div style="margin-top:6px">' + renderEvidenceRefs(d.evidenceRefs) + '</div></div>' +
   '</div>';
-  openModal('交付核对 · ' + d.key, html, (d.eventIds && d.eventIds.length ? btn('查看关联事件 (' + d.eventIds.length + ')', 'jumpAgentKit', '') : ''));
+  const foot = (d.eventIds && d.eventIds.length ? btn('查看关联事件 (' + d.eventIds.length + ')', 'jumpAgentKit', '') : '') +
+    (HAS_FACTS ? btn('只看此 PR', 'focusScope', 'pr|' + d.key, 'btn primary') : '');
+  openModal('交付核对 · ' + d.key, html, foot);
 }
 
 function showTimelineDetail(deliveryKey, highlightSegIdx) {
@@ -2148,6 +2334,7 @@ function showPeakDetail(segObj) {
 function showWorkDetail(idx) {
   const it = currentWorkItems[idx];
   if (!it) return;
+  if (it.kind === 'pr') { showDeliveryDetail(it.id); return; }
   const evs = currentView.agentKitEvents.filter(function(e) {
     return (it.kind === 'flow' && e.runId === it.id) ||
       (it.kind === 'session' && e.sessionId === it.id) ||

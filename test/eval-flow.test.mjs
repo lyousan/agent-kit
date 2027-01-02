@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -33,7 +33,7 @@ function makeFixtureRepo(t) {
   return { root, outDir }
 }
 
-function makeBundle(repoRoot, deletedWt, { badRun = false } = {}) {
+function makeBundle(repoRoot, deletedWt, { badRun = false, nowMs = Date.now() - 10_000 } = {}) {
   return {
     catalog: {
       projects: [{ id: 'proj-1', name: 'demo', path: repoRoot }],
@@ -45,8 +45,8 @@ function makeBundle(repoRoot, deletedWt, { badRun = false } = {}) {
         runId: 'run_test_1',
         source: 'orca',
         objective: 'Test wave',
-        startedAt: Date.now() - 600_000,
-        endedAt: Date.now(),
+        startedAt: nowMs - 600_000,
+        endedAt: nowMs,
         workerCount: 2,
         exactCount: 2,
         inferredCount: 0,
@@ -59,12 +59,16 @@ function makeBundle(repoRoot, deletedWt, { badRun = false } = {}) {
         {
           sessionId: 'coord-1',
           runId: 'run_test_1',
+          startedAt: nowMs - 600_000,
+          endedAt: nowMs,
           totalTokens: 150_000
         },
         {
           sessionId: 'solo-eng-1',
           title: 'Standalone fix',
           status: 'completed',
+          startedAt: nowMs - 500_000,
+          endedAt: nowMs - 380_000,
           turnCount: 6,
           requestCount: 18,
           totalTokens: 180_000,
@@ -83,6 +87,8 @@ function makeBundle(repoRoot, deletedWt, { badRun = false } = {}) {
           sessionId: 'solo-chat-1',
           title: 'Quick Q&A',
           status: 'completed',
+          startedAt: nowMs - 100_000,
+          endedAt: nowMs - 97_000,
           turnCount: 1,
           requestCount: 2,
           totalTokens: 4000,
@@ -146,7 +152,7 @@ test('eval-flow CLI joins events.jsonl via sha256, handles deleted worktree, wri
   const { root, outDir } = makeFixtureRepo(t)
   const deletedWt = join(root, 'does-not-exist-worktree')
   const bundleOk = join(outDir, 'bundle-ok.json')
-  const testSnapIso = new Date().toISOString()
+  const testSnapIso = new Date(Date.now() + 60_000).toISOString()
   writeFileSync(bundleOk, JSON.stringify(makeBundle(root, deletedWt, { badRun: false })))
 
   const okRes = spawnSync(process.execPath, [
@@ -2308,7 +2314,7 @@ test('P09/P10/P11/P12: cross-PR Owner dedupe, pre-window tracing isolation, unpr
   assert.deepEqual(ev.positiveEndorsements, [])
 })
 
-test('P14/P15/P16/P17: gate classifications, session scope isolation, ledger v1 preservation/dedupe/isolation, concurrent report hashes, and --html missing renderer', t => {
+test('P14/P15/P16/P17: gate classifications, session scope isolation, ledger v1 preservation/dedupe/isolation, report hashes, and --html success', t => {
   const { root } = makeGitRepoWithOrigin(t, 'https://github.com/org/alpha.git')
   const outDir = mkdtempSync(join(tmpdir(), 'jsk-p17-out-'))
   t.after(() => rmSync(outDir, { recursive: true, force: true }))
@@ -2643,4 +2649,524 @@ if (cmd === 'catalog') {
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+function spawnCliAsync(args) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [script, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => resolvePromise({ status: code, stdout, stderr }))
+  })
+}
+
+function makeReviewerBench(t, { extraProjects = [], deliveries = [], sessions = [], requests = [], events = [], runs = [], runRetros = {}, extraOpts = {} } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r1b-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const bundleFile = join(dir, 'b.json')
+  const bundle = {
+    catalog: {
+      projects: [{ id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir }, ...extraProjects],
+      workspaces: extraOpts.workspaces || []
+    },
+    runs: { runs },
+    sessions: { items: sessions },
+    requests,
+    deliveries,
+    events,
+    runRetros
+  }
+  if (extraOpts.majorEvents) bundle.majorEvents = extraOpts.majorEvents
+  if (extraOpts.versionEvidence) bundle.versionEvidence = extraOpts.versionEvidence
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+  return { dir, bundleFile }
+}
+
+const A40 = 'a'.repeat(40)
+const B40 = 'b'.repeat(40)
+const C40 = 'c'.repeat(40)
+const D40 = 'd'.repeat(40)
+const REVIEWER_SNAP = '2027-01-01T00:00:00.000Z'
+
+function makeBenchDelivery(overrides = {}) {
+  return {
+    repo: 'org/alpha',
+    prNumber: 1,
+    mergedAt: '2026-12-31T21:00:00Z',
+    mergeTreeSha: A40,
+    mergeCommitSha: C40,
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: A40, lastReviewReceipt: 'verified' },
+    mergeGate: { status: 'pass', passTreeSha: A40 },
+    effort: { initial: { addedTokens: 100, proxyMs: 1000 } },
+    owner: { reviewed: true, rounds: [] },
+    chain: { status: 'continuous' },
+    ...overrides
+  }
+}
+
+test('R2: true parallel child-process ledger concurrency (500 v1 + 8 distinct + 8 same-key), corrupt/EISDIR abort, stale lock reclaim, and missing renderer', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r2-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ledgerPath = join(dir, 'ledger.jsonl')
+  const v1Lines = Array.from({ length: 500 }, (_, i) =>
+    JSON.stringify({ ts: '2026-12-01T00:00:00.000Z', formulaVersion: '1.0.0', primaryScore: 90, seq: i, target: { project: 'alpha' } })
+  )
+  writeFileSync(ledgerPath, v1Lines.join('\n') + '\n')
+
+  const runs = Array.from({ length: 8 }, (_, i) => ({ runId: `r${i}`, endedAt: '2026-12-31T21:00:00Z' }))
+  const sessions = Array.from({ length: 8 }, (_, i) => ({ sessionId: `s${i}`, runId: `r${i}`, endedAt: '2026-12-31T21:00:00Z' }))
+  const runRetros = Object.fromEntries(runs.map(r => [r.runId, { subject: { id: r.runId, endedAt: r.endedAt }, facts: {} }]))
+  const bundleFile = join(dir, 'r2.json')
+  writeFileSync(bundleFile, JSON.stringify({
+    catalog: { projects: [{ id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir }], workspaces: [] },
+    runs: { runs },
+    sessions: { items: sessions },
+    requests: [],
+    deliveries: [],
+    runRetros
+  }))
+
+  // 8 truly concurrent processes with distinct --select r0..r7 -> ZERO dropped rows
+  const distinctResults = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+    spawnCliAsync([
+      '--project', 'alpha',
+      '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0',
+      '--out', dir, '--no-gh', '--select', `r${i}`, '--json'
+    ])
+  ))
+  const expectedKeys = new Set()
+  for (const r of distinctResults) {
+    assert.equal(r.status, 0, r.stderr)
+    expectedKeys.add(JSON.parse(r.stdout).dedupeKey)
+  }
+  assert.equal(expectedKeys.size, 8)
+  const afterDistinct = readFileSync(ledgerPath, 'utf8').trim().split('\n')
+  assert.equal(afterDistinct.length, 508, '500 v1 lines + 8 distinct v2 lines must all persist')
+  assert.deepEqual(afterDistinct.slice(0, 500), v1Lines)
+  const storedV2Keys = new Set(afterDistinct.slice(500).map(l => JSON.parse(l).dedupeKey))
+  assert.deepEqual(storedV2Keys, expectedKeys)
+
+  // 8 truly concurrent processes with SAME --select r0 -> exactly 1 row for r0
+  const sameResults = await Promise.all(Array.from({ length: 8 }, () =>
+    spawnCliAsync([
+      '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0',
+      '--out', dir, '--no-gh', '--select', 'r0', '--json'
+    ])
+  ))
+  const r0Key = JSON.parse(sameResults[0].stdout).dedupeKey
+  for (const r of sameResults) {
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(JSON.parse(r.stdout).dedupeKey, r0Key)
+  }
+  const afterSame = readFileSync(ledgerPath, 'utf8').trim().split('\n')
+  assert.equal(afterSame.length, 508)
+  assert.equal(afterSame.slice(500).filter(l => JSON.parse(l).dedupeKey === r0Key).length, 1)
+
+  // Stale lock (dead PID + >30s old) is reclaimed cleanly
+  writeFileSync(`${ledgerPath}.lock`, JSON.stringify({ pid: 999999, token: 'stale', ts: Date.now() - 60_000 }))
+  const staleRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r0', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(staleRes.status, 0, staleRes.stderr)
+  assert.equal(existsSync(`${ledgerPath}.lock`), false, 'stale lock must be released after write')
+
+  // Corrupt JSONL ledger aborts WITHOUT overwriting original bytes
+  const corruptDir = join(dir, 'corrupt')
+  mkdirSync(corruptDir)
+  const corruptLedger = join(corruptDir, 'ledger.jsonl')
+  const corruptPayload = `${v1Lines[0]}\n{not-valid-json\n`
+  writeFileSync(corruptLedger, corruptPayload)
+  const corruptRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', corruptDir, '--no-gh', '--select', 'r0', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(corruptRes.status, 1)
+  assert.equal(readFileSync(corruptLedger, 'utf8'), corruptPayload, 'corrupt ledger must remain untouched')
+
+  // Non-ENOENT read error (directory at ledger path -> EISDIR) aborts cleanly
+  const eisdirDir = join(dir, 'eisdir')
+  mkdirSync(join(eisdirDir, 'ledger.jsonl'), { recursive: true })
+  const eisdirRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', eisdirDir, '--no-gh', '--select', 'r0', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(eisdirRes.status, 1)
+
+  // Missing render-html.mjs genuinely exits 1 with explicit error
+  const isoDir = join(dir, 'no-renderer')
+  mkdirSync(isoDir)
+  copyFileSync(script, join(isoDir, 'eval-flow.mjs'))
+  copyFileSync(join(process.cwd(), 'skills/jsk-retro/scripts/score-engine.mjs'), join(isoDir, 'score-engine.mjs'))
+  const noRenderRes = spawnSync(process.execPath, [
+    join(isoDir, 'eval-flow.mjs'), '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--no-ledger', '--html'
+  ], { encoding: 'utf8' })
+  assert.equal(noRenderRes.status, 1)
+  assert.match(noRenderRes.stderr, /未找到 HTML 渲染器/)
+})
+
+test('R3: excludes overlapping and future windows from trend baseline, keeps adjacent window, and isolates --extra-repo in scopeKey/dedupeKey/report', t => {
+  const { dir, bundleFile } = makeReviewerBench(t, {
+    deliveries: [
+      makeBenchDelivery({ prNumber: 1, mergedAt: '2026-12-30T12:00:00Z' }),
+      makeBenchDelivery({ prNumber: 2, mergedAt: '2026-12-31T21:00:00Z' })
+    ]
+  })
+  const runAt = (snap, extra = []) => {
+    const r = spawnSync(process.execPath, [
+      script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', snap,
+      '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--report', '--json', ...extra
+    ], { encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout)
+  }
+
+  // First 24h window ending 2027-01-01T00:00:00Z
+  const w1 = runAt('2027-01-01T00:00:00Z')
+  assert.equal(w1.trend.priorV2EntryCount, 0)
+  // Overlapping 24h window ending 1 minute later -> MUST exclude w1!
+  const wOverlap = runAt('2027-01-01T00:01:00Z')
+  assert.equal(wOverlap.trend.priorV2EntryCount, 0)
+  assert.equal(wOverlap.trend.rollingBaseline, null)
+
+  // Adjacent prior window 48..24h (ending 2026-12-31T00:00:00Z) vs 24..0h -> MUST include!
+  const adjDir = mkdtempSync(join(tmpdir(), 'jsk-r3-adj-'))
+  t.after(() => rmSync(adjDir, { recursive: true, force: true }))
+  const runAdj = (snap, extra = []) => {
+    const r = spawnSync(process.execPath, [
+      script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', snap,
+      '--since-hours', '24', '--until-hours', '0', '--out', adjDir, '--no-gh', '--report', '--json', ...extra
+    ], { encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const pPrev = runAdj('2026-12-31T00:00:00Z')
+  assert.equal(pPrev.score, 100)
+  const pCurr = runAdj('2027-01-01T00:00:00Z')
+  assert.equal(pCurr.trend.priorV2EntryCount, 1)
+  assert.equal(pCurr.trend.rollingBaseline, 100)
+  // Running an earlier window after future entries exist must NOT include future entries
+  const pEarlier = runAdj('2026-12-29T00:00:00Z')
+  assert.equal(pEarlier.trend.priorV2EntryCount, 0)
+
+  // --extra-repo isolation & order independence
+  const extraA = join(dir, 'extra-a')
+  const extraB = join(dir, 'extra-b')
+  mkdirSync(extraA)
+  mkdirSync(extraB)
+  const baseRun = runAt(REVIEWER_SNAP)
+  const withA = runAt(REVIEWER_SNAP, ['--extra-repo', extraA])
+  const withAB = runAt(REVIEWER_SNAP, ['--extra-repo', extraA, '--extra-repo', extraB])
+  const withBA = runAt(REVIEWER_SNAP, ['--extra-repo', extraB, '--extra-repo', extraA])
+  assert.notEqual(baseRun.scopeKey, withA.scopeKey)
+  assert.notEqual(baseRun.dedupeKey, withA.dedupeKey)
+  assert.notEqual(baseRun.paths.report, withA.paths.report)
+  assert.notEqual(withA.scopeKey, withAB.scopeKey)
+  assert.equal(withAB.scopeKey, withBA.scopeKey)
+  assert.equal(withAB.dedupeKey, withBA.dedupeKey)
+})
+
+test('R8: unifies half-open [start, end) window across preset/sliding, excludes old/boundary deliveries and old unlinked P0 events', t => {
+  // Preset --range 24h with mergedAt === snapshotAt (right edge) -> excluded
+  const bRight = makeReviewerBench(t, { deliveries: [makeBenchDelivery({ mergedAt: REVIEWER_SNAP })] })
+  const rRight = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bRight.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--range', '24h', '--out', bRight.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rRight.status, 0, rRight.stderr)
+  assert.equal(JSON.parse(rRight.stdout).totalMerged, 0)
+
+  // Preset --range 24h with mergedAt = 2025-01-01 -> excluded
+  const bOld = makeReviewerBench(t, { deliveries: [makeBenchDelivery({ mergedAt: '2025-01-01T00:00:00Z' })] })
+  const rOld = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bOld.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--range', '24h', '--out', bOld.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rOld.status, 0, rOld.stderr)
+  assert.equal(JSON.parse(rOld.stdout).totalMerged, 0)
+
+  // Sliding window empty deliveries + 2024 unlinked wrong_env P0 -> exit 0
+  const b2024 = makeReviewerBench(t, {
+    events: [{ eventId: 'ev_2024', ts: '2024-06-01T00:00:00Z', kind: 'wrong_env', severity: 'P0', detail: 'old incident' }]
+  })
+  const r2024 = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', b2024.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b2024.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(r2024.status, 0, r2024.stderr)
+  assert.equal(JSON.parse(r2024.stdout).majorEvents.length, 0)
+
+  // Missing-timestamp unlinked wrong_env P0 -> exit 0 + blind spot
+  const bNoTs = makeReviewerBench(t, {
+    events: [{ eventId: 'ev_nots', kind: 'wrong_env', severity: 'P0', detail: 'undated incident' }]
+  })
+  const rNoTs = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bNoTs.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bNoTs.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rNoTs.status, 0, rNoTs.stderr)
+  const jNoTs = JSON.parse(rNoTs.stdout)
+  assert.ok(jNoTs.confidence.blindSpots.includes('events_missing_timestamp:1'))
+
+  // Control: in-window wrong_env P0 -> exit 2
+  const bInWin = makeReviewerBench(t, {
+    events: [{ eventId: 'ev_now', ts: '2026-12-31T22:00:00Z', kind: 'wrong_env', severity: 'P0', detail: 'active incident' }]
+  })
+  const rInWin = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bInWin.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bInWin.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rInWin.status, 2, rInWin.stderr)
+
+  // Pre-window traceable merge_gate linked to in-window delivery stays in mergeGateHistory;
+  // pre-window wrong_env linked to in-window delivery stays as evidence without firing new alert.
+  const bTrace = makeReviewerBench(t, {
+    deliveries: [makeBenchDelivery({ mergeGate: null })],
+    events: [
+      { eventId: 'mg_pre', ts: '2026-12-30T23:55:00Z', kind: 'merge_gate', mode: 'single', repo: 'org/alpha', prNumber: 1, outcome: 'pass', result: 'pass', treeSha: A40 },
+      { eventId: 'p0_pre', ts: '2026-12-30T23:50:00Z', kind: 'wrong_env', severity: 'P0', repo: 'org/alpha', prNumber: 1, detail: 'pre-window issue' }
+    ]
+  })
+  const rTrace = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bTrace.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bTrace.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rTrace.status, 0, rTrace.stderr)
+  const jTrace = JSON.parse(rTrace.stdout)
+  assert.equal(jTrace.deliveries[0].mergeGateHistory.length, 1)
+  assert.equal(jTrace.majorEvents[0].windowRelation, 'pre_window_traced')
+})
+
+test('R9 & R14: isolates single-project scope, preserves same-SHA fork deliveries, and prioritizes mainline over unmerged HEAD', t => {
+  const dirBeta = mkdtempSync(join(tmpdir(), 'jsk-r9-beta-'))
+  t.after(() => rmSync(dirBeta, { recursive: true, force: true }))
+  const bDual = makeReviewerBench(t, {
+    extraProjects: [{ id: 'p2', name: 'beta', repo: 'org/beta', path: dirBeta }],
+    sessions: [
+      { sessionId: 'sa', repo: 'org/alpha', endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'sb', repo: 'org/beta', endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'su', endedAt: '2026-12-31T21:00:00Z' }
+    ],
+    requests: [
+      { requestId: 'ra', sessionId: 'sa', repo: 'org/alpha', timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 1, outputTokens: 0 },
+      { requestId: 'rb', sessionId: 'sb', repo: 'org/beta', timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 1000, outputTokens: 0 }
+    ],
+    deliveries: [
+      makeBenchDelivery({ repo: 'org/alpha', prNumber: 1, mergeCommitSha: C40, sessionIds: ['sa'] }),
+      makeBenchDelivery({ repo: 'org/beta', prNumber: 1, mergeCommitSha: D40, sessionIds: ['sb'] })
+    ]
+  })
+  const rAlpha = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bDual.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bDual.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rAlpha.status, 0, rAlpha.stderr)
+  const jAlpha = JSON.parse(rAlpha.stdout)
+  assert.equal(jAlpha.totalMerged, 1)
+  assert.deepEqual(jAlpha.deliveries.map(d => d.key), ['org/alpha#1'])
+  assert.equal(jAlpha.windowResources.tokens.addedTokens, 1)
+
+  const rAll = spawnSync(process.execPath, [
+    script, '--projects', 'all', '--bundle', bDual.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bDual.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rAll.status, 0, rAll.stderr)
+  const jAll = JSON.parse(rAll.stdout)
+  assert.equal(jAll.totalMerged, 2)
+  assert.equal(jAll.windowResources.tokens.addedTokens, 1001)
+  assert.equal(jAll.attributionSummary.unboundSessions, 3)
+
+  // Fork with IDENTICAL mergeCommitSha -> MUST stay 2 separate deliveries!
+  const bFork = makeReviewerBench(t, {
+    deliveries: [
+      makeBenchDelivery({ repo: 'org/alpha', prNumber: 1, mergeCommitSha: C40 }),
+      makeBenchDelivery({ repo: 'fork/alpha', prNumber: 1, mergeCommitSha: C40 })
+    ]
+  })
+  const rFork = spawnSync(process.execPath, [
+    script, '--projects', 'all', '--bundle', bFork.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bFork.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rFork.status, 0, rFork.stderr)
+  const jFork = JSON.parse(rFork.stdout)
+  assert.equal(jFork.totalMerged, 2)
+  assert.deepEqual(jFork.deliveries.map(d => d.key).sort(), ['fork/alpha#1', 'org/alpha#1'])
+
+  // R14: mainline ref prioritized over unmerged feature-branch HEAD
+  const gitDir = mkdtempSync(join(tmpdir(), 'jsk-r14-'))
+  t.after(() => rmSync(gitDir, { recursive: true, force: true }))
+  const g = args => execFileSync('git', args, { cwd: gitDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  g(['init', '-b', 'main'])
+  g(['config', 'user.email', 'test@example.com'])
+  g(['config', 'user.name', 'Test User'])
+  g(['remote', 'add', 'origin', 'https://github.com/org/alpha.git'])
+  writeFileSync(join(gitDir, 'f.txt'), 'main\n')
+  g(['add', 'f.txt'])
+  g(['commit', '-m', 'feat: main delivery (#1)'])
+  const mainSha = g(['rev-parse', 'HEAD'])
+  g(['checkout', '-b', 'feat-unmerged'])
+  writeFileSync(join(gitDir, 'f.txt'), 'branch-1\n')
+  g(['commit', '-am', 'feat: draft hijack (#1)'])
+  writeFileSync(join(gitDir, 'f.txt'), 'branch-99\n')
+  g(['commit', '-am', 'feat: unmerged draft (#99)'])
+  const disc = discoverGitDeliveries([gitDir])
+  assert.equal(disc.deliveries.length, 1)
+  assert.equal(disc.deliveries[0].key, 'org/alpha#1')
+  assert.equal(disc.deliveries[0].mergeCommitSha, mainSha)
+})
+
+test('R10: CLI serializes canonical effectiveSelectedIds for short PR, full key, --run, and worktree alias', t => {
+  const b = makeReviewerBench(t, {
+    deliveries: [makeBenchDelivery({ sessionIds: ['s1'], runIds: ['run_1'], worktrees: ['/wt/wt-a'] })],
+    sessions: [{ sessionId: 's1', runId: 'run_1', cwd: '/wt/wt-a', endedAt: '2026-12-31T21:00:00Z' }],
+    runs: [{ runId: 'run_1', endedAt: '2026-12-31T21:00:00Z', sessionIds: ['s1'], workspacePaths: ['/wt/wt-a'] }],
+    runRetros: { run_1: { subject: { id: 'run_1', endedAt: '2026-12-31T21:00:00Z', workspacePaths: ['/wt/wt-a'] }, facts: {} } }
+  })
+  const cases = [
+    { args: ['--project', 'alpha', '--scope-kind', 'pr', '--select', '1', '--html'], expectIds: ['org/alpha#1'], expectKind: 'pr' },
+    { args: ['--project', 'alpha', '--scope-kind', 'pr', '--select', 'org/alpha#1', '--html'], expectIds: ['org/alpha#1'], expectKind: 'pr' },
+    { args: ['--run', 'run_1', '--html'], expectIds: ['run_1'], expectKind: 'flow' },
+    { args: ['--project', 'alpha', '--scope-kind', 'worktree', '--select', 'wt-a', '--html'], expectIds: ['org/alpha::/wt/wt-a'], expectKind: 'worktree' }
+  ]
+  for (const c of cases) {
+    const res = spawnSync(process.execPath, [
+      script, '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--json', ...c.args
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const j = JSON.parse(res.stdout)
+    assert.deepEqual(j.initialSelection.selectedIds, c.expectIds)
+    assert.equal(j.initialSelection.scopeKind, c.expectKind)
+    assert.equal(j.commonCount, 1)
+    assert.equal(j.score, 100)
+    const html = readFileSync(j.paths.html, 'utf8')
+    const embedded = JSON.parse(html.match(/<script type="application\/json" id="retro-data">([\s\S]*?)<\/script>/)[1])
+    assert.deepEqual(embedded.factSet.initialSelection.selectedIds, c.expectIds)
+    assert.deepEqual(embedded.factSet.initialScope.selectedIds, c.expectIds)
+  }
+})
+
+test('R11: repo_lock never increments knownSessionCount; only runtime_loaded/sessionLoadedHash proves session load', t => {
+  const bLock = makeReviewerBench(t, {
+    sessions: [{ sessionId: 's1', endedAt: '2026-12-31T21:00:00Z' }],
+    events: [{ eventId: 'bind1', ts: '2026-12-31T21:00:00Z', kind: 'bind', sessionId: 's1', skillHash: 'abcd', skillVersionSource: 'repo_lock' }]
+  })
+  const rLock = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bLock.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bLock.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rLock.status, 0, rLock.stderr)
+  const jLock = JSON.parse(rLock.stdout)
+  assert.equal(jLock.versionEvidence.knownSessionCount, 0)
+  assert.equal(jLock.versionEvidence.unknownSessionCount, 1)
+  assert.equal(jLock.versionEvidence.repoTimeLock.primaryHash, 'abcd')
+
+  const bRuntime = makeReviewerBench(t, {
+    sessions: [{ sessionId: 's1', endedAt: '2026-12-31T21:00:00Z' }],
+    events: [{ eventId: 'bind2', ts: '2026-12-31T21:00:00Z', kind: 'bind', sessionId: 's1', sessionLoadedHash: 'ef01', skillVersionSource: 'runtime_loaded' }]
+  })
+  const rRuntime = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bRuntime.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bRuntime.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rRuntime.status, 0, rRuntime.stderr)
+  const jRuntime = JSON.parse(rRuntime.stdout)
+  assert.equal(jRuntime.versionEvidence.knownSessionCount, 1)
+  assert.equal(jRuntime.versionEvidence.unknownSessionCount, 0)
+  assert.equal(jRuntime.versionEvidence.sessionLoadedHashes.ef01.count, 1)
+})
+
+test('R12: empty dir, {}, and corrupt JSON bundles exit 1; explicit empty containers exit 0; partial corrupt file records source error', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r12-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const emptyDir = join(dir, 'empty')
+  mkdirSync(emptyDir)
+  const emptyObj = join(dir, 'empty.json')
+  writeFileSync(emptyObj, '{}')
+  const badJson = join(dir, 'bad.json')
+  writeFileSync(badJson, '{bad')
+  const validEmptyReqs = join(dir, 'reqs.json')
+  writeFileSync(validEmptyReqs, JSON.stringify({ requests: [] }))
+  const validLegacy = join(dir, 'legacy.json')
+  writeFileSync(validLegacy, JSON.stringify({ runRetros: {} }))
+  const partialDir = join(dir, 'partial')
+  mkdirSync(partialDir)
+  writeFileSync(join(partialDir, 'requests.json'), '[]')
+  writeFileSync(join(partialDir, 'events.json'), '{broken')
+
+  for (const target of [emptyDir, emptyObj, badJson]) {
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'demo', '--bundle', target, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 1, `expected exit 1 for ${target}`)
+    assert.match(res.stderr, /all_required_sources_failed/)
+  }
+  for (const target of [validEmptyReqs, validLegacy]) {
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'demo', '--bundle', target, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+  }
+  const partRes = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', partialDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(partRes.status, 0, partRes.stderr)
+  assert.ok(JSON.parse(partRes.stdout).coverage.sourceErrors.includes('bundle_corrupt:events.json'))
+})
+
+test('R13: CLI JSON and Markdown retain originalBlockers, newRegressions, reviewRounds, postReviewDelta, reworkChains, and partialMetrics', t => {
+  const b = makeReviewerBench(t, {
+    deliveries: [makeBenchDelivery({
+      review: {
+        firstVerdict: 'REQUEST_CHANGES',
+        secondVerdict: 'APPROVE',
+        reviewTreeSha: A40,
+        lastReviewReceipt: 'verified',
+        originalBlockers: [
+          { id: 'R1', counterexampleId: 'ce-1', entry: 'src/a.mjs:10', condition: 'empty input crash', status: 'closed', verificationReceipt: 'verified-r2' },
+          { id: 'R2', counterexampleId: 'ce-2', entry: 'src/b.mjs:22', condition: 'stale cache hit', status: 'open', verificationReceipt: 'pending' }
+        ],
+        newRegressions: [
+          { id: 'N1', counterexampleId: 'nr-1', entry: 'src/c.mjs:5', condition: 'timeout regression', status: 'new_regression', verificationReceipt: 'open' }
+        ],
+        reviewRounds: [
+          { round: 1, verdict: 'REQUEST_CHANGES', candidateSha: B40, candidateTreeSha: B40, receipt: 'rev-1', newRegressionIds: ['N1'] },
+          { round: 2, verdict: 'APPROVE', candidateSha: C40, candidateTreeSha: A40, receipt: 'rev-2', closedBlockerIds: ['R1'] }
+        ],
+        postReviewDelta: { kind: 'mechanical_sync', filesChanged: 1, insertions: 2, deletions: 1, verifier: 'codex-r2', receipt: 'delta-ok', exception: 'rebase_only', summary: 'rebased onto main' }
+      },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 }, rework: { addedTokens: 50, proxyMs: 500 }, hasRework: true },
+      reworkChains: [
+        { kind: 'independent_fixer', role: 'fixer', sessionId: 'sess-fix-1', dispatchId: 'd-1', status: 'closed', receipt: 'fix-ok', successor: 'sess-fix-2' }
+      ]
+    })]
+  })
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--report', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const j = JSON.parse(res.stdout)
+  const d = j.deliveries[0]
+  assert.equal(d.originalBlockers.length, 2)
+  assert.equal(d.originalBlockers[0].entry, 'src/a.mjs:10')
+  assert.equal(d.originalBlockers[1].status, 'open')
+  assert.equal(d.newRegressions.length, 1)
+  assert.equal(d.reviewRounds.length, 2)
+  assert.equal(d.postReviewDelta.verifier, 'codex-r2')
+  assert.equal(d.reworkChains[0].kind, 'independent_fixer')
+  const md = readFileSync(j.paths.report, 'utf8')
+  assert.match(md, /\[原反例 R1\] closed/)
+  assert.match(md, /\[原反例 R2\] open/)
+  assert.match(md, /\[新增回归 N1\] new_regression/)
+  assert.match(md, /核销者：codex-r2/)
+  assert.match(md, /\[返修链 independent_fixer\]/)
 })

@@ -729,3 +729,141 @@ test('pre-review P1 #3/#4 & P2/P3 UI polish: active session counts, adaptive PR 
   assert.match(mixedRubric, /会话归属冲突 7 个/)
   assert.match(mixedRubric, /采集来源错误 2 项/)
 })
+
+test('R10/R11/R13 HTML drill-down: canonical initialSelection, repo_lock vs runtime_loaded scoping, blocker/regression separation, dim per-delivery drill-down, and partialMetrics when commonCount===0', t => {
+  // R10: CLI --scope-kind pr --select 1 --html matches CLI on initial open, cancel, and reset
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r10-html-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const bundleFile = join(dir, 'b.json')
+  writeFileSync(bundleFile, JSON.stringify({
+    catalog: { projects: [{ id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir }], workspaces: [] },
+    runs: { runs: [] },
+    sessions: { items: [{ sessionId: 's1', endedAt: '2026-12-31T21:00:00Z' }] },
+    requests: [],
+    deliveries: [{
+      repo: 'org/alpha',
+      prNumber: 1,
+      title: 'Drilldown PR',
+      mergedAt: '2026-12-31T21:00:00Z',
+      mergeTreeSha: TREE_1,
+      mergeCommitSha: SHA_A,
+      sessionIds: ['s1'],
+      review: {
+        firstVerdict: 'REQUEST_CHANGES',
+        secondVerdict: 'APPROVE',
+        reviewTreeSha: TREE_1,
+        lastReviewReceipt: 'verified',
+        originalBlockers: [
+          { id: 'R1', counterexampleId: 'ce-1', entry: 'src/a.mjs:10', condition: 'empty input crash', status: 'closed', verificationReceipt: 'verified-r2' },
+          { id: 'R2', counterexampleId: 'ce-2', entry: 'src/b.mjs:22', condition: 'stale cache hit', status: 'open', verificationReceipt: 'pending' }
+        ],
+        newRegressions: [
+          { id: 'N1', counterexampleId: 'nr-1', entry: 'src/c.mjs:5', condition: 'timeout regression', status: 'new_regression', verificationReceipt: 'open' }
+        ],
+        reviewRounds: [
+          { round: 1, verdict: 'REQUEST_CHANGES', candidateSha: SHA_B, candidateTreeSha: TREE_2, receipt: 'rev-1', newRegressionIds: ['N1'] },
+          { round: 2, verdict: 'APPROVE', candidateSha: SHA_A, candidateTreeSha: TREE_1, receipt: 'rev-2', closedBlockerIds: ['R1'] }
+        ],
+        postReviewDelta: { kind: 'mechanical_sync', filesChanged: 1, insertions: 2, deletions: 1, verifier: 'codex-r2', receipt: 'delta-ok', exception: 'rebase_only', summary: 'rebased onto main' }
+      },
+      mergeGate: { status: 'pass', passTreeSha: TREE_1 },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 }, rework: { addedTokens: 50, proxyMs: 500 }, hasRework: true },
+      owner: { reviewed: true, rounds: [] },
+      chain: { status: 'continuous' },
+      reworkChains: [
+        { kind: 'independent_fixer', role: 'fixer', sessionId: 'sess-fix-1', dispatchId: 'd-1', status: 'closed', receipt: 'fix-ok', successor: 'sess-fix-2' }
+      ]
+    }],
+    events: [
+      { eventId: 'bind_lock', ts: '2026-12-31T20:00:00Z', kind: 'bind', sessionId: 's1', skillHash: 'abcd', skillVersionSource: 'repo_lock' }
+    ],
+    runRetros: {}
+  }))
+
+  const cli = spawnSync(process.execPath, [
+    evalScript, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', '2027-01-01T00:00:00Z',
+    '--since-hours', '24', '--until-hours', '0', '--scope-kind', 'pr', '--select', '1',
+    '--out', dir, '--no-gh', '--no-ledger', '--html', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(cli.status, 0, cli.stderr)
+  const cliJson = JSON.parse(cli.stdout)
+  const html = readFileSync(cliJson.paths.html, 'utf8')
+  const h = createDomHarness(html)
+
+  // Initial open matches CLI 1/1 and score
+  assert.match(h.elements.get('content').innerHTML, /共同样本 1\/1/)
+  assert.match(h.elements.get('content').innerHTML, new RegExp(String(cliJson.score)))
+
+  // Open scope modal and click cancel -> unchanged
+  h.clickAction('openScope')
+  h.clickAction('closeModal')
+  assert.match(h.elements.get('content').innerHTML, /共同样本 1\/1/)
+
+  // Reset scope -> still 1/1 and matches CLI
+  h.clickAction('resetScope')
+  assert.match(h.elements.get('content').innerHTML, /共同样本 1\/1/)
+
+  // R11: AgentKit tab shows repo_lock separately and knownSessionCount=0 / unknownSessionCount=1
+  h.clickAction('tab', 3)
+  const akHtml = h.elements.get('content').innerHTML
+  assert.match(akHtml, /<b>0 \/ 1<\/b>/)
+  assert.match(akHtml, /abcd/)
+
+  // R13: Dim drill-down shows M02 + clickable per-delivery row
+  h.clickAction('tab', 0)
+  h.clickAction('dimDetail', 'firstPassQuality')
+  const dimHtml = h.elements.get('modal').innerHTML
+  assert.match(dimHtml, /M02/)
+  assert.match(dimHtml, /org\/alpha#1/)
+  assert.match(dimHtml, /1\/2/)
+
+  // R13: Delivery detail modal displays ALL 5 sections separately (originalBlockers !== newRegressions)
+  h.clickAction('deliveryDetail', 'org/alpha#1')
+  const dlgHtml = h.elements.get('modal').innerHTML
+  assert.match(dlgHtml, /data-section="originalBlockers"[\s\S]*src\/a\.mjs:10[\s\S]*verified-r2[\s\S]*src\/b\.mjs:22[\s\S]*open/)
+  assert.match(dlgHtml, /data-section="newRegressions"[\s\S]*src\/c\.mjs:5[\s\S]*timeout regression/)
+  assert.match(dlgHtml, /data-section="reviewRounds"[\s\S]*R1 · REQUEST_CHANGES[\s\S]*R2 · APPROVE/)
+  assert.match(dlgHtml, /data-section="postReviewDelta"[\s\S]*codex-r2[\s\S]*rebase_only[\s\S]*rebased onto main/)
+  assert.match(dlgHtml, /data-section="reworkChains"[\s\S]*independent_fixer[\s\S]*sess-fix-1[\s\S]*sess-fix-2/)
+
+  // R13: missing M05 -> commonCount===0 (needs_evidence) MUST still render verifiable partialMetrics!
+  const partialEv = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [{ sessionId: 's1', endedAt: '2026-12-31T21:00:00Z' }] },
+      requests: [],
+      deliveries: [{
+        repo: 'org/alpha',
+        prNumber: 7,
+        mergedAt: '2026-12-31T21:00:00Z',
+        mergeTreeSha: TREE_1,
+        review: { firstVerdict: 'APPROVE', reviewTreeSha: TREE_1, lastReviewReceipt: 'verified' },
+        mergeGate: { status: 'timeout' },
+        effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false },
+        owner: { reviewed: true, rounds: [] },
+        chain: { status: 'continuous' }
+      }],
+      events: [
+        { eventId: 'bind_rt', ts: '2026-12-31T20:00:00Z', kind: 'bind', sessionId: 's1', sessionLoadedHash: 'ef01', skillVersionSource: 'runtime_loaded' }
+      ],
+      runRetros: {}
+    },
+    target: { project: 'alpha', windowStart: '2026-12-31T00:00:00Z', windowEnd: '2027-01-01T00:00:00Z' },
+    windowBounds: { strictFilter: true, startMs: Date.parse('2026-12-31T00:00:00Z'), endMs: Date.parse('2027-01-01T00:00:00Z') },
+    snapshotAt: '2027-01-01T00:00:00Z',
+    includeFactSet: true
+  })
+  assert.equal(partialEv.commonCount, 0)
+  assert.equal(partialEv.status, 'needs_evidence')
+  const ph = createDomHarness(renderHtmlReport(partialEv))
+  assert.match(ph.elements.get('content').innerHTML, /可核分项（partialMetrics/)
+  assert.match(ph.elements.get('content').innerHTML, /M01/)
+  ph.clickAction('tab', 4)
+  const pRubric = ph.elements.get('content').innerHTML
+  assert.match(pRubric, /共同样本为 0（待补证）/)
+  assert.match(pRubric, /可核·未合总分/)
+  ph.clickAction('tab', 3)
+  assert.match(ph.elements.get('content').innerHTML, /<b>1 \/ 0<\/b>/)
+  assert.match(ph.elements.get('content').innerHTML, /ef01/)
+})

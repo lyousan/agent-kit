@@ -11,14 +11,18 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -127,25 +131,109 @@ function readJsonSafe(file) {
   }
 }
 
-function readRawJsonl(file) {
-  if (!existsSync(file)) return []
-  const out = []
+const LEDGER_LOCK_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSyncMs(ms) {
+  if (ms > 0) Atomics.wait(LEDGER_LOCK_SLEEP_ARR, 0, 0, ms)
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
   try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const obj = JSON.parse(line)
-        if (obj && typeof obj === 'object') out.push({ raw: line, obj })
-      } catch {
-        out.push({ raw: line, obj: null })
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function withFileLockSync(lockPath, fn, { timeoutMs = 15_000, staleMs = 30_000 } = {}) {
+  const resolvedLock = resolve(lockPath)
+  mkdirSync(dirname(resolvedLock), { recursive: true })
+  const token = randomBytes(12).toString('hex')
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let fd = null
+    try {
+      fd = openSync(resolvedLock, 'wx', 0o600)
+      const payload = JSON.stringify({ pid: process.pid, token, ts: Date.now() })
+      writeSync(fd, payload, null, 'utf8')
+      closeSync(fd)
+      fd = null
+    } catch (err) {
+      if (fd !== null) {
+        try { closeSync(fd) } catch {}
       }
+      if (err?.code !== 'EEXIST') throw err
+      // Reclaim stale lock (dead PID or older than staleMs).
+      try {
+        const st = statSync(resolvedLock)
+        let parsed = null
+        try {
+          parsed = JSON.parse(readFileSync(resolvedLock, 'utf8'))
+        } catch {}
+        const refTs = Number.isFinite(parsed?.ts) ? parsed.ts : st.mtimeMs
+        const ageMs = Date.now() - refTs
+        const deadPid = Number.isInteger(parsed?.pid) && !isPidAlive(parsed.pid)
+        if (deadPid || ageMs > staleMs) {
+          try { unlinkSync(resolvedLock) } catch {}
+          continue
+        }
+      } catch (statErr) {
+        if (statErr?.code === 'ENOENT') continue
+      }
+      sleepSyncMs(5 + Math.floor(Math.random() * 25))
+      continue
     }
-  } catch {}
+    try {
+      return fn()
+    } finally {
+      try {
+        const cur = JSON.parse(readFileSync(resolvedLock, 'utf8'))
+        if (cur?.token === token) unlinkSync(resolvedLock)
+      } catch {}
+    }
+  }
+  throw new Error(`获取账本锁超时: ${resolvedLock}`)
+}
+
+function readRawJsonl(file, { strict = false } = {}) {
+  let content
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch (err) {
+    if (err?.code === 'ENOENT') return []
+    throw err
+  }
+  const out = []
+  const lines = content.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line.trim()) continue
+    let obj
+    try {
+      obj = JSON.parse(line)
+    } catch (err) {
+      if (strict) {
+        throw new Error(`JSONL 文件损坏，第 ${i + 1} 行无法解析 (${file}): ${err?.message || 'invalid JSON'}`)
+      }
+      out.push({ raw: line, obj: null })
+      continue
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      if (strict) {
+        throw new Error(`JSONL 文件损坏，第 ${i + 1} 行不是有效 JSON 对象 (${file})`)
+      }
+      out.push({ raw: line, obj: null })
+      continue
+    }
+    out.push({ raw: line, obj })
+  }
   return out
 }
 
-function readJsonlLines(file) {
-  return readRawJsonl(file).map(r => r.obj).filter(Boolean)
+function readJsonlLines(file, opts) {
+  return readRawJsonl(file, opts).map(r => r.obj).filter(Boolean)
 }
 
 export function writeFileAtomic(filePath, content) {
@@ -260,7 +348,7 @@ export function resolveTimeWindow({ rangeArg, sinceHoursArg, untilHoursArg, isRu
     endMs,
     startIso: startMs !== null ? new Date(startMs).toISOString() : null,
     endIso: new Date(endMs).toISOString(),
-    strictFilter: false
+    strictFilter: startMs !== null || endMs !== null
   }
 }
 
@@ -677,34 +765,35 @@ export function discoverGitDeliveries(repoRoots, { sinceMs = null, untilMs = nul
   const roots = [...new Set((repoRoots || []).filter(p => p && existsSync(p)).map(p => resolve(p)))]
   const deliveries = []
   const seenKeys = new Set()
-  const seenShas = new Set()
+  const seenRepoShas = new Set()
   const sourceErrors = []
   const reposChecked = []
 
   const resolveRefsForRoot = root => {
-    const candidateRefs = ['HEAD']
+    const mainlineCandidates = []
     const symOriginHead = runCmd('git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd: root, timeout: 2000 })
     if (symOriginHead.ok && symOriginHead.stdout.trim()) {
-      candidateRefs.push(symOriginHead.stdout.trim())
+      mainlineCandidates.push(symOriginHead.stdout.trim())
     }
-    for (const fallbackRef of ['refs/remotes/origin/main', 'refs/remotes/origin/master']) {
+    for (const fallbackRef of ['refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master']) {
       const check = runCmd('git', ['rev-parse', '--verify', '--quiet', fallbackRef], { cwd: root, timeout: 2000 })
-      if (check.ok && check.stdout.trim()) candidateRefs.push(fallbackRef)
+      if (check.ok && check.stdout.trim()) mainlineCandidates.push(fallbackRef)
     }
     const seenTipShas = new Set()
     const refs = []
-    for (const ref of candidateRefs) {
+    for (const ref of mainlineCandidates) {
       const tip = runCmd('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: root, timeout: 2000 })
-      if (!tip.ok || !tip.stdout.trim()) {
-        if (ref === 'HEAD') refs.push(ref)
-        continue
-      }
+      if (!tip.ok || !tip.stdout.trim()) continue
       const tipSha = normSha40(tip.stdout) || tip.stdout.trim()
       if (seenTipShas.has(tipSha)) continue
       seenTipShas.add(tipSha)
       refs.push(ref)
     }
-    return refs.length ? refs : ['HEAD']
+    // Only fall back to HEAD when no known mainline ref exists (prevents unmerged feature-branch HEAD from hijacking mainline PR keys).
+    if (!refs.length) {
+      return ['HEAD']
+    }
+    return refs
   }
 
   for (const root of roots) {
@@ -735,8 +824,9 @@ export function discoverGitDeliveries(repoRoots, { sinceMs = null, untilMs = nul
         const prNumber = parsePrNumberFromSubject(subject)
         if (!prNumber) continue
         const key = `${repo}#${prNumber}`
-        if (seenShas.has(mergeCommitSha) || seenKeys.has(key)) continue
-        seenShas.add(mergeCommitSha)
+        const repoShaKey = `${repo}::${mergeCommitSha}`
+        if (seenRepoShas.has(repoShaKey) || seenKeys.has(key)) continue
+        seenRepoShas.add(repoShaKey)
         seenKeys.add(key)
         const parents = String(parentsRaw || '').trim().split(/\s+/).filter(Boolean)
         const mergeTreeSha = resolveGitTreeSha(root, mergeCommitSha)
@@ -1236,35 +1326,101 @@ function fetchGhPrSummaryMulti(repoRoots, opts = {}) {
   }
 }
 
+const BUNDLE_ARRAY_KEYS = new Set(['requests', 'deliveries', 'events', 'majorEvents'])
+const BUNDLE_OBJECT_KEYS = new Set(['runRetros', 'catalog', 'scopeRetro', 'annotations', 'versionEvidence'])
+const BUNDLE_FLEX_OBJECT_KEYS = new Set(['runs', 'sessions'])
+
+function isValidBundleContainer(key, val) {
+  if (BUNDLE_ARRAY_KEYS.has(key)) return Array.isArray(val)
+  if (BUNDLE_OBJECT_KEYS.has(key)) return Boolean(val && typeof val === 'object' && !Array.isArray(val))
+  if (BUNDLE_FLEX_OBJECT_KEYS.has(key)) return Boolean(val && typeof val === 'object')
+  return false
+}
+
+function readJsonStrict(file) {
+  const parsed = JSON.parse(readFileSync(file, 'utf8'))
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error(`JSON 内容不是对象或数组: ${file}`)
+  }
+  return parsed
+}
+
 function loadBundle(bundlePath) {
   const full = resolve(bundlePath)
   if (!existsSync(full)) throw new Error(`bundle 路径不存在: ${full}`)
-  const isDir = !full.endsWith('.json')
+  const isDir = statSync(full).isDirectory()
   if (!isDir) {
-    const data = readJsonSafe(full)
-    if (!data || typeof data !== 'object') throw new Error(`bundle JSON 解析失败: ${full}`)
+    let data
+    try {
+      data = readJsonStrict(full)
+    } catch (err) {
+      throw new Error(`all_required_sources_failed: bundle JSON 解析失败 (${full}): ${err?.message || err}`)
+    }
+    if (Array.isArray(data)) {
+      throw new Error(`all_required_sources_failed: bundle JSON 须为对象 (${full})`)
+    }
+    const validKeys = Object.keys(data).filter(k => isValidBundleContainer(k, data[k]))
+    if (validKeys.length === 0) {
+      throw new Error(`all_required_sources_failed: bundle JSON 不包含任何有效数据源 (${full})`)
+    }
     return data
   }
+
+  let validSourceCount = 0
+  const bundleErrors = []
   const runRetros = {}
   const runsDir = join(full, 'run-retros')
-  if (existsSync(runsDir)) {
+  if (existsSync(runsDir) && statSync(runsDir).isDirectory()) {
     for (const f of readdirSync(runsDir)) {
       if (!f.endsWith('.json')) continue
-      const parsed = readJsonSafe(join(runsDir, f))
-      if (parsed) runRetros[parsed.subject?.id || f.replace(/\.json$/, '')] = parsed
+      const fPath = join(runsDir, f)
+      try {
+        const parsed = readJsonStrict(fPath)
+        if (!Array.isArray(parsed)) {
+          runRetros[parsed.subject?.id || f.replace(/\.json$/, '')] = parsed
+          validSourceCount++
+        } else {
+          bundleErrors.push(`bundle_invalid:run-retros/${f}`)
+        }
+      } catch {
+        bundleErrors.push(`bundle_corrupt:run-retros/${f}`)
+      }
     }
   }
-  return {
-    catalog: readJsonSafe(join(full, 'catalog.json')),
-    runs: readJsonSafe(join(full, 'runs.json')),
-    sessions: readJsonSafe(join(full, 'sessions.json')),
-    scopeRetro: readJsonSafe(join(full, 'scope-retro.json')),
-    requests: readJsonSafe(join(full, 'requests.json')),
-    deliveries: readJsonSafe(join(full, 'deliveries.json')),
-    events: readJsonSafe(join(full, 'events.json')),
-    annotations: readJsonSafe(join(full, 'annotations.json')),
+  const readDirEntry = (key, filename) => {
+    const fPath = join(full, filename)
+    if (!existsSync(fPath)) return null
+    try {
+      const parsed = readJsonStrict(fPath)
+      if (!isValidBundleContainer(key, parsed)) {
+        bundleErrors.push(`bundle_invalid:${filename}`)
+        return null
+      }
+      validSourceCount++
+      return parsed
+    } catch {
+      bundleErrors.push(`bundle_corrupt:${filename}`)
+      return null
+    }
+  }
+  const loaded = {
+    catalog: readDirEntry('catalog', 'catalog.json'),
+    runs: readDirEntry('runs', 'runs.json'),
+    sessions: readDirEntry('sessions', 'sessions.json'),
+    scopeRetro: readDirEntry('scopeRetro', 'scope-retro.json'),
+    requests: readDirEntry('requests', 'requests.json'),
+    deliveries: readDirEntry('deliveries', 'deliveries.json'),
+    events: readDirEntry('events', 'events.json'),
+    annotations: readDirEntry('annotations', 'annotations.json'),
     runRetros
   }
+  if (validSourceCount === 0) {
+    throw new Error(`all_required_sources_failed: bundle 目录无任何有效数据源 (${full})${bundleErrors.length ? ` [${bundleErrors.join('; ')}]` : ''}`)
+  }
+  if (bundleErrors.length) {
+    Object.defineProperty(loaded, '_sourceErrors', { value: bundleErrors, enumerable: false })
+  }
+  return loaded
 }
 
 function resolveProjectMeta(catalog, { projectArg, worktreeArg }) {
@@ -1272,7 +1428,7 @@ function resolveProjectMeta(catalog, { projectArg, worktreeArg }) {
   const workspaces = Array.isArray(catalog?.workspaces) ? catalog.workspaces : []
 
   if (projectArg) {
-    const hit = projects.find(p => p.id === projectArg || p.name === projectArg || (p.path && basename(p.path) === projectArg))
+    const hit = projects.find(p => p.id === projectArg || p.name === projectArg || p.repo === projectArg || (p.path && basename(p.path) === projectArg))
     if (hit) return hit
   }
   if (worktreeArg) {
@@ -1940,6 +2096,7 @@ function mergeAnnotations(bundleAnnotations, cliAnnotations) {
             chain: norm.data.chain || prev.chain,
             owner: norm.data.owner || prev.owner,
             effort: norm.data.effort ? { ...(prev.effort || {}), ...norm.data.effort } : prev.effort,
+            reworkChains: Array.isArray(norm.data.reworkChains) ? norm.data.reworkChains : prev.reworkChains,
             taskRoleBySession: { ...(prev.taskRoleBySession || {}), ...(norm.data.taskRoleBySession || {}) },
             phases: Array.isArray(norm.data.phases) ? norm.data.phases : prev.phases,
             evidenceRefs: [...new Set([...(prev.evidenceRefs || []), ...(norm.data.evidenceRefs || [])])]
@@ -1962,6 +2119,29 @@ function deliveryKeyOf(d) {
   if (repo && pr !== undefined && pr !== null) return `${repo}#${pr}`
   if (typeof d?.key === 'string' && d.key.trim()) return d.key.trim()
   return `unknown#${pr ?? 'unknown'}`
+}
+
+const SKILL_SOURCE_RANK = { runtime_loaded: 4, annotation_loaded: 3, repo_lock: 2, unknown: 1 }
+
+function pickStrongerSkillSource(a, b) {
+  const sa = typeof a === 'string' ? a.trim().toLowerCase() : ''
+  const sb = typeof b === 'string' ? b.trim().toLowerCase() : ''
+  const ra = SKILL_SOURCE_RANK[sa] || 0
+  const rb = SKILL_SOURCE_RANK[sb] || 0
+  if (rb > ra) return sb
+  if (ra > 0) return sa
+  return sb || sa || null
+}
+
+function resolveProvenLoadedHash(rec) {
+  if (!rec || typeof rec !== 'object') return null
+  const src = typeof rec.skillVersionSource === 'string' ? rec.skillVersionSource.trim().toLowerCase() : ''
+  const explicitLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null
+  const skillHash = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null
+  if (src === 'repo_lock') return null
+  if (src === 'runtime_loaded' || src === 'annotation_loaded') return explicitLoaded || skillHash
+  if (explicitLoaded) return explicitLoaded
+  return null
 }
 
 function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = null } = {}) {
@@ -1999,6 +2179,15 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
       MAJOR_RISK_KINDS.has(String(ev.kind || '').toLowerCase()) ||
       (mg && ['wrong_dir'].includes(mg.classification))
     )
+    const skillVersionSource = typeof ev.skillVersionSource === 'string' && ev.skillVersionSource.trim()
+      ? ev.skillVersionSource.trim().toLowerCase()
+      : null
+    const sessionLoadedHash = typeof ev.sessionLoadedHash === 'string' && ev.sessionLoadedHash.trim()
+      ? ev.sessionLoadedHash.trim()
+      : null
+    const skillsLockPath = typeof ev.skillsLockPath === 'string' && ev.skillsLockPath.trim()
+      ? ev.skillsLockPath.trim()
+      : null
 
     const record = {
       eventId,
@@ -2016,6 +2205,9 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
       deliveryKey,
       worktree: ev.worktree || null,
       skillHash: ev.skillHash || null,
+      sessionLoadedHash,
+      skillVersionSource,
+      skillsLockPath,
       action: ev.action || null,
       outcome: ev.outcome || mg?.classification || null,
       verdict,
@@ -2040,7 +2232,10 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
         detail: record.detail || prev.detail,
         severity: record.severity === 'P0' ? 'P0' : prev.severity,
         isMajorRisk: prev.isMajorRisk || record.isMajorRisk,
-        skillHash: record.skillHash || prev.skillHash,
+        skillHash: record.sessionLoadedHash ? (record.skillHash || prev.skillHash) : (prev.skillHash || record.skillHash),
+        sessionLoadedHash: record.sessionLoadedHash || prev.sessionLoadedHash || null,
+        skillVersionSource: pickStrongerSkillSource(prev.skillVersionSource, record.skillVersionSource),
+        skillsLockPath: prev.skillsLockPath || record.skillsLockPath || null,
         deliveryKey: record.deliveryKey || prev.deliveryKey,
         runId: record.runId || prev.runId,
         sessionId: record.sessionId || prev.sessionId,
@@ -2051,35 +2246,68 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
   return [...map.values()].sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0) || a.eventId.localeCompare(b.eventId))
 }
 
-function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, annotations, allSessionIds, agentKitEvents, localEvidence, sessionKeyToId }) {
+function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, annotations, targetSessionIds, allSessionIds, agentKitEvents, localEvidence, sessionKeyToId }) {
+  const activeSids = targetSessionIds || allSessionIds || new Set()
   const hashMap = new Map()
-  const addHash = (hash, sid, source) => {
-    if (!hash || typeof hash !== 'string') return
+  const repoLockMap = new Map()
+  const addLoadedHash = (hash, sid, source) => {
+    if (!hash || typeof hash !== 'string' || !sid) return
+    if (activeSids.size > 0 && !activeSids.has(sid)) return
     let entry = hashMap.get(hash)
     if (!entry) {
       entry = { hash, sessionIds: new Set(), sources: new Set() }
       hashMap.set(hash, entry)
     }
-    if (sid) entry.sessionIds.add(sid)
+    entry.sessionIds.add(sid)
     if (source) entry.sources.add(source)
+  }
+  const addRepoLockHash = (hash, skillsLockPath = null, source = 'repo_lock') => {
+    if (!hash || typeof hash !== 'string') return
+    if (!repoLockMap.has(hash)) {
+      repoLockMap.set(hash, { primaryHash: hash, source, ...(skillsLockPath ? { skillsLockPath } : {}) })
+    }
   }
 
   for (const ev of agentKitEvents) {
-    if (ev.skillHash) addHash(ev.skillHash, ev.sessionId, `event:${ev.kind}`)
+    const src = typeof ev.skillVersionSource === 'string' ? ev.skillVersionSource.trim().toLowerCase() : ''
+    const proven = resolveProvenLoadedHash(ev)
+    if (proven) {
+      addLoadedHash(proven, ev.sessionId, src || `event:${ev.kind}`)
+    } else if (src === 'repo_lock' && ev.skillHash) {
+      addRepoLockHash(ev.skillHash, ev.skillsLockPath || null, 'repo_lock')
+    }
   }
   for (const [sKey, meta] of localEvidence.metaBySessionKey || []) {
-    if (meta?.skillHash) addHash(meta.skillHash, sessionKeyToId.get(sKey) || null, 'session_meta')
-  }
-  if (annotations?.versionEvidence?.sessionLoadedHashes && typeof annotations.versionEvidence.sessionLoadedHashes === 'object') {
-    for (const [sid, hash] of Object.entries(annotations.versionEvidence.sessionLoadedHashes)) {
-      if (typeof hash === 'string') addHash(hash, sid, 'annotation')
+    const sid = sessionKeyToId.get(sKey) || null
+    const src = typeof meta?.skillVersionSource === 'string' ? meta.skillVersionSource.trim().toLowerCase() : ''
+    const proven = resolveProvenLoadedHash(meta)
+    if (proven) {
+      addLoadedHash(proven, sid, src || 'session_meta')
+    } else if (src === 'repo_lock' && meta?.skillHash) {
+      addRepoLockHash(meta.skillHash, meta.skillsLockPath || null, 'repo_lock')
     }
   }
-  if (bundle?.versionEvidence?.sessionLoadedHashes && typeof bundle.versionEvidence.sessionLoadedHashes === 'object') {
-    for (const [sid, hash] of Object.entries(bundle.versionEvidence.sessionLoadedHashes)) {
-      if (typeof hash === 'string') addHash(hash, sid, 'bundle')
+  const absorbMapEntries = (rawMap, defaultSrc) => {
+    if (!rawMap || typeof rawMap !== 'object') return
+    for (const [sid, val] of Object.entries(rawMap)) {
+      if (typeof val === 'string' && val.trim()) {
+        addLoadedHash(val.trim(), sid, defaultSrc)
+      } else if (val && typeof val === 'object') {
+        const vSrc = typeof val.skillVersionSource === 'string' ? val.skillVersionSource.trim().toLowerCase() : ''
+        if (vSrc === 'repo_lock') {
+          if (typeof val.hash === 'string' && val.hash.trim()) addRepoLockHash(val.hash.trim(), val.skillsLockPath || null, 'repo_lock')
+          else if (typeof val.skillHash === 'string' && val.skillHash.trim()) addRepoLockHash(val.skillHash.trim(), val.skillsLockPath || null, 'repo_lock')
+        } else {
+          const proven = typeof val.sessionLoadedHash === 'string' && val.sessionLoadedHash.trim()
+            ? val.sessionLoadedHash.trim()
+            : (typeof val.hash === 'string' && val.hash.trim() ? val.hash.trim() : null)
+          if (proven) addLoadedHash(proven, sid, vSrc || defaultSrc)
+        }
+      }
     }
   }
+  absorbMapEntries(annotations?.versionEvidence?.sessionLoadedHashes, 'annotation_loaded')
+  absorbMapEntries(bundle?.versionEvidence?.sessionLoadedHashes, 'bundle_loaded')
 
   const knownSessions = new Set()
   const sessionLoadedHashes = {}
@@ -2092,13 +2320,16 @@ function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, an
       sources: [...entry.sources].sort()
     }
   }
-  const unknownSessionIds = [...allSessionIds].filter(sid => !knownSessions.has(sid)).sort()
-  const repoTimeLock = annotations?.versionEvidence?.repoTimeLock ?? bundle?.repoTimeLock ?? bundle?.versionEvidence?.repoTimeLock ?? null
+  const unknownSessionIds = [...activeSids].filter(sid => !knownSessions.has(sid)).sort()
+  const explicitRepoTimeLock = annotations?.versionEvidence?.repoTimeLock ?? bundle?.repoTimeLock ?? bundle?.versionEvidence?.repoTimeLock ?? null
+  const repoLockEntries = [...repoLockMap.values()]
+  const repoTimeLock = explicitRepoTimeLock ?? (repoLockEntries.length > 0 ? repoLockEntries[0] : null)
 
   return {
     reportTimeLock: reportTimeLock || null,
     reportTimeLocks: reportTimeLocks.length ? reportTimeLocks : (reportTimeLock ? [reportTimeLock] : []),
     repoTimeLock,
+    ...(repoLockEntries.length ? { repoLockHashes: repoLockEntries } : {}),
     sessionLoadedHashes,
     knownSessionCount: knownSessions.size,
     unknownSessionCount: unknownSessionIds.length,
@@ -2161,12 +2392,16 @@ function defaultOutDir(projectSlug) {
 }
 
 function computeScopeKey({ target, scopeKind, selectedIds, projectKeys }) {
+  const normProjects = [...new Set((projectKeys || [target?.project || 'unknown']).filter(Boolean).map(String))].sort()
+  const normSelected = [...new Set((selectedIds || []).filter(Boolean).map(String))].sort()
+  const normExtraRepos = [...new Set((target?.extraRepos || []).filter(Boolean).map(p => resolve(String(p))))].sort()
   const parts = [
     `kind=${scopeKind || target?.scope || 'flow'}`,
-    `projects=${[...(projectKeys || [target?.project || 'unknown'])].sort().join(',')}`,
-    ...(target?.worktree ? [`wt=${target.worktree}`] : []),
+    `projects=${normProjects.join(',')}`,
+    ...(target?.worktree ? [`wt=${resolve(String(target.worktree))}`] : []),
     ...(target?.runId ? [`run=${target.runId}`] : []),
-    `sel=${selectedIds?.length ? [...selectedIds].sort().join(',') : '*'}`
+    ...(normExtraRepos.length ? [`extra=${normExtraRepos.join(',')}`] : []),
+    `sel=${normSelected.length ? normSelected.join(',') : '*'}`
   ]
   return parts.join('|')
 }
@@ -2212,34 +2447,53 @@ function buildLedgerEntry(ev) {
 }
 
 /**
- * Atomically upserts a v2 ledger row by dedupeKey, preserving ALL non-matching lines
- * (including legacy v1 lines byte-for-byte untouched).
+ * Serializes read -> merge/dedupe -> atomic replace under an exclusive PID/timestamp lock file,
+ * preserving ALL non-matching lines (including legacy v1 lines byte-for-byte untouched).
+ * Aborts without overwriting on any non-ENOENT read error or corrupt JSONL line.
  */
-function upsertLedgerV2(ledgerPath, entry) {
-  const existing = readRawJsonl(ledgerPath)
-  const serialized = JSON.stringify(entry)
-  let replaced = false
-  const nextLines = existing.map(item => {
-    if (item.obj && item.obj.formulaVersion === FORMULA_VERSION && item.obj.dedupeKey === entry.dedupeKey) {
-      replaced = true
-      return serialized
-    }
-    return item.raw
-  })
-  if (!replaced) nextLines.push(serialized)
-  writeFileAtomic(ledgerPath, nextLines.join('\n') + '\n')
-  return { path: ledgerPath, replaced, totalLines: nextLines.length }
+export function upsertLedgerV2(ledgerPath, entry, lockOpts = {}) {
+  const target = resolve(ledgerPath)
+  const lockPath = `${target}.lock`
+  return withFileLockSync(lockPath, () => {
+    const existing = readRawJsonl(target, { strict: true })
+    const serialized = JSON.stringify(entry)
+    let replaced = false
+    const nextLines = existing.map(item => {
+      if (item.obj && item.obj.formulaVersion === FORMULA_VERSION && item.obj.dedupeKey === entry.dedupeKey) {
+        replaced = true
+        return serialized
+      }
+      return item.raw
+    })
+    if (!replaced) nextLines.push(serialized)
+    writeFileAtomic(target, nextLines.join('\n') + '\n')
+    return { path: target, replaced, totalLines: nextLines.length }
+  }, lockOpts)
 }
 
-function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupeKey, currentScoreLow }) {
+function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupeKey, currentScoreLow, windowStartMs = null, windowEndMs = null }) {
   const v1Preserved = priorLedgerEntries.filter(e => e && e.formulaVersion && e.formulaVersion !== FORMULA_VERSION)
-  const comparable = priorLedgerEntries.filter(e =>
-    e &&
-    e.formulaVersion === FORMULA_VERSION &&
-    e.scopeKey === scopeKey &&
-    e.metricMode === metricMode &&
-    e.dedupeKey !== dedupeKey
-  )
+  const currStartMs = parseTimestampMs(windowStartMs)
+  const currEndMs = parseTimestampMs(windowEndMs)
+  const hasCurrBounds = currStartMs !== null || currEndMs !== null
+
+  const comparable = priorLedgerEntries.filter(e => {
+    if (!e || e.formulaVersion !== FORMULA_VERSION) return false
+    if (e.scopeKey !== scopeKey || e.metricMode !== metricMode) return false
+    if (e.dedupeKey === dedupeKey) return false
+    if (hasCurrBounds) {
+      // Unbounded current window (e.g. --range all with start=null) has no strictly prior non-overlapping window.
+      if (currStartMs === null || currEndMs === null) return false
+      const prevStartMs = parseTimestampMs(e.windowStart ?? e.target?.windowStartMs ?? e.target?.windowStart)
+      const prevEndMs = parseTimestampMs(e.windowEnd ?? e.target?.windowEndMs ?? e.target?.windowEnd)
+      if (prevStartMs === null || prevEndMs === null) return false
+      if (prevStartMs > prevEndMs) return false
+      // Exclude overlapping windows (prevEnd > currStart && prevStart < currEnd) and future windows (prevStart >= currEnd).
+      // Adjacent prior windows (prevEnd <= currStart, e.g. 48..24h vs 24..0h) remain eligible.
+      if (prevEndMs > currStartMs || prevStartMs >= currEndMs) return false
+    }
+    return true
+  })
   const recent = comparable.slice(-5)
   const priorScores = recent.map(e => finiteNum(e.scoreLow ?? e.primaryScore)).filter(v => v !== null)
   const rollingBaseline = priorScores.length
@@ -2343,6 +2597,7 @@ function buildFactSetForHtml({
   effectiveSnapshotAt,
   effectiveScopeKind,
   effectiveSelectedIds,
+  canonicalSelectedIds = effectiveSelectedIds,
   target,
   canonRepo = v => v,
   canonDeliveryKey = v => v
@@ -2454,7 +2709,13 @@ function buildFactSetForHtml({
     snapshotAt: effectiveSnapshotAt,
     initialScope: {
       scopeKind: effectiveScopeKind,
-      selectedIds: effectiveSelectedIds
+      selectedIds: canonicalSelectedIds,
+      project: projectKeys.length === 1 ? projectKeys[0] : 'all'
+    },
+    initialSelection: {
+      scopeKind: effectiveScopeKind,
+      selectedIds: canonicalSelectedIds,
+      project: projectKeys.length === 1 ? projectKeys[0] : 'all'
     }
   }
 }
@@ -2507,7 +2768,7 @@ export function evaluateFromBundle({
     : (target?.runId ? 'flow' : target?.worktree ? 'worktree' : 'flow')
   const explicitSelection = Array.isArray(selectedIds)
   const effectiveSelectedIds = explicitSelection ? [...new Set(selectedIds.filter(Boolean).map(String))] : null
-  const strictWin = Boolean(windowBounds?.strictFilter && (windowBounds.startMs !== null || windowBounds.endMs !== null))
+  const strictWin = Boolean(windowBounds?.strictFilter !== false && (windowBounds?.startMs !== null && windowBounds?.startMs !== undefined || windowBounds?.endMs !== null && windowBounds?.endMs !== undefined))
   const winStartMs = windowBounds?.startMs ?? parseTimestampMs(target?.windowStart)
   const winEndMs = windowBounds?.endMs ?? parseTimestampMs(target?.windowEnd)
 
@@ -2575,10 +2836,225 @@ export function evaluateFromBundle({
     return rawKey ?? null
   }
 
+  // --- 0b. Build single/subset project scope isolation matcher (R9) ---
+  const catalogProjects = Array.isArray(bundle?.catalog?.projects) ? bundle.catalog.projects : []
+  const catalogWorkspaces = Array.isArray(bundle?.catalog?.workspaces) ? bundle.catalog.workspaces : []
+  const rawTargetProjects = Array.isArray(target?.projects) ? target.projects.filter(Boolean).map(String) : []
+  const hasAllProjectFlag = target?.projectScopeAll === true || target?.project === 'all' || rawTargetProjects.includes('all')
+  const requestedProjectSpecs = rawTargetProjects.length > 0
+    ? rawTargetProjects
+    : (target?.project && !/^multi-\d+$/.test(target.project) ? [String(target.project)] : [])
+  const projectScopeActive = Boolean(!hasAllProjectFlag && !targetRunId && !target?.worktree && requestedProjectSpecs.length > 0)
+
+  const allowedProjectIds = new Set()
+  const otherProjectIds = new Set()
+  const allowedCanonRepos = new Set()
+  const otherCanonRepos = new Set()
+  const allowedFallbackNames = new Set()
+  const otherFallbackNames = new Set()
+  const allowedProjectPaths = new Set()
+  const otherProjectPaths = new Set()
+  let otherCatalogProjectCount = 0
+
+  if (projectScopeActive) {
+    const reqSpecSet = new Set(requestedProjectSpecs.map(s => s.toLowerCase()))
+    const reqCanonSet = new Set(requestedProjectSpecs.map(s => canonRepo(s)).filter(Boolean).map(s => s.toLowerCase()))
+    if (target?.projectId) reqSpecSet.add(String(target.projectId).toLowerCase())
+
+    const matchesSpecProject = proj => {
+      const candidates = [
+        proj?.id,
+        proj?.name,
+        proj?.repo,
+        proj?.path ? basename(proj.path) : null
+      ].filter(Boolean).map(s => String(s).toLowerCase())
+      if (candidates.some(c => reqSpecSet.has(c) || reqCanonSet.has(c))) return true
+      const pCanon = proj?.repo && String(proj.repo).includes('/') ? String(proj.repo).trim().toLowerCase() : null
+      if (pCanon && reqCanonSet.has(pCanon)) return true
+      return false
+    }
+
+    const matchedAnyCatalog = catalogProjects.some(matchesSpecProject)
+    for (const proj of catalogProjects) {
+      const isAllowed = matchesSpecProject(proj)
+      const targetIds = isAllowed ? allowedProjectIds : otherProjectIds
+      const targetRepos = isAllowed ? allowedCanonRepos : otherCanonRepos
+      const targetNames = isAllowed ? allowedFallbackNames : otherFallbackNames
+      const targetPaths = isAllowed ? allowedProjectPaths : otherProjectPaths
+      if (!isAllowed) otherCatalogProjectCount++
+      if (proj?.id) targetIds.add(String(proj.id))
+      const pCanon = (proj?.repo && String(proj.repo).includes('/'))
+        ? String(proj.repo).trim().toLowerCase()
+        : (proj?.path && existsSync(proj.path) ? (detectGithubRepo(proj.path)?.toLowerCase() || null) : null)
+      if (pCanon) {
+        targetRepos.add(pCanon)
+      } else {
+        for (const nm of [proj?.name, proj?.id, proj?.path ? basename(proj.path) : null]) {
+          if (nm) targetNames.add(String(nm).trim().toLowerCase())
+        }
+      }
+      if (proj?.path) targetPaths.add(resolve(proj.path))
+    }
+    for (const ws of catalogWorkspaces) {
+      if (!ws?.path || !ws?.projectId) continue
+      if (allowedProjectIds.has(String(ws.projectId))) allowedProjectPaths.add(resolve(ws.path))
+      else if (otherProjectIds.has(String(ws.projectId))) otherProjectPaths.add(resolve(ws.path))
+    }
+    if (!matchedAnyCatalog) {
+      for (const spec of requestedProjectSpecs) {
+        const c = canonRepo(spec)
+        if (c && c.includes('/')) allowedCanonRepos.add(c.toLowerCase())
+        else allowedFallbackNames.add(String(spec).trim().toLowerCase())
+      }
+    }
+  }
+
+  const pathMatchesAnyRoot = (p, roots) => {
+    if (!p || !roots.size) return false
+    const rp = resolve(String(p))
+    for (const root of roots) {
+      if (rp === root || rp.startsWith(root + '/')) return true
+    }
+    return false
+  }
+
+  const classifyProjectSignal = ({ projectId = null, repo = null, deliveryKey = null, worktree = null, workspacePaths = null } = {}) => {
+    if (!projectScopeActive) return 'allow'
+    if (projectId !== null && projectId !== undefined && String(projectId).trim()) {
+      const pid = String(projectId).trim()
+      if (allowedProjectIds.has(pid)) return 'allow'
+      if (otherProjectIds.has(pid)) return 'deny'
+    }
+    const rawRepo = repo || (typeof deliveryKey === 'string' && deliveryKey.includes('#') ? deliveryKey.slice(0, deliveryKey.lastIndexOf('#')) : null)
+    if (rawRepo && String(rawRepo).trim()) {
+      const cRepo = canonRepo(rawRepo)
+      const cLow = String(cRepo || rawRepo).trim().toLowerCase()
+      if (allowedCanonRepos.has(cLow)) return 'allow'
+      if (otherCanonRepos.has(cLow)) return 'deny'
+      const tail = cLow.includes('/') ? cLow.split('/').pop() : cLow
+      if (otherFallbackNames.has(cLow) || otherFallbackNames.has(tail)) return 'deny'
+      if (allowedFallbackNames.has(cLow) || allowedFallbackNames.has(tail)) {
+        // Avoid collapsing a foreign fork repo when the allowed project pins an explicit owner/repo.
+        if (!cLow.includes('/') || allowedCanonRepos.size === 0) return 'allow'
+      }
+      if (cLow.includes('/') && (allowedCanonRepos.size > 0 || otherCanonRepos.size > 0)) return 'deny'
+      if (otherCatalogProjectCount > 0) return 'deny'
+      if (allowedFallbackNames.size > 0) return 'deny'
+    }
+    const allPaths = [
+      ...(worktree ? [worktree] : []),
+      ...(Array.isArray(workspacePaths) ? workspacePaths : [])
+    ].filter(Boolean)
+    for (const p of allPaths) {
+      if (pathMatchesAnyRoot(p, allowedProjectPaths)) return 'allow'
+      if (pathMatchesAnyRoot(p, otherProjectPaths)) return 'deny'
+    }
+    return 'unknown'
+  }
+
+  const acceptProjectVerdict = verdict => {
+    if (!projectScopeActive) return true
+    if (verdict === 'allow') return true
+    if (verdict === 'deny') return false
+    return otherCatalogProjectCount === 0
+  }
+
+  // Pre-collect ownership hints across raw deliveries/runs/sessions BEFORE filtering (so unlabeled requests inherit project ownership).
+  const rawRunVerdictById = new Map()
+  const rawDeliveryVerdictByKey = new Map()
+  const rawSessionVerdictsById = new Map()
+  const addRawSessionVerdict = (sid, verdict) => {
+    if (!sid || !verdict || verdict === 'unknown') return
+    let s = rawSessionVerdictsById.get(sid)
+    if (!s) rawSessionVerdictsById.set(sid, s = new Set())
+    s.add(verdict)
+  }
+  const mergeVerdictSet = set => {
+    if (!set || !set.size) return 'unknown'
+    if (set.has('allow')) return 'allow'
+    if (set.has('deny')) return 'deny'
+    return 'unknown'
+  }
+
+  if (projectScopeActive) {
+    const rawRunsAll = Array.isArray(bundle?.runs?.runs) ? bundle.runs.runs : []
+    for (const r of rawRunsAll) {
+      if (!r?.runId) continue
+      const v = classifyProjectSignal({ projectId: r.projectId, repo: r.repo, workspacePaths: r.workspacePaths })
+      rawRunVerdictById.set(r.runId, v)
+      for (const sid of Array.isArray(r.sessionIds) ? r.sessionIds : []) addRawSessionVerdict(sid, v)
+    }
+    for (const rep of Object.values(bundle?.runRetros || {})) {
+      const rid = rep?.subject?.id
+      if (!rid) continue
+      const v = classifyProjectSignal({ projectId: rep.subject?.projectId, repo: rep.subject?.repo, workspacePaths: rep.subject?.workspacePaths })
+      const prev = rawRunVerdictById.get(rid)
+      const eff = v !== 'unknown' ? v : (prev || 'unknown')
+      rawRunVerdictById.set(rid, eff)
+      for (const sid of collectRunSessionIds(rep)) addRawSessionVerdict(sid, eff)
+    }
+    const rawDeliverySources = [
+      ...(gitDeliveries?.deliveries || []),
+      ...(ghSummary?.prs || []).filter(p => p.state === 'MERGED' || p.mergedAt),
+      ...(Array.isArray(bundle?.deliveries) ? bundle.deliveries : []),
+      ...Object.entries(mergedAnnotations.deliveries).map(([k, v]) => ({ key: k, ...v }))
+    ]
+    for (const d of rawDeliverySources) {
+      if (!d || typeof d !== 'object') continue
+      const rawKey = deliveryKeyOf(d)
+      const cKey = canonDeliveryKey(rawKey, d.repo, d.prNumber ?? d.pr)
+      const v = classifyProjectSignal({ projectId: d.projectId, repo: d.repo, deliveryKey: cKey, worktree: d.worktree, workspacePaths: d.worktrees })
+      rawDeliveryVerdictByKey.set(cKey, v)
+      for (const sid of Array.isArray(d.sessionIds) ? d.sessionIds : []) addRawSessionVerdict(sid, v)
+      for (const rid of Array.isArray(d.runIds) ? d.runIds : []) {
+        if (v !== 'unknown' && (!rawRunVerdictById.has(rid) || rawRunVerdictById.get(rid) === 'unknown')) {
+          rawRunVerdictById.set(rid, v)
+        }
+      }
+    }
+    for (const s of Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []) {
+      if (!s?.sessionId) continue
+      let v = classifyProjectSignal({ projectId: s.projectId, repo: s.repo, worktree: s.cwd })
+      if (v === 'unknown') {
+        const rids = [s.runId, s.worker?.runId, ...(Array.isArray(s.linkRunIds) ? s.linkRunIds : [])].filter(Boolean)
+        const rSet = new Set(rids.map(rid => rawRunVerdictById.get(rid)).filter(x => x && x !== 'unknown'))
+        v = mergeVerdictSet(rSet)
+      }
+      addRawSessionVerdict(s.sessionId, v)
+    }
+    for (const req of Array.isArray(bundle?.requests) ? bundle.requests : []) {
+      if (!req?.sessionId) continue
+      const v = classifyProjectSignal({ projectId: req.projectId, repo: req.repo, deliveryKey: req.deliveryKey ? canonDeliveryKey(req.deliveryKey) : null, worktree: req.worktree || req.cwd })
+      addRawSessionVerdict(req.sessionId, v)
+    }
+  }
+
+  const classifyRequestVerdict = req => {
+    if (!projectScopeActive) return 'allow'
+    const direct = classifyProjectSignal({
+      projectId: req?.projectId,
+      repo: req?.repo,
+      deliveryKey: req?.deliveryKey ? canonDeliveryKey(req.deliveryKey) : (req?.repo && req?.prNumber ? canonDeliveryKey(null, req.repo, req.prNumber) : null),
+      worktree: req?.worktree || req?.cwd
+    })
+    if (direct !== 'unknown') return direct
+    if (req?.runId && rawRunVerdictById.has(req.runId)) {
+      const rv = rawRunVerdictById.get(req.runId)
+      if (rv !== 'unknown') return rv
+    }
+    if (req?.sessionId && rawSessionVerdictsById.has(req.sessionId)) {
+      return mergeVerdictSet(rawSessionVerdictsById.get(req.sessionId))
+    }
+    return 'unknown'
+  }
+
   // --- 1. Load & deduplicate requests (A03, P02, P10) ---
   const hasRequestLevel = Array.isArray(bundle?.requests)
+  const projectFilteredRequests = hasRequestLevel
+    ? (projectScopeActive ? bundle.requests.filter(r => acceptProjectVerdict(classifyRequestVerdict(r))) : bundle.requests)
+    : []
   const dedupedReqInfo = hasRequestLevel
-    ? dedupeRequests(bundle.requests)
+    ? dedupeRequests(projectFilteredRequests)
     : { unique: [], entries: [], duplicateCount: 0, invalidTimestampCount: 0 }
   const allUniqueRequests = dedupedReqInfo.unique
   const windowAllRequests = hasRequestLevel
@@ -2587,11 +3063,18 @@ export function evaluateFromBundle({
 
   // --- 2. Load Runs & Sessions (keeping W2 R1/R2 twin & closure safety) ---
   const runRetrosObj = bundle?.runRetros || {}
-  const runsIndex = new Map((bundle?.runs?.runs || []).map(r => [r.runId, r]))
+  const rawRunsList = Array.isArray(bundle?.runs?.runs) ? bundle.runs.runs : []
+  const projectFilteredRunsList = projectScopeActive
+    ? rawRunsList.filter(r => acceptProjectVerdict(rawRunVerdictById.get(r?.runId) || classifyProjectSignal({ projectId: r?.projectId, repo: r?.repo, workspacePaths: r?.workspacePaths })))
+    : rawRunsList
+  const runsIndex = new Map(projectFilteredRunsList.map(r => [r.runId, r]))
   let droppedInvalidTimestampRuns = 0
   const runRetroList = Object.values(runRetrosObj).filter(report => {
     if (!report?.subject?.id) return false
     if (targetRunId && report.subject.id !== targetRunId) return false
+    if (projectScopeActive && !acceptProjectVerdict(rawRunVerdictById.get(report.subject.id) || classifyProjectSignal({ projectId: report.subject?.projectId, repo: report.subject?.repo, workspacePaths: report.subject?.workspacePaths }))) {
+      return false
+    }
     if (!strictWin) return true
     const runMeta = runsIndex.get(report.subject.id)
     const ts = parseTimestampMs(report.subject.endedAt) ??
@@ -2605,7 +3088,16 @@ export function evaluateFromBundle({
     return isInTimeWindow(ts, winStartMs, winEndMs)
   })
 
-  const rawSessItems = Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []
+  const rawSessItemsAll = Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []
+  const rawSessItems = projectScopeActive
+    ? rawSessItemsAll.filter(item => {
+      if (!item?.sessionId) return false
+      const direct = classifyProjectSignal({ projectId: item.projectId, repo: item.repo, worktree: item.cwd })
+      if (direct !== 'unknown') return acceptProjectVerdict(direct)
+      const sv = mergeVerdictSet(rawSessionVerdictsById.get(item.sessionId))
+      return acceptProjectVerdict(sv)
+    })
+    : rawSessItemsAll
   let droppedInvalidTimestampSessions = 0
   const sessItems = strictWin
     ? rawSessItems.filter(item => {
@@ -2911,35 +3403,44 @@ export function evaluateFromBundle({
     return canonRepo(target?.project || 'unknown')
   }
 
-  // --- 4. Merge shared agentKitEvents & mergeGateRecords (A04, A05, P13, P14) ---
-  const rawCombinedEvents = [
+  // --- 4. Assemble raw shared agentKitEvents (project-filtered BEFORE defaultRepo stamping) ---
+  const rawCombinedEventsAll = [
     ...(effLocalEv.events || []),
     ...(Array.isArray(bundle?.events) ? bundle.events : []),
     ...(mergedAnnotations.events || [])
   ]
-  const agentKitEvents = buildSharedAgentKitEvents(rawCombinedEvents, {
+  const rawCombinedEvents = projectScopeActive
+    ? rawCombinedEventsAll.filter(ev => {
+      if (!ev || typeof ev !== 'object') return false
+      const dKey = ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : (ev.repo && (ev.prNumber ?? ev.pr) ? canonDeliveryKey(null, ev.repo, ev.prNumber ?? ev.pr) : null)
+      const direct = classifyProjectSignal({ projectId: ev.projectId, repo: ev.repo, deliveryKey: dKey, worktree: ev.worktree })
+      if (direct !== 'unknown') return acceptProjectVerdict(direct)
+      if (ev.runId && rawRunVerdictById.has(ev.runId)) {
+        const rv = rawRunVerdictById.get(ev.runId)
+        if (rv !== 'unknown') return acceptProjectVerdict(rv)
+      }
+      const evSid = ev.sessionId || (ev.sessionKey ? sessionKeyToId.get(ev.sessionKey) : null) || null
+      if (evSid && rawSessionVerdictsById.has(evSid)) {
+        return acceptProjectVerdict(mergeVerdictSet(rawSessionVerdictsById.get(evSid)))
+      }
+      return acceptProjectVerdict('unknown')
+    })
+    : rawCombinedEventsAll
+  const defaultEventRepo = (!Array.isArray(target?.projects) || target.projects.length <= 1) && target?.project && target.project !== 'all'
+    ? canonRepo(target.project)
+    : null
+  const rawAgentKitEvents = buildSharedAgentKitEvents(rawCombinedEvents, {
     sessionKeyToId,
-    defaultRepo: (!Array.isArray(target?.projects) || target.projects.length <= 1) && target?.project && target.project !== 'all'
-      ? canonRepo(target.project)
-      : null
+    defaultRepo: defaultEventRepo
   }).map(ev => ({
     ...ev,
     repo: ev.repo ? canonRepo(ev.repo) : null,
     deliveryKey: ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : null
   }))
-  const mergeGateRecords = agentKitEvents.filter(e => e.kind === 'merge_gate' && e.mergeGate).map(e => ({
-    ...e.mergeGate,
-    repo: e.mergeGate.repo ? canonRepo(e.mergeGate.repo) : e.repo,
-    deliveryKey: e.mergeGate.deliveryKey ? canonDeliveryKey(e.mergeGate.deliveryKey) : e.deliveryKey,
-    eventId: e.eventId,
-    verdict: e.verdict,
-    bucket: e.bucket,
-    cause: e.cause
-  }))
 
-  // --- 5. Assemble deliveries (repo#prNumber) from Git first-parent + bundle + gh + annotations ---
+  // --- 5. Assemble deliveries (canonicalRepo#prNumber ONLY; never merge across repos by SHA!) ---
   const deliveryMap = new Map()
-  const shaToDeliveryKey = new Map()
+  const repoShaToDeliveryKey = new Map()
   const upsertRawDelivery = (raw, sourceTag) => {
     if (!raw || typeof raw !== 'object') return
     const rawKey = deliveryKeyOf(raw)
@@ -2948,13 +3449,22 @@ export function evaluateFromBundle({
     const prNum = raw.prNumber ?? raw.pr ?? (Number.isInteger(prFromKey) && prFromKey > 0 ? prFromKey : null)
     const repo = rawRepo ? canonRepo(rawRepo) : null
     const key = repo && prNum !== null && prNum !== undefined ? `${repo}#${prNum}` : canonDeliveryKey(rawKey)
+    if (projectScopeActive) {
+      const dv = classifyProjectSignal({ projectId: raw.projectId, repo, deliveryKey: key, worktree: raw.worktree, workspacePaths: raw.worktrees })
+      if (!acceptProjectVerdict(dv)) return
+    }
     const incomingSha = normSha40(raw.mergeCommitSha) || raw.mergeCommitSha || null
     const incomingSha40 = normSha40(raw.mergeCommitSha)
+    const repoShaKey = repo && incomingSha40 ? `${repo}::${incomingSha40}` : null
 
     let existingKey = deliveryMap.has(key) ? key : null
-    if (!existingKey && incomingSha40 && shaToDeliveryKey.has(incomingSha40)) {
-      const mappedKey = shaToDeliveryKey.get(incomingSha40)
-      if (deliveryMap.has(mappedKey)) existingKey = mappedKey
+    // SHA enrichment is strictly restricted to the SAME canonical repository identity and compatible PR number.
+    if (!existingKey && repoShaKey && repoShaToDeliveryKey.has(repoShaKey)) {
+      const mappedKey = repoShaToDeliveryKey.get(repoShaKey)
+      const mapped = deliveryMap.get(mappedKey)
+      if (mapped && mapped.repo === repo && (mapped.prNumber === prNum || mapped.prNumber === null || prNum === null)) {
+        existingKey = mappedKey
+      }
     }
     const prev = existingKey ? deliveryMap.get(existingKey) : null
     if (!prev) {
@@ -2977,7 +3487,7 @@ export function evaluateFromBundle({
         chain: raw.chain || null,
         owner: raw.owner || null,
         effort: raw.effort ? { ...raw.effort } : null,
-      reworkChains: Array.isArray(raw.reworkChains) ? raw.reworkChains : undefined,
+        reworkChains: Array.isArray(raw.reworkChains) ? raw.reworkChains : undefined,
         taskRoleBySession: raw.taskRoleBySession ? { ...raw.taskRoleBySession } : {},
         phases: Array.isArray(raw.phases) ? raw.phases : null,
         startMs: raw.startMs ?? raw.startedAt ?? null,
@@ -2985,7 +3495,7 @@ export function evaluateFromBundle({
         evidenceRefs: Array.isArray(raw.evidenceRefs) ? [...raw.evidenceRefs] : [],
         sources: [sourceTag]
       })
-      if (incomingSha40) shaToDeliveryKey.set(incomingSha40, key)
+      if (repoShaKey) repoShaToDeliveryKey.set(repoShaKey, key)
       return
     }
     const preferredKey = key.includes('/') && !existingKey.includes('/') ? key : existingKey
@@ -3025,8 +3535,8 @@ export function evaluateFromBundle({
       sources: [...new Set([...prev.sources, sourceTag])]
     })
     const prevSha40 = normSha40(prev.mergeCommitSha)
-    if (prevSha40) shaToDeliveryKey.set(prevSha40, preferredKey)
-    if (incomingSha40) shaToDeliveryKey.set(incomingSha40, preferredKey)
+    if (preferredRepo && prevSha40) repoShaToDeliveryKey.set(`${preferredRepo}::${prevSha40}`, preferredKey)
+    if (preferredRepo && incomingSha40) repoShaToDeliveryKey.set(`${preferredRepo}::${incomingSha40}`, preferredKey)
   }
 
   for (const gd of gitDeliveries?.deliveries || []) upsertRawDelivery(gd, 'git_first_parent')
@@ -3044,16 +3554,20 @@ export function evaluateFromBundle({
   }
   const bundleDuplicateDeliveryKeys = []
   const seenBundleKeys = new Set()
-  const seenBundleShas = new Set()
+  const seenBundleRepoShas = new Set()
   for (const bd of Array.isArray(bundle?.deliveries) ? bundle.deliveries : []) {
-    const key = canonDeliveryKey(deliveryKeyOf(bd), bd?.repo, bd?.prNumber ?? bd?.pr)
+    const rawKey = deliveryKeyOf(bd)
+    const rawRepo = bd?.repo || (rawKey.includes('#') ? rawKey.slice(0, rawKey.lastIndexOf('#')) : null)
+    const repo = rawRepo ? canonRepo(rawRepo) : null
+    const key = canonDeliveryKey(rawKey, bd?.repo, bd?.prNumber ?? bd?.pr)
     const sha40 = normSha40(bd?.mergeCommitSha)
-    if (seenBundleKeys.has(key) || (sha40 && seenBundleShas.has(sha40))) {
+    const repoShaKey = repo && sha40 ? `${repo}::${sha40}` : null
+    if (seenBundleKeys.has(key) || (repoShaKey && seenBundleRepoShas.has(repoShaKey))) {
       bundleDuplicateDeliveryKeys.push(key)
       continue
     }
     seenBundleKeys.add(key)
-    if (sha40) seenBundleShas.add(sha40)
+    if (repoShaKey) seenBundleRepoShas.add(repoShaKey)
     upsertRawDelivery(bd, 'bundle')
   }
   for (const [key, ann] of Object.entries(mergedAnnotations.deliveries)) {
@@ -3063,18 +3577,17 @@ export function evaluateFromBundle({
     upsertRawDelivery({ key: canonDeliveryKey(key, repo, prNumber), repo, prNumber, ...ann }, 'annotation')
   }
 
-  // Filter deliveries to window when strictWin is enabled, and resolve missing mergeTreeSha from local Git
+  // Filter deliveries strictly by [winStartMs, winEndMs) on mergedAt when strictWin is enabled.
   let droppedInvalidTimestampDeliveries = 0
   const allDeliveries = []
   for (const d of deliveryMap.values()) {
     if (strictWin) {
       const mMs = parseTimestampMs(d.mergedAt)
       if (mMs === null) {
-        if (!d.sources.includes('annotation') || d.sources.length === 1) {
-          droppedInvalidTimestampDeliveries++
-          continue
-        }
-      } else if (!isInTimeWindow(mMs, winStartMs, winEndMs)) {
+        droppedInvalidTimestampDeliveries++
+        continue
+      }
+      if (!isInTimeWindow(mMs, winStartMs, winEndMs)) {
         continue
       }
     }
@@ -3088,7 +3601,49 @@ export function evaluateFromBundle({
         }
       }
     }
-    // Reconcile merge_gate history strictly by composite repo#prNumber key
+    allDeliveries.push(d)
+  }
+
+  // --- 5b. Filter shared agentKitEvents against unified [winStartMs, winEndMs) window (R8) ---
+  // Pre-window events traceable to an in-window delivery remain as evidence without triggering new alerts.
+  // Out-of-window unlinked events (e.g. 2024 P0 incidents) and future events are excluded.
+  // Missing-timestamp events are recorded as blind spots and NEVER trigger fake alerts.
+  const inWindowDeliveryKeys = new Set(allDeliveries.map(d => d.key))
+  let missingTimestampEventCount = 0
+  const agentKitEvents = []
+  for (const ev of rawAgentKitEvents) {
+    if (!strictWin) {
+      agentKitEvents.push({ ...ev, windowRelation: 'in_window', triggersAlert: true })
+      continue
+    }
+    const isLinkedToWindowDelivery = Boolean(ev.deliveryKey && inWindowDeliveryKeys.has(ev.deliveryKey))
+    if (ev.tsMs === null) {
+      missingTimestampEventCount++
+      if (isLinkedToWindowDelivery) {
+        agentKitEvents.push({ ...ev, windowRelation: 'linked_missing_timestamp', timestampMissing: true, triggersAlert: false })
+      }
+      continue
+    }
+    if (isInTimeWindow(ev.tsMs, winStartMs, winEndMs)) {
+      agentKitEvents.push({ ...ev, windowRelation: 'in_window', triggersAlert: true })
+      continue
+    }
+    if (winStartMs !== null && ev.tsMs < winStartMs && isLinkedToWindowDelivery) {
+      agentKitEvents.push({ ...ev, windowRelation: 'pre_window_traced', triggersAlert: false })
+    }
+  }
+  const mergeGateRecords = agentKitEvents.filter(e => e.kind === 'merge_gate' && e.mergeGate).map(e => ({
+    ...e.mergeGate,
+    repo: e.mergeGate.repo ? canonRepo(e.mergeGate.repo) : e.repo,
+    deliveryKey: e.mergeGate.deliveryKey ? canonDeliveryKey(e.mergeGate.deliveryKey) : e.deliveryKey,
+    eventId: e.eventId,
+    verdict: e.verdict,
+    bucket: e.bucket,
+    cause: e.cause
+  }))
+
+  // Reconcile merge_gate history strictly by composite canonicalRepo#prNumber key
+  for (const d of allDeliveries) {
     const gateHistory = mergeGateRecords
       .filter(r => r.deliveryKey && r.deliveryKey === d.key)
       .sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0))
@@ -3112,8 +3667,6 @@ export function evaluateFromBundle({
         }
       }
     }
-    // Attach direct effort requests from full deduped pool (cross-window, single-owner)
-    allDeliveries.push(d)
   }
 
   // Assign direct delivery effort (initial/rework) from full deduped request pool once per request
@@ -3453,6 +4006,8 @@ export function evaluateFromBundle({
     selectedSet = new Set([targetRunId])
   }
 
+  const canonicalSelectedIds = selectedSet !== null ? [...selectedSet].sort() : null
+
   let scopedSessionIds = new Set(allSessionIds)
   let scopedDeliveries = allDeliveries
   let scopedUnits = allUnits
@@ -3574,7 +4129,10 @@ export function evaluateFromBundle({
           detail: e.detail || e.outcome || e.kind,
           verdict: e.verdict,
           bucket: e.bucket,
-          refs: e.refs
+          refs: e.refs,
+          windowRelation: e.windowRelation || 'in_window',
+          ...(e.timestampMissing ? { timestampMissing: true } : {}),
+          triggersAlert: e.triggersAlert !== false
         })
       }
     }
@@ -3599,11 +4157,46 @@ export function evaluateFromBundle({
     }
     for (const me of [...(Array.isArray(bundle?.majorEvents) ? bundle.majorEvents : []), ...(mergedAnnotations.majorEvents || [])]) {
       if (!me || typeof me !== 'object') continue
+      const meKey = me.deliveryKey ? canonDeliveryKey(me.deliveryKey) : null
+      if (projectScopeActive) {
+        const direct = classifyProjectSignal({ projectId: me.projectId, repo: me.repo, deliveryKey: meKey, worktree: me.worktree })
+        if (direct !== 'unknown') {
+          if (!acceptProjectVerdict(direct)) continue
+        } else if (me.runId && rawRunVerdictById.has(me.runId) && rawRunVerdictById.get(me.runId) !== 'unknown') {
+          if (!acceptProjectVerdict(rawRunVerdictById.get(me.runId))) continue
+        } else if (me.sessionId && rawSessionVerdictsById.has(me.sessionId)) {
+          if (!acceptProjectVerdict(mergeVerdictSet(rawSessionVerdictsById.get(me.sessionId)))) continue
+        } else if (!acceptProjectVerdict('unknown')) {
+          continue
+        }
+      }
       if (filterSet !== null) {
-        const matches = (me.deliveryKey && delivList.some(d => d.key === me.deliveryKey)) ||
+        const matches = (meKey && delivList.some(d => d.key === meKey)) ||
           (me.runId && filterSet.has(me.runId)) ||
           (me.sessionId && scopedSessionIds.has(me.sessionId))
         if (!matches) continue
+      }
+      let meWindowRelation = 'in_window'
+      let meTriggersAlert = true
+      let meTimestampMissing = false
+      if (strictWin) {
+        const meTs = parseTimestampMs(me.ts ?? me.timestampMs ?? me.timestamp)
+        const linkedToWindow = Boolean(meKey && inWindowDeliveryKeys.has(meKey))
+        if (meTs === null) {
+          missingTimestampEventCount++
+          if (!linkedToWindow) continue
+          meWindowRelation = 'linked_missing_timestamp'
+          meTimestampMissing = true
+          meTriggersAlert = false
+        } else if (isInTimeWindow(meTs, winStartMs, winEndMs)) {
+          meWindowRelation = 'in_window'
+          meTriggersAlert = true
+        } else if (winStartMs !== null && meTs < winStartMs && linkedToWindow) {
+          meWindowRelation = 'pre_window_traced'
+          meTriggersAlert = false
+        } else {
+          continue
+        }
       }
       add({
         eventId: me.eventId,
@@ -3611,11 +4204,14 @@ export function evaluateFromBundle({
         severity: me.severity || 'P0',
         kind: me.kind || 'major_event',
         source: 'major_event',
-        deliveryKey: me.deliveryKey || null,
+        deliveryKey: meKey || null,
         runId: me.runId || null,
         sessionId: me.sessionId || null,
         detail: me.detail || me.summary || me.kind || 'major event',
-        refs: Array.isArray(me.refs) ? me.refs : []
+        refs: Array.isArray(me.refs) ? me.refs : [],
+        windowRelation: meWindowRelation,
+        ...(meTimestampMissing ? { timestampMissing: true } : {}),
+        triggersAlert: meTriggersAlert
       })
     }
     for (const u of unitList) {
@@ -3646,7 +4242,7 @@ export function evaluateFromBundle({
 
   // --- 10. Single authoritative v2 scoring via scoreDeliveries (NEVER override scores!) ---
   const p0EventsForScorer = majorEvents
-    .filter(m => m.severity === 'P0')
+    .filter(m => m.severity === 'P0' && m.triggersAlert !== false)
     .map(m => ({ kind: m.kind, severity: 'P0', deliveryKey: m.deliveryKey, detail: m.detail }))
   const guardDeniedEventsForScorer = scopedAgentKitEvents
     .filter(e => e.kind === 'guard_denied')
@@ -3789,11 +4385,25 @@ export function evaluateFromBundle({
     reportTimeLocks: reportTimeLocks || [],
     bundle,
     annotations: mergedAnnotations,
+    targetSessionIds: scopedSessionIds,
     allSessionIds,
-    agentKitEvents,
+    agentKitEvents: scopedAgentKitEvents,
     localEvidence: effLocalEv,
     sessionKeyToId
   })
+  const fullVersionEvidence = includeFactSet
+    ? buildVersionEvidence({
+      reportTimeLock: skillsLock,
+      reportTimeLocks: reportTimeLocks || [],
+      bundle,
+      annotations: mergedAnnotations,
+      targetSessionIds: allSessionIds,
+      allSessionIds,
+      agentKitEvents,
+      localEvidence: effLocalEv,
+      sessionKeyToId
+    })
+    : versionEvidence
 
   const targetReportForCov = targetRunId ? runRetroList[0] || null : null
   const scopeCov = targetRunId
@@ -3841,7 +4451,7 @@ export function evaluateFromBundle({
     runs: Math.max(droppedInvalidTimestampRuns, droppedInvalidTimestampRunList),
     sessions: droppedInvalidTimestampSessions,
     requests: dedupedReqInfo.invalidTimestampCount,
-    events: Number(effLocalEv.invalidTimestampEvents || 0),
+    events: Number(effLocalEv.invalidTimestampEvents || 0) + missingTimestampEventCount,
     prs: Number(ghSummary?.invalidTimestampPrs || 0),
     deliveries: droppedInvalidTimestampDeliveries
   }
@@ -3884,6 +4494,7 @@ export function evaluateFromBundle({
   if (bundleDuplicateDeliveryKeys.length > 0) pushBlindSpot(`duplicate_delivery_keys:${bundleDuplicateDeliveryKeys.join(',')}`)
   if (attributionSummary.conflictSessions > 0) pushBlindSpot(`attribution_conflicts:${attributionSummary.conflictSessions}`)
   if (allSourceErrors.length > 0) pushBlindSpot(`source_errors:${allSourceErrors.length}`)
+  if (missingTimestampEventCount > 0) pushBlindSpot(`events_missing_timestamp:${missingTimestampEventCount}`)
   for (const u of scopedUnits) for (const bs of u.blindSpots || []) pushBlindSpot(bs)
 
   const coverage = {
@@ -3936,7 +4547,7 @@ export function evaluateFromBundle({
   const scopeKey = computeScopeKey({
     target,
     scopeKind: effectiveScopeKind,
-    selectedIds: effectiveSelectedIds,
+    selectedIds: canonicalSelectedIds,
     projectKeys
   })
   const metricMode = `gapMs=${effectiveGap}|timelineMode=${effectiveTimelineMode}|threshold=${scoreRes.alertPolicy.scoreThreshold ?? 'none'}|granularity=${hasRequestLevel ? 'request' : 'session_summary'}`
@@ -3952,7 +4563,9 @@ export function evaluateFromBundle({
     scopeKey,
     metricMode,
     dedupeKey,
-    currentScoreLow: finalScoreLow
+    currentScoreLow: finalScoreLow,
+    windowStartMs: winStartMs,
+    windowEndMs: winEndMs
   })
 
   const jskSummary = targetRunId
@@ -3990,11 +4603,16 @@ export function evaluateFromBundle({
       scope: target?.scope || effectiveScopeKind,
       scopeKind: effectiveScopeKind,
       projects: projectKeys,
-      selectedIds: effectiveSelectedIds,
+      selectedIds: canonicalSelectedIds,
       windowStartMs: winStartMs,
       windowEndMs: winEndMs,
       timelineMode: effectiveTimelineMode,
       gapMs: effectiveGap
+    },
+    initialSelection: {
+      scopeKind: effectiveScopeKind,
+      selectedIds: canonicalSelectedIds,
+      project: projectKeys.length === 1 ? projectKeys[0] : 'all'
     },
     // Authoritative v2 scoring fields:
     status: finalStatus,
@@ -4088,7 +4706,7 @@ export function evaluateFromBundle({
         agentKitEvents,
         allMajorEvents,
         mergeGateRecords,
-        versionEvidence,
+        versionEvidence: fullVersionEvidence,
         attributionBySessionId,
         projectKeys,
         winStartMs,
@@ -4101,6 +4719,7 @@ export function evaluateFromBundle({
         effectiveSnapshotAt,
         effectiveScopeKind,
         effectiveSelectedIds,
+        canonicalSelectedIds,
         target,
         canonRepo,
         canonDeliveryKey
@@ -4138,6 +4757,8 @@ export function renderEvaluationMarkdown(ev) {
       scoreHigh: ev.scoreHigh,
       dimensions: ev.dimensions,
       metrics: ev.metrics,
+      partialMetrics: ev.partialMetrics,
+      deliveries: ev.deliveries,
       alert: ev.alert,
       alertPolicy: ev.alertPolicy,
       riskEvents: ev.riskEvents,
@@ -4419,6 +5040,9 @@ async function main() {
 
   if (values.bundle) {
     bundle = loadBundle(values.bundle)
+    if (Array.isArray(bundle._sourceErrors) && bundle._sourceErrors.length) {
+      sourceErrors.push(...bundle._sourceErrors)
+    }
     if (values.run) {
       const rawRunRetros = bundle.runRetros || {}
       const keyedReport = rawRunRetros[values.run]
@@ -4811,7 +5435,7 @@ async function main() {
   const projectLabel = projectLabelsList.length > 1 ? `multi-${projectLabelsList.length}` : projectLabelsList[0]
 
   const evSinceMs = windowSpec.startMs
-  const evUntilMs = windowSpec.mode === 'sliding' || windowSpec.label === 'yesterday' ? windowSpec.endMs : null
+  const evUntilMs = windowSpec.endMs
   const localEvidence = loadLocalJskEvidence(allEvalRoots, { sinceMs: evSinceMs, untilMs: evUntilMs })
   const reportTimeLocks = allEvalRoots.map(loadSkillsLock).filter(Boolean)
   const skillsLock = reportTimeLocks[0] || loadSkillsLock(repoRoot)
@@ -4822,12 +5446,13 @@ async function main() {
   const outDir = values.out ? resolve(values.out) : defaultOutDir(projectLabel)
   const ledgerDir = values['ledger-dir'] ? resolve(values['ledger-dir']) : outDir
   const ledgerPath = join(ledgerDir, 'ledger.jsonl')
-  const priorLedgerEntries = readJsonlLines(ledgerPath)
+  const priorLedgerEntries = readJsonlLines(ledgerPath, { strict: true })
 
   const target = {
     scope: values.run ? 'run' : values.worktree ? 'worktree' : 'project',
     project: projectLabel,
     projects: projectLabelsList,
+    projectScopeAll: projectFilters.includes('all'),
     projectId: projectMeta?.id || null,
     worktree: values.worktree ? resolve(values.worktree) : null,
     runId: values.run || null,

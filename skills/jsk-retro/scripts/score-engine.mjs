@@ -2735,12 +2735,21 @@ export function renderV2MarkdownReport(ev) {
   if (evidenceDeliveries.length) {
     lines.push('## 交付证据摘要（原反例 / 新增回归 / 末审增量 / 返修链）', '')
     for (const d of evidenceDeliveries) {
-      lines.push(`- \`${d.key}\`：原反例 ${d.originalBlockers?.length || 0} 条 / 新增回归 ${d.newRegressions?.length || 0} 条 / 轮次 ${d.reviewRounds?.length || 0} 轮 / 返修链 ${d.reworkChains?.length || 0} 条${d.postReviewDelta ? ` / 末审增量：${d.postReviewDelta.kind || 'unknown'}（${d.postReviewDelta.filesChanged ?? '?'} 文件 +${d.postReviewDelta.insertions ?? '?'}/-${d.postReviewDelta.deletions ?? '?'}）` : ''}`)
+      lines.push(`- \`${d.key}\`：原反例 ${d.originalBlockers?.length || 0} 条 / 新增回归 ${d.newRegressions?.length || 0} 条 / 轮次 ${d.reviewRounds?.length || 0} 轮 / 返修链 ${d.reworkChains?.length || 0} 条${d.postReviewDelta ? ` / 末审增量：${d.postReviewDelta.kind || 'unknown'}（${d.postReviewDelta.filesChanged ?? '?'} 文件 +${d.postReviewDelta.insertions ?? '?'}/-${d.postReviewDelta.deletions ?? '?'}${d.postReviewDelta.verifier ? ` · 核销者：${d.postReviewDelta.verifier}` : ''}${d.postReviewDelta.receipt ? ` · 回执：${d.postReviewDelta.receipt}` : ''}${d.postReviewDelta.exception ? ` · 例外：${d.postReviewDelta.exception}` : ''}）` : ''}`)
+      if (d.postReviewDelta?.summary) {
+        lines.push(`  - [末审增量说明] ${d.postReviewDelta.summary}`)
+      }
       for (const b of d.originalBlockers || []) {
         lines.push(`  - [原反例 ${b.id ?? '—'}] ${b.status} · 入口：${b.entry || '—'} · 条件：${b.condition || '—'} · 回执：${b.verificationReceipt || '—'}`)
       }
       for (const r of d.newRegressions || []) {
         lines.push(`  - [新增回归 ${r.id ?? '—'}] ${r.status} · 入口：${r.entry || '—'} · 条件：${r.condition || '—'} · 回执：${r.verificationReceipt || '—'}`)
+      }
+      for (const rr of d.reviewRounds || []) {
+        lines.push(`  - [审查轮次 R${rr.round ?? '?'}] ${rr.verdict || '—'} · 候选树：${rr.candidateTreeSha ? rr.candidateTreeSha.slice(0, 12) : '—'} · 回执：${rr.receipt || '—'}`)
+      }
+      for (const rc of d.reworkChains || []) {
+        lines.push(`  - [返修链 ${rc.kind || 'unknown'}] ${rc.status || '—'} · 角色：${rc.role || '—'} · 会话：${rc.sessionId || '—'}${rc.dispatchId ? ` · 派工：${rc.dispatchId}` : ''}${rc.successor ? ` · 后继：${rc.successor}` : ''}${rc.receipt ? ` · 回执：${rc.receipt}` : ''}`)
       }
     }
     lines.push('')
