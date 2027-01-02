@@ -207,18 +207,21 @@ export function resolveReworkLoopCounts(eg, findings = []) {
     const isTruncated = Boolean(eg.truncated || eg.coverage?.truncated)
     const reworkKeys = new Set()
     const errorKeys = new Set()
+    const seenDetailLoopIds = new Set()
     eg.loops.forEach((loop, idx) => {
       if (!loop || typeof loop !== 'object') return
       const kind = String(loop.kind || 'loop').toLowerCase()
+      const rawLoopId = loop.id || loop.loopId || null
+      if (rawLoopId) seenDetailLoopIds.add(`id:${rawLoopId}`)
       const key = loop.sessionId
         ? `${kind}:sid:${loop.sessionId}`
-        : (loop.id || loop.loopId ? `id:${loop.id || loop.loopId}` : `idx:${idx}`)
+        : (rawLoopId ? `id:${rawLoopId}` : `idx:${idx}`)
       if (isErrorStreakLoop(loop)) errorKeys.add(key)
       else reworkKeys.add(key)
     })
     if (isTruncated) {
-      for (const id of topRwIds) reworkKeys.add(id)
-      for (const id of topErrIds) errorKeys.add(id)
+      for (const id of topRwIds) if (!seenDetailLoopIds.has(id)) reworkKeys.add(id)
+      for (const id of topErrIds) if (!seenDetailLoopIds.has(id)) errorKeys.add(id)
     }
     const reworkLoopCount = isTruncated
       ? Math.max(reworkKeys.size, pingPongHit ? 1 : 0)

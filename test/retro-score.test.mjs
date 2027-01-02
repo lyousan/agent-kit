@@ -680,4 +680,32 @@ test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping r
     assert.equal(preservedP0.rawMetrics.loopCount, 2)
     assert.equal(preservedP0.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
   }
+
+  // 10. W2 R3 #4b mixed-key regression: truncated loops keyed by sessionId + topIssues pointing to same loopIds must NOT double count
+  const mixedKeyUnit = makeHealthyRun({
+    id: 'run_mixed_key_trunc',
+    eventGraphSummary: {
+      loopCount: 2,
+      truncated: true,
+      topIssues: [
+        { nodeId: 'n1', loopId: 'loop_rw_1', kind: 'loop', label: 'rework 1' },
+        { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: 'err 0' }
+      ],
+      loops: [
+        { id: 'loop_rw_1', kind: 'cross_agent_rework', sessionId: 'W', rounds: 2 },
+        { id: 'loop_err_0', kind: 'internal_error_streak', sessionId: 'E', rounds: 3 }
+      ]
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }]
+  })
+  const mixedKeyScored = scoreUnit(mixedKeyUnit)
+  assert.equal(mixedKeyScored.rawMetrics.loopCount, 1)
+  assert.equal(mixedKeyScored.rawMetrics.excludedErrorLoopCount, 1)
+  assert.equal(mixedKeyScored.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  const mixedKeyEval = aggregateEvaluation({
+    target: { scope: 'run', project: 'demo', runId: 'run_mixed_key_trunc' },
+    units: [mixedKeyUnit],
+    coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
+  })
+  assert.equal(mixedKeyEval.alert.exitCode, 0)
 })
