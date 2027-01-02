@@ -146,34 +146,48 @@ test('eval-flow CLI joins events.jsonl via sha256, handles deleted worktree, wri
   const { root, outDir } = makeFixtureRepo(t)
   const deletedWt = join(root, 'does-not-exist-worktree')
   const bundleOk = join(outDir, 'bundle-ok.json')
+  const testSnapIso = new Date().toISOString()
   writeFileSync(bundleOk, JSON.stringify(makeBundle(root, deletedWt, { badRun: false })))
 
   const okRes = spawnSync(process.execPath, [
-    script, '--worktree', deletedWt, '--bundle', bundleOk, '--out', outDir, '--no-gh', '--json'
+    script, '--worktree', deletedWt, '--bundle', bundleOk, '--snapshot-at', testSnapIso, '--out', outDir, '--no-gh', '--json'
   ], { encoding: 'utf8' })
   assert.equal(okRes.status, 0, okRes.stderr)
   const okJson = JSON.parse(okRes.stdout)
+  assert.equal(okJson.schemaVersion, '2.0.0')
+  assert.equal(okJson.formulaVersion, '2.0.0')
   assert.equal(okJson.alert.exitCode, 0)
   assert.equal(okJson.flowCohort.count, 1)
   assert.equal(okJson.standaloneCohort.count, 1)
   assert.equal(okJson.excludedTrivialCount, 1)
   assert.equal(okJson.skillsLock.primaryHash, 'deadbeef0123456789abcdef')
-  assert.ok(okJson.positiveEndorsements.some(e => e.code === 'guard_saved'))
+  // A04: guard_denied alone MUST NOT auto-endorse guard_saved
+  assert.deepEqual(okJson.positiveEndorsements, [])
+  assert.equal(okJson.guardSummary.guardDeniedCount, 1)
+  assert.equal(okJson.guardSummary.status, 'needs_review')
   assert.ok(okJson.confidence.blindSpots.includes('target_worktree_deleted_using_main_repo_fallback'))
+  assert.ok(okJson.confidence.blindSpots.includes('request_level_granularity_missing'))
   assert.ok(existsSync(okJson.paths.ledger))
 
   const bundleBad = join(outDir, 'bundle-bad.json')
-  writeFileSync(bundleBad, JSON.stringify(makeBundle(root, deletedWt, { badRun: true })))
+  const badObj = makeBundle(root, deletedWt, { badRun: true })
+  badObj.sessions.items[0].sessionId = 'coord-bad'
+  badObj.runRetros.run_test_1.subject.coordinatorLink.sessionId = 'coord-bad'
+  badObj.runRetros.run_test_1.breakdowns.bottlenecks = [{ sessionId: 'coord-bad', wallMs: 150_000, sharePct: 50 }]
+  badObj.runRetros.run_test_1.breakdowns.topSessions = [{ sessionId: 'coord-bad', sharePct: 50 }]
+  writeFileSync(bundleBad, JSON.stringify(badObj))
   const badRes = spawnSync(process.execPath, [
-    script, '--worktree', deletedWt, '--bundle', bundleBad, '--out', outDir, '--no-gh', '--json'
+    script, '--worktree', deletedWt, '--bundle', bundleBad, '--snapshot-at', testSnapIso, '--out', outDir, '--no-gh', '--json'
   ], { encoding: 'utf8' })
   assert.equal(badRes.status, 2, badRes.stderr)
   const badJson = JSON.parse(badRes.stdout)
   assert.equal(badJson.alert.triggered, true)
+  assert.ok(badJson.majorEvents.some(m => m.kind === 'coordinator_guard_miss_or_compaction'))
   assert.ok(badJson.paths.report && existsSync(badJson.paths.report))
+  // Same scope/window/metricMode replayed -> ledger deduplicates in place (1 line, not 2!)
   const ledgerLines = readFileSync(okJson.paths.ledger, 'utf8').trim().split('\n')
-  assert.equal(ledgerLines.length, 2)
-  assert.match(readFileSync(badJson.paths.report, 'utf8'), /# \/jsk-retro Flow 健康度复盘/)
+  assert.equal(ledgerLines.length, 1)
+  assert.match(readFileSync(badJson.paths.report, 'utf8'), /# \/jsk-retro v2/)
 })
 
 test('eval-flow CLI exits 1 on invalid args', () => {
@@ -210,7 +224,9 @@ test('eval-flow --run without --project/--worktree infers projectMeta & repoRoot
   assert.equal(data.target.project, 'demo')
   assert.equal(data.target.projectId, 'proj-1')
   assert.equal(data.skillsLock.primaryHash, 'deadbeef0123456789abcdef')
-  assert.ok(data.positiveEndorsements.some(e => e.code === 'guard_saved'))
+  assert.deepEqual(data.positiveEndorsements, [])
+  assert.equal(data.guardSummary.guardDeniedCount, 1)
+  assert.equal(data.guardSummary.status, 'needs_review')
   assert.ok(data.confidence.blindSpots.includes('target_worktree_deleted_using_main_repo_fallback'))
   // FLAGSHIP_MODEL_RE alignment: gemini-4-neon-xhigh matched as flagship scout spend (> $2)
   assert.ok(data.anomalies.some(a => a.code === 'process_overkill_or_tier_mismatch'))
@@ -346,10 +362,8 @@ test('eval-flow degrades deleted-worktree uncommitted_only/zero-window codeOutpu
   ], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   const data = JSON.parse(res.stdout)
-  assert.equal(data.flowCohort.dimensions.roi, 100)
+  assert.equal(data.units[0].rawMetrics.codeAttribution, 'unavailable')
   assert.ok(!data.anomalies.some(a => a.code === 'high_spend_low_yield'))
-  assert.ok(!data.anomalies.some(a => a.code === 'initial_overhead_bloat'))
-  assert.ok(!data.anomalies.some(a => a.code === 'tool_io_flood'))
   assert.ok(!data.confidence.blindSpots.includes('event_graph_inbox_unavailable'))
 })
 
@@ -474,7 +488,7 @@ test('R4: deleted --worktree recovered run with empty report.workspacePaths degr
   ], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   const data = JSON.parse(res.stdout)
-  assert.equal(data.flowCohort.dimensions.roi, 100)
+  assert.equal(data.units[0].score, null)
   assert.equal(data.units[0].rawMetrics.codeAttribution, 'unavailable')
   assert.ok(data.confidence.blindSpots.includes('code_output_unavailable:run_test_1'))
 })
@@ -533,7 +547,7 @@ console.log(JSON.stringify({
   const data = JSON.parse(res.stdout)
   assert.equal(data.units[0].rawMetrics.filesChanged, 3)
   assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
-  assert.equal(data.flowCohort.dimensions.roi, 100)
+  assert.equal(data.units[0].score, null)
 
   const calls = readFileSync(callsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   const retroCalls = calls.filter(c => c[0] === 'retro')
@@ -658,7 +672,7 @@ test('R7 & R8: checkpoint/merge-gate events attribute by sessionKey only and nev
   const bundleFile = join(outDir, 'r7-r8-bundle.json')
   writeFileSync(bundleFile, JSON.stringify(bundle))
 
-  // Project scope: run_A gets -8 (checkpoint) -6 (merge_gate) = 86; run_B gets 100 (pending/timeout/unattributed ignored)
+  // Project scope: run_A attributes checkpoint=2 & merge_gate blocked=2; run_B stays 0 (pending/timeout/unattributed ignored)
   const projRes = spawnSync(process.execPath, [
     script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8' })
@@ -666,20 +680,25 @@ test('R7 & R8: checkpoint/merge-gate events attribute by sessionKey only and nev
   const projData = JSON.parse(projRes.stdout)
   const uA = projData.units.find(u => u.id === 'run_A')
   const uB = projData.units.find(u => u.id === 'run_B')
-  assert.equal(uA.dimensions.flow, 86)
-  assert.equal(uB.dimensions.flow, 100)
+  assert.equal(uA.jsk.checkpointConflicts, 2)
+  assert.equal(uA.jsk.mergeGateBlockedCount, 2)
+  assert.equal(uB.jsk.checkpointConflicts, 0)
+  assert.equal(uB.jsk.mergeGateBlockedCount, 0)
+  assert.equal(uB.jsk.mergeGatePendingCount, 4)
+  assert.equal(uB.jsk.mergeGateTimeoutCount, 2)
   assert.equal(projData.jskSummary.checkpointConflicts, 4) // includes unattributed in project summary
   assert.equal(projData.jskSummary.mergeGateBlockedCount, 2)
   assert.equal(projData.jskSummary.mergeGatePendingCount, 4)
   assert.equal(projData.jskSummary.mergeGateTimeoutCount, 2)
 
-  // Single --run B: does NOT inherit unattributed whole-repo checkpoint conflicts in score OR jskSummary
+  // Single --run B: does NOT inherit unattributed whole-repo checkpoint conflicts in jsk or jskSummary
   const runBRes = spawnSync(process.execPath, [
     script, '--run', 'run_B', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8' })
   assert.equal(runBRes.status, 0, runBRes.stderr)
   const runBData = JSON.parse(runBRes.stdout)
-  assert.equal(runBData.units[0].dimensions.flow, 100)
+  assert.equal(runBData.units[0].jsk.checkpointConflicts, 0)
+  assert.equal(runBData.units[0].jsk.mergeGateBlockedCount, 0)
   assert.equal(runBData.jskSummary.checkpointConflicts, 0)
   assert.equal(runBData.jskSummary.mergeGateBlockedCount, 0)
   assert.equal(runBData.jskSummary.mergeGatePendingCount, 4)
@@ -916,7 +935,7 @@ if (args[0] === 'retro' && args.includes('--run')) {
       startedAt: isNew ? ${JSON.stringify(newerIso)} : ${JSON.stringify(olderIso)},
       endedAt: isNew ? ${JSON.stringify(newerIso)} : ${JSON.stringify(olderIso)},
       linkCounts: { exact: 2, inferred: 0, unlinked: 0 },
-      coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 }
+      coordinatorLink: { sessionId: isNew ? 'coord-new-p0' : 'coord-1', status: 'bound_exact', compactionCount: isNew ? 1 : 0 }
     },
     facts: {
       totalTokens: 150_000, estimatedCostUsd: 1.0, costCoveragePct: 100,
@@ -1001,7 +1020,7 @@ console.log('{}')
   assert.equal(res.status, 0, res.stderr)
   const data = JSON.parse(res.stdout)
   assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
-  assert.equal(data.flowCohort.dimensions.roi, 75)
+  assert.equal(data.units[0].rawMetrics.filesChanged, 0)
   assert.ok(data.anomalies.some(a => a.code === 'high_spend_low_yield'))
 })
 
@@ -1060,13 +1079,13 @@ test('Round 2 #5 & #6 (R7a/R7b): explicit event.runId blocks cross-run inheritan
   const dataA = JSON.parse(resA.stdout)
   assert.ok(dataA.anomalies.some(a => a.code === 'coordinator_guard_miss_or_compaction' && a.severity === 'P0'))
 
-  // R7b: run_W must pick up worker-hidden's 2 checkpoint conflicts via sessions.items -> flow 92 (both --run and --project)
+  // R7b: run_W must pick up worker-hidden's 2 checkpoint conflicts via sessions.items (both --run and --project)
   const resW = spawnSync(process.execPath, [
     script, '--run', 'run_W', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8' })
   assert.equal(resW.status, 0, resW.stderr)
   const dataW = JSON.parse(resW.stdout)
-  assert.equal(dataW.units[0].dimensions.flow, 92)
+  assert.equal(dataW.units[0].jsk.checkpointConflicts, 2)
   assert.equal(dataW.jskSummary.checkpointConflicts, 2)
 
   const resProj = spawnSync(process.execPath, [
@@ -1074,7 +1093,7 @@ test('Round 2 #5 & #6 (R7a/R7b): explicit event.runId blocks cross-run inheritan
   ], { encoding: 'utf8' })
   assert.equal(resProj.status, 2) // due to run_A's P0
   const dataProj = JSON.parse(resProj.stdout)
-  assert.equal(dataProj.units.find(u => u.id === 'run_W').dimensions.flow, 92)
+  assert.equal(dataProj.units.find(u => u.id === 'run_W').jsk.checkpointConflicts, 2)
 })
 
 test('Round 3 #1 (R2/R6): live --run retry returning {} or mismatched subject.id exits 1 instead of silently using initial fetch', t => {
@@ -1220,12 +1239,10 @@ test('v1.1 Gain 2a: deduplicates coordinator twin session:* run and promotes str
   assert.deepEqual(ids, ['run_hybrid_parent', 'session:independent-subagent-tree', 'session:solo-unrelated-1'])
 
   const parentUnit = data.units.find(u => u.id === 'run_hybrid_parent')
-  assert.equal(parentUnit.dimensions.roi, 100)
   assert.equal(parentUnit.rawMetrics.codeAttribution, 'worktree_window')
   assert.equal(parentUnit.rawMetrics.filesChanged, 69)
   assert.equal(parentUnit.rawMetrics.totalChangedLines, 16483)
   assert.equal(parentUnit.rawMetrics.costPer100LinesUsd, 0.18)
-  assert.ok(!parentUnit.deductions.some(d => d.id === 'roi.cost_per_100_lines'))
 })
 
 test('v1.1 Gain 2b: deduplicates child worker session:* runs and nested parentSessionId subagents without dropping independent sessions', t => {
@@ -1408,27 +1425,27 @@ if (args[0] === 'retro' && args.includes('--run')) {
 console.log('{}')
 `, { mode: 0o755 })
 
-  // 1. Scope mode with full enrichment: 5 loops = 3 err + 2 rework -> loopCount=2 (P0, exit 2), hidden worker deduped
+  // 1. Scope mode with full enrichment: 5 loops = 3 err + 2 rework -> loopCount=2 (P1 diagnostic), hidden worker deduped
   const scopeRes = spawnSync(process.execPath, [
     script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
     '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'full_2rw' } })
-  assert.equal(scopeRes.status, 2, scopeRes.stderr)
+  assert.equal(scopeRes.status, 0, scopeRes.stderr)
   const scopeData = JSON.parse(scopeRes.stdout)
   assert.deepEqual(scopeData.units.map(u => u.id), ['run_live_v11'])
   assert.equal(scopeData.units[0].rawMetrics.loopCount, 2)
   assert.equal(scopeData.units[0].rawMetrics.excludedErrorLoopCount, 3)
-  assert.equal(scopeData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+  assert.equal(scopeData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
 
-  // 2. Single --run mode with full enrichment also produces loopCount=2 (P0, exit 2)
+  // 2. Single --run mode with full enrichment also produces loopCount=2 (P1 diagnostic)
   const runRes = spawnSync(process.execPath, [
     script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'full_2rw' } })
-  assert.equal(runRes.status, 2, runRes.stderr)
+  assert.equal(runRes.status, 0, runRes.stderr)
   const runData = JSON.parse(runRes.stdout)
   assert.equal(runData.units[0].rawMetrics.loopCount, 2)
   assert.equal(runData.units[0].rawMetrics.excludedErrorLoopCount, 3)
-  assert.equal(runData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+  assert.equal(runData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
 
   // Verify mock CLI actually received --detail full --include-event-graph in BOTH scope and --run modes
   const loggedCalls = readFileSync(runCallsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
@@ -1438,7 +1455,7 @@ console.log('{}')
     assert.ok(callArgs.includes('--include-event-graph'), JSON.stringify(callArgs))
   }
 
-  // 3. Fallback when run detail fetch fails: stays at proven lower bound loopCount=1 (P1, exit 0), never false P0 (5-3=2)
+  // 3. Fallback when run detail fetch fails: stays at proven lower bound loopCount=1 (P2 diagnostic, never false 5-3=2)
   const failRes = spawnSync(process.execPath, [
     script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'fail' } })
@@ -1446,9 +1463,9 @@ console.log('{}')
   const failData = JSON.parse(failRes.stdout)
   assert.equal(failData.units[0].rawMetrics.loopCount, 1)
   assert.equal(failData.units[0].rawMetrics.excludedErrorLoopCount, 3)
-  assert.equal(failData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  assert.equal(failData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P2')
 
-  // 4. Truncated eventGraph.loops returning only 3 errors + ping_pong_loop finding: keeps proven lower bound 1 (P1, not 0) + event_graph_truncated blindSpot
+  // 4. Truncated eventGraph.loops returning only 3 errors + ping_pong_loop finding: keeps proven lower bound 1 (P2, not 0) + event_graph_truncated blindSpot
   const truncRes = spawnSync(process.execPath, [
     script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
   ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'truncated_3err' } })
@@ -1456,7 +1473,7 @@ console.log('{}')
   const truncData = JSON.parse(truncRes.stdout)
   assert.equal(truncData.units[0].rawMetrics.loopCount, 1)
   assert.equal(truncData.units[0].rawMetrics.excludedErrorLoopCount, 3)
-  assert.equal(truncData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  assert.equal(truncData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P2')
   assert.ok(truncData.confidence.blindSpots.includes('event_graph_truncated'), JSON.stringify(truncData.confidence.blindSpots))
 })
 
@@ -1510,7 +1527,6 @@ test('W2 R1 #1: coordinator twin codeOutput NEVER overwrites existing-worktree e
     assert.equal(res.status, 0, res.stderr)
     const data = JSON.parse(res.stdout)
     assert.deepEqual(data.units.map(u => u.id), [parentRun.subject.id])
-    assert.equal(data.units[0].dimensions.roi, 75, `${attr} real zero-change must keep ROI=75`)
     assert.equal(data.units[0].rawMetrics.filesChanged, 0)
     assert.ok(data.anomalies.some(a => a.code === 'high_spend_low_yield'), `${attr} must still report high_spend_low_yield`)
   }
@@ -1658,8 +1674,7 @@ test('W2 R1 #3: promoted twin codeOutput sets costPer100LinesUsd to null when pa
   const data = JSON.parse(res.stdout)
   assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
   assert.equal(data.units[0].rawMetrics.costPer100LinesUsd, null)
-  assert.equal(data.units[0].dimensions.roi, 100)
-  assert.ok(!data.units[0].deductions.some(d => d.id === 'roi.cost_per_100_lines'))
+  assert.equal(data.units[0].score, null)
 })
 
 test('W2 R2 #2a: twin codeOutput is NOT promoted to remaining Run A when explicit runId conflicts or time spans are disjoint', t => {
@@ -1773,9 +1788,9 @@ test('W2 R2 #2b: transitive parentSessionId closure never leaks child worker wit
   const data = JSON.parse(res.stdout)
   const uA = data.units.find(u => u.id === 'run_A')
   const uB = data.units.find(u => u.id === 'run_B')
-  assert.equal(uA.dimensions.flow, 100, 'run_A must NOT inherit worker-B skill_drift via shared coordinator closure')
+  assert.equal(uA.jsk.skillDriftCount, 0, 'run_A must NOT inherit worker-B skill_drift via shared coordinator closure')
   assert.ok(!uA.anomalies.some(a => a.code === 'skill_drift_detected'))
-  assert.equal(uB.dimensions.flow, 85)
+  assert.equal(uB.jsk.skillDriftCount, 1)
   assert.ok(uB.anomalies.some(a => a.code === 'skill_drift_detected' && a.severity === 'P0'))
 })
 
@@ -1806,4 +1821,606 @@ test('W2 R2 #4c: offline --bundle setting only eventGraph.coverage.truncated=tru
   const data = JSON.parse(res.stdout)
   assert.equal(data.units[0].rawMetrics.loopCount, 1)
   assert.ok(data.confidence.blindSpots.includes('event_graph_truncated'), JSON.stringify(data.confidence.blindSpots))
+})
+
+
+// === Stage 2 v2 Comprehensive Desensitized Tests (P01–P17) ===
+
+import { buildShortLabels, computeLedgerDedupeKey, dedupeRequests, discoverGitDeliveries, evaluateFromBundle, writeFileAtomic } from '../skills/jsk-retro/scripts/eval-flow.mjs'
+
+const SNAP_ISO = '2027-01-02T08:00:00.000Z'
+const SNAP_MS = Date.parse(SNAP_ISO)
+const TREE_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+const TREE_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+const TREE_C = 'cccccccccccccccccccccccccccccccccccccccc'
+
+function makeGitRepoWithOrigin(t, remoteUrl) {
+  const root = mkdtempSync(join(tmpdir(), 'jsk-v2-repo-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  spawnSync('git', ['init', '-b', 'main'], { cwd: root })
+  spawnSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: root })
+  spawnSync('git', ['config', 'user.name', 'Dev'], { cwd: root })
+  if (remoteUrl) spawnSync('git', ['remote', 'add', 'origin', remoteUrl], { cwd: root })
+  const sessionsDir = join(root, '.git', 'jsk-sessions')
+  mkdirSync(sessionsDir, { recursive: true })
+  writeFileSync(join(root, 'skills-lock.json'), JSON.stringify({
+    version: 2,
+    skills: { 'jsk-workflow-orca': { computedHash: 'feedface0011223344556677', commit: '1111111' } }
+  }))
+  writeFileSync(join(root, 'README.md'), 'init\n')
+  spawnSync('git', ['add', 'README.md', 'skills-lock.json'], { cwd: root })
+  spawnSync('git', ['commit', '-m', 'chore: init'], {
+    cwd: root,
+    env: { ...process.env, GIT_AUTHOR_DATE: '2027-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2027-01-01T00:00:00Z' }
+  })
+  return { root, sessionsDir }
+}
+
+function makeBaseV2Delivery(overrides = {}) {
+  return {
+    repo: 'org/alpha',
+    prNumber: 101,
+    mergedAt: '2027-01-02T04:00:00.000Z',
+    mergeTreeSha: TREE_A,
+    title: 'feat: sample delivery',
+    runIds: ['run_1'],
+    sessionIds: ['sess_1'],
+    ...overrides
+  }
+}
+
+test('P01: --list-scope supports multi-select, empty selection disables generate, and previews deduped totals', t => {
+  const { root } = makeGitRepoWithOrigin(t, 'https://github.com/org/alpha.git')
+  const outDir = mkdtempSync(join(tmpdir(), 'jsk-p01-out-'))
+  t.after(() => rmSync(outDir, { recursive: true, force: true }))
+  const tBase = SNAP_MS - 3600_000
+
+  const bundle = {
+    catalog: { projects: [{ id: 'p1', name: 'alpha', path: root }], workspaces: [] },
+    runs: {
+      runs: [
+        { runId: 'run_w1', source: 'orca', objective: 'Wave 1', startedAt: tBase, endedAt: tBase + 600_000 },
+        { runId: 'run_w2', source: 'orca', objective: 'Wave 2', startedAt: tBase, endedAt: tBase + 600_000 },
+        { runId: 'run_w3', source: 'orca', objective: 'Wave 3', startedAt: tBase, endedAt: tBase + 600_000 }
+      ]
+    },
+    sessions: {
+      items: [
+        { sessionId: 's_w1', runId: 'run_w1', title: 'W1 session', startedAt: tBase, endedAt: tBase + 100_000 },
+        { sessionId: 's_w2', runId: 'run_w2', title: 'W2 session', startedAt: tBase, endedAt: tBase + 100_000 },
+        { sessionId: 's_w3', runId: 'run_w3', title: 'W3 session', startedAt: tBase, endedAt: tBase + 100_000 }
+      ]
+    },
+    requests: [
+      { requestId: 'req-1', sessionId: 's_w1', runId: 'run_w1', timestampMs: tBase + 10_000, model: 'm-a', inputTokens: 1000, outputTokens: 200, cacheWriteTokens: 100, estimatedCostUsd: 1.25 },
+      { requestId: 'req-1', sessionId: 's_w1', runId: 'run_w1', timestampMs: tBase + 10_000, model: 'm-a', inputTokens: 1000, outputTokens: 200, cacheWriteTokens: 100, estimatedCostUsd: 1.25 }, // duplicate
+      { requestId: 'req-2', sessionId: 's_w2', runId: 'run_w2', timestampMs: tBase + 20_000, model: 'm-a', inputTokens: 500, outputTokens: 100, cacheWriteTokens: 0, estimatedCostUsd: 0.75 },
+      { requestId: 'req-3', sessionId: 's_w3', runId: 'run_w3', timestampMs: tBase + 30_000, model: 'm-a', inputTokens: 2000, outputTokens: 500, cacheWriteTokens: 0, estimatedCostUsd: 3.0 }
+    ],
+    deliveries: [
+      makeBaseV2Delivery({ prNumber: 1, runIds: ['run_w1'], sessionIds: ['s_w1'] }),
+      makeBaseV2Delivery({ prNumber: 2, runIds: ['run_w2'], sessionIds: ['s_w2'] }),
+      makeBaseV2Delivery({ prNumber: 3, runIds: ['run_w3'], sessionIds: ['s_w3'] })
+    ],
+    runRetros: {
+      run_w1: { subject: { id: 'run_w1', label: 'Wave 1', startedAt: tBase, endedAt: tBase + 600_000, sessionIds: ['s_w1'] }, facts: {} },
+      run_w2: { subject: { id: 'run_w2', label: 'Wave 2', startedAt: tBase, endedAt: tBase + 600_000, sessionIds: ['s_w2'] }, facts: {} },
+      run_w3: { subject: { id: 'run_w3', label: 'Wave 3', startedAt: tBase, endedAt: tBase + 600_000, sessionIds: ['s_w3'] }, facts: {} }
+    }
+  }
+  const bundleFile = join(outDir, 'p01.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  // Full list
+  const fullRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', SNAP_ISO, '--since-hours', '24', '--until-hours', '0', '--list-scope', '--no-gh', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(fullRes.status, 0, fullRes.stderr)
+  const fullList = JSON.parse(fullRes.stdout)
+  assert.equal(fullList.items.length, 3)
+  assert.equal(fullList.totalSummary.requestCount, 3)
+  assert.equal(fullList.totalSummary.estimatedCostUsd, 5.0)
+  assert.equal(fullList.canGenerate, true)
+
+  // Multi-select W1 + W2
+  const selRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', SNAP_ISO, '--since-hours', '24', '--until-hours', '0', '--scope-kind', 'flow', '--select', 'run_w1,run_w2', '--list-scope', '--no-gh', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(selRes.status, 0, selRes.stderr)
+  const selList = JSON.parse(selRes.stdout)
+  assert.equal(selList.items.length, 3) // all options stay visible for re-selection
+  assert.equal(selList.previewSummary.sessionCount, 2)
+  assert.equal(selList.previewSummary.requestCount, 2)
+  assert.equal(selList.previewSummary.deliveryCount, 2)
+  assert.equal(selList.previewSummary.estimatedCostUsd, 2.0)
+  assert.equal(selList.canGenerate, true)
+
+  // Empty selection disables generation
+  const emptyRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', SNAP_ISO, '--since-hours', '24', '--until-hours', '0', '--select', '', '--list-scope', '--no-gh', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(emptyRes.status, 0, emptyRes.stderr)
+  const emptyList = JSON.parse(emptyRes.stdout)
+  assert.equal(emptyList.canGenerate, false)
+  assert.equal(emptyList.previewSummary.requestCount, 0)
+  assert.equal(emptyList.previewSummary.estimatedCostUsd, null)
+})
+
+test('P02: request-level [start, end) partitioning, 120,000ms vs 120,001ms, out-of-order & cacheWrite fallback dedupe', () => {
+  const b0 = Date.parse('2027-01-01T00:00:00.000Z')
+  const b1 = Date.parse('2027-01-01T12:00:00.000Z')
+  const b2 = Date.parse('2027-01-02T00:00:00.000Z')
+  const requests = [
+    // Out-of-order + boundary requests
+    { requestId: 'at-b1', sessionId: 's1', timestampMs: b1, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+    { requestId: 'pre-b1', sessionId: 's1', timestampMs: b1 - 60_000, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+    { requestId: 'pre-b1', sessionId: 's1', timestampMs: b1 - 60_000, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 }, // dup
+    { requestId: 'after-b1-120s', sessionId: 's1', timestampMs: b1 + 120_000, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+    { requestId: 'after-120001ms', sessionId: 's1', timestampMs: b1 + 240_001, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+    { requestId: 'before-b0', sessionId: 's1', timestampMs: b0 - 1, model: 'm', inputTokens: 999, outputTokens: 0, estimatedCostUsd: 9.9 },
+    { requestId: 'at-b2', sessionId: 's1', timestampMs: b2, model: 'm', inputTokens: 999, outputTokens: 0, estimatedCostUsd: 9.9 },
+    // Fallback dedupe distinguishes different cacheWriteTokens
+    { sessionId: 's2', timestampMs: b0 + 10_000, model: 'm', inputTokens: 50, outputTokens: 10, cacheWriteTokens: 100, estimatedCostUsd: 0.05 },
+    { sessionId: 's2', timestampMs: b0 + 10_000, model: 'm', inputTokens: 50, outputTokens: 10, cacheWriteTokens: 200, estimatedCostUsd: 0.05 },
+    { sessionId: 's2', timestampMs: b0 + 10_000, model: 'm', inputTokens: 50, outputTokens: 10, cacheWriteTokens: 200, estimatedCostUsd: 0.05 } // dup
+  ]
+
+  const dd = dedupeRequests(requests)
+  assert.equal(dd.duplicateCount, 2)
+  assert.equal(dd.unique.length, 8)
+
+  const mkEval = (s, e) => evaluateFromBundle({
+    bundle: { catalog: { projects: [{ id: 'p1', name: 'alpha' }], workspaces: [] }, runs: { runs: [] }, sessions: { items: [] }, requests, deliveries: [], runRetros: {} },
+    target: { project: 'alpha', windowStart: new Date(s).toISOString(), windowEnd: new Date(e).toISOString() },
+    windowBounds: { startMs: s, endMs: e, strictFilter: true },
+    snapshotAt: SNAP_ISO
+  })
+
+  const w1 = mkEval(b0, b1)
+  const w2 = mkEval(b1, b2)
+  const wAll = mkEval(b0, b2)
+  assert.equal(w1.windowResources.tokens.requestCount, 3) // pre-b1 + two distinct s2 requests
+  assert.equal(w2.windowResources.tokens.requestCount, 3) // at-b1 + after-b1-120s + after-120001ms
+  assert.equal(wAll.windowResources.tokens.requestCount, 6)
+  assert.equal(w1.windowResources.tokens.requestCount + w2.windowResources.tokens.requestCount, wAll.windowResources.tokens.requestCount)
+  assert.equal(w1.windowResources.tokens.addedTokens + w2.windowResources.tokens.addedTokens, wAll.windowResources.tokens.addedTokens)
+  // Exact 120,000ms interval kept; both 120,001ms and [after-120001ms, at-b2) gaps dropped in w2
+  assert.equal(w2.windowResources.proxyHours.totalMs, 120_000)
+  assert.equal(w2.windowResources.proxyHours.droppedCount, 2)
+  assert.equal(w1.windowResources.proxyHours.totalMs + w2.windowResources.proxyHours.totalMs, wAll.windowResources.proxyHours.totalMs)
+})
+
+test('P03: 5 Runs sharing 1 PR, cross-repo same PR #, 17 colliding 8-char prefixes, conflict & unbound attribution', () => {
+  // 17 colliding 8-char prefixes
+  const collidingIds = Array.from({ length: 17 }, (_, i) => `aa11bb22-${String(i).padStart(4, '0')}-abcdef`)
+  const labels = buildShortLabels(collidingIds, { minLen: 8 })
+  assert.equal(new Set(Object.values(labels)).size, 17)
+  for (const id of collidingIds) assert.ok(labels[id].length > 8, `expected extended label for ${id}`)
+
+  const t0 = SNAP_MS - 1800_000
+  const ev = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }, { id: 'p2', name: 'beta' }], workspaces: [] },
+      runs: {
+        runs: ['r1', 'r2', 'r3', 'r4', 'r5'].map(id => ({ runId: id, source: 'orca', startedAt: t0, endedAt: t0 + 10_000 }))
+      },
+      sessions: {
+        items: [
+          { sessionId: collidingIds[0], runId: 'r1', parentSessionId: null, childSessionIds: ['sub_1'] },
+          { sessionId: 'sub_1', parentSessionId: collidingIds[0], runId: 'r1' },
+          { sessionId: collidingIds[1], linkRunIds: ['r2', 'r3'] }, // conflict (multi-run)
+          { sessionId: collidingIds[2] }, // unbound
+          ...collidingIds.slice(3).map(sid => ({ sessionId: sid, runId: 'r4' }))
+        ]
+      },
+      requests: [
+        { requestId: 'q1', sessionId: collidingIds[0], timestampMs: t0 + 1000, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+        { requestId: 'q2', sessionId: collidingIds[1], timestampMs: t0 + 2000, model: 'm', inputTokens: 200, outputTokens: 0, estimatedCostUsd: 0.2 },
+        { requestId: 'q3', sessionId: collidingIds[2], timestampMs: t0 + 3000, model: 'm', inputTokens: 300, outputTokens: 0, estimatedCostUsd: 0.3 }
+      ],
+      deliveries: [
+        makeBaseV2Delivery({ repo: 'org/alpha', prNumber: 42, runIds: ['r1', 'r2', 'r3', 'r4', 'r5'], sessionIds: [collidingIds[0]] }),
+        makeBaseV2Delivery({ repo: 'org/beta', prNumber: 42, runIds: ['r5'], sessionIds: [collidingIds[3]] })
+      ],
+      runRetros: Object.fromEntries(['r1', 'r2', 'r3', 'r4', 'r5'].map(id => [id, { subject: { id, label: id }, facts: {} }]))
+    },
+    target: { project: 'all', projects: ['alpha', 'beta'], windowStart: new Date(SNAP_MS - 86400_000).toISOString(), windowEnd: SNAP_ISO },
+    windowBounds: { startMs: SNAP_MS - 86400_000, endMs: SNAP_MS, strictFilter: true },
+    snapshotAt: SNAP_ISO
+  })
+
+  // Cross-repo same PR #42 stays 2 distinct deliveries; 5 Runs share org/alpha#42 once
+  assert.deepEqual(ev.deliveries.map(d => d.key).sort(), ['org/alpha#42', 'org/beta#42'])
+  assert.equal(ev.totalMerged, 2)
+  assert.equal(new Set(Object.values(ev.scopeCatalog.shortLabels)).size, Object.keys(ev.scopeCatalog.shortLabels).length)
+  assert.equal(ev.attributionSummary.conflictSessions, 1)
+  assert.equal(ev.attributionSummary.unboundSessions, 1)
+  assert.equal(ev.windowResources.tokens.requestCount, 3) // unbound & conflict visible in full set
+
+  // Selecting single Flow r1 excludes unbound & conflict sessions
+  const evR1 = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }], workspaces: [] },
+      runs: { runs: [{ runId: 'r1', source: 'orca' }] },
+      sessions: {
+        items: [
+          { sessionId: collidingIds[0], runId: 'r1' },
+          { sessionId: collidingIds[1], linkRunIds: ['r1', 'r2'] },
+          { sessionId: collidingIds[2] }
+        ]
+      },
+      requests: [
+        { requestId: 'q1', sessionId: collidingIds[0], timestampMs: t0 + 1000, model: 'm', inputTokens: 100, outputTokens: 0, estimatedCostUsd: 0.1 },
+        { requestId: 'q2', sessionId: collidingIds[1], timestampMs: t0 + 2000, model: 'm', inputTokens: 200, outputTokens: 0, estimatedCostUsd: 0.2 },
+        { requestId: 'q3', sessionId: collidingIds[2], timestampMs: t0 + 3000, model: 'm', inputTokens: 300, outputTokens: 0, estimatedCostUsd: 0.3 }
+      ],
+      deliveries: [],
+      runRetros: { r1: { subject: { id: 'r1', label: 'r1' }, facts: {} } }
+    },
+    target: { project: 'alpha' },
+    scopeKind: 'flow',
+    selectedIds: ['r1'],
+    snapshotAt: SNAP_ISO
+  })
+  assert.equal(evR1.windowResources.tokens.requestCount, 1)
+  assert.equal(evR1.attributionSummary.excludedFromSelection.unboundSessions, 1)
+  assert.equal(evR1.attributionSummary.excludedFromSelection.conflictSessions, 1)
+})
+
+test('P04/P05/P06/P07: CLI --annotations + real Git first-parent merge/squash tree discovery + scoreOverride ignored', t => {
+  const { root, sessionsDir } = makeGitRepoWithOrigin(t, 'https://github.com/org/alpha.git')
+  const outDir = mkdtempSync(join(tmpdir(), 'jsk-p07-out-'))
+  t.after(() => rmSync(outDir, { recursive: true, force: true }))
+
+  // Create PR #10 (merge commit) and PR #11 (squash commit) inside window
+  spawnSync('git', ['checkout', '-b', 'feat/pr10'], { cwd: root })
+  writeFileSync(join(root, 'f10.js'), 'export const a = 1\n')
+  spawnSync('git', ['add', 'f10.js'], { cwd: root })
+  spawnSync('git', ['commit', '-m', 'feat: add f10'], {
+    cwd: root,
+    env: { ...process.env, GIT_AUTHOR_DATE: '2027-01-02T02:00:00Z', GIT_COMMITTER_DATE: '2027-01-02T02:00:00Z' }
+  })
+  spawnSync('git', ['checkout', 'main'], { cwd: root })
+  spawnSync('git', ['merge', '--no-ff', 'feat/pr10', '-m', 'Merge pull request #10 from org/feat/pr10'], {
+    cwd: root,
+    env: { ...process.env, GIT_AUTHOR_DATE: '2027-01-02T03:00:00Z', GIT_COMMITTER_DATE: '2027-01-02T03:00:00Z' }
+  })
+  const sha10 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim()
+  const tree10 = spawnSync('git', ['rev-parse', `${sha10}^{tree}`], { cwd: root, encoding: 'utf8' }).stdout.trim()
+
+  writeFileSync(join(root, 'f11.js'), 'export const b = 2\n')
+  spawnSync('git', ['add', 'f11.js'], { cwd: root })
+  spawnSync('git', ['commit', '-m', 'feat: squash item (#11)\n\nCloses #77'], {
+    cwd: root,
+    env: { ...process.env, GIT_AUTHOR_DATE: '2027-01-02T04:00:00Z', GIT_COMMITTER_DATE: '2027-01-02T04:00:00Z' }
+  })
+  const sha11 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim()
+  const tree11 = spawnSync('git', ['rev-parse', `${sha11}^{tree}`], { cwd: root, encoding: 'utf8' }).stdout.trim()
+
+  // Verify discoverGitDeliveries directly
+  const gitRes = discoverGitDeliveries([root], { sinceMs: SNAP_MS - 86400_000, untilMs: SNAP_MS })
+  assert.equal(gitRes.deliveries.length, 2)
+  assert.equal(gitRes.deliveries.find(d => d.prNumber === 10).mergeTreeSha, tree10)
+  assert.equal(gitRes.deliveries.find(d => d.prNumber === 11).mergeTreeSha, tree11)
+  assert.deepEqual(gitRes.deliveries.find(d => d.prNumber === 11).issues, [77])
+
+  // Record merge_gate events for PR #10 (matching tree10) and PR #11 (mismatched TREE_B)
+  writeFileSync(join(sessionsDir, 'events.jsonl'), [
+    JSON.stringify({ ts: '2027-01-02T02:55:00Z', kind: 'merge_gate', mode: 'watch', repo: 'org/alpha', prNumber: 10, outcome: 'pass', result: 'pass', headSha: sha10, treeSha: tree10, skillHash: 'hash_sess_10' }),
+    JSON.stringify({ ts: '2027-01-02T03:55:00Z', kind: 'merge_gate', mode: 'single', repo: 'org/alpha', prNumber: 11, outcome: 'pass', result: 'pass', headSha: sha11, treeSha: TREE_B, skillHash: 'hash_sess_11' })
+  ].join('\n') + '\n')
+
+  const bundle = {
+    catalog: { projects: [{ id: 'p1', name: 'alpha', path: root }], workspaces: [] },
+    runs: { runs: [] },
+    sessions: { items: [{ sessionId: 's_10' }, { sessionId: 's_11' }] },
+    requests: [
+      { requestId: 'r1', sessionId: 's_10', timestampMs: Date.parse('2027-01-02T01:00:00Z'), model: 'm', inputTokens: 1000, outputTokens: 200, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 100, estimatedCostUsd: 0.4, deliveryKey: 'org/alpha#10', effortPhase: 'initial' },
+      { requestId: 'r2', sessionId: 's_10', timestampMs: Date.parse('2027-01-02T01:01:00Z'), model: 'm', inputTokens: 500, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 1000, reasoningTokens: 0, estimatedCostUsd: 0.2, deliveryKey: 'org/alpha#10', effortPhase: 'initial' },
+      { requestId: 'r3', sessionId: 's_11', timestampMs: Date.parse('2027-01-02T03:10:00Z'), model: 'm', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 0.3, deliveryKey: 'org/alpha#11', effortPhase: 'initial' },
+      { requestId: 'r4', sessionId: 's_11', timestampMs: Date.parse('2027-01-02T03:11:00Z'), model: 'm', inputTokens: 500, outputTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 0.15, deliveryKey: 'org/alpha#11', effortPhase: 'initial' },
+      { requestId: 'r5', sessionId: 's_11', timestampMs: Date.parse('2027-01-02T03:30:00Z'), model: 'm', inputTokens: 500, outputTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 0.15, deliveryKey: 'org/alpha#11', effortPhase: 'rework' },
+      { requestId: 'r6', sessionId: 's_11', timestampMs: Date.parse('2027-01-02T03:31:00Z'), model: 'm', inputTokens: 500, outputTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 0.15, deliveryKey: 'org/alpha#11', effortPhase: 'rework' }
+    ],
+    runRetros: {}
+  }
+  const annotations = {
+    versionEvidence: { repoTimeLock: { primaryHash: 'repo_lock_prev' } },
+    deliveries: {
+      'org/alpha#10': {
+        scoreOverride: 100, // MUST be ignored!
+        m01: 'APPROVE',
+        reviewTreeSha: tree10,
+        lastReviewReceipt: 'pending_receipt',
+        chain: { reviewed: true, status: 'continuous', issues: [] },
+        owner: { reviewed: true, rounds: [] },
+        effort: { hasRework: false }
+      },
+      'org/alpha#11': {
+        m01: 'REQUEST_CHANGES',
+        m02: {
+          originalBlockers: [
+            { id: 'R1', counterexampleId: 'ce1', status: 'closed' },
+            { id: 'R1', counterexampleId: 'ce2', status: 'partial' },
+            { id: 'R9', counterexampleId: 'ce_new', status: 'new_regression' }
+          ],
+          sameTreeReruns: [{ id: 'rr1' }]
+        },
+        m03: 'REQUEST_CHANGES',
+        reviewTreeSha: TREE_C, // !== tree11
+        lastReviewReceipt: 'coord_authorized',
+        chain: { reviewed: true, status: 'continuous', issues: [] },
+        owner: { reviewed: true, rounds: [{ messageId: 'ow1', kind: 'correction', inWindow: true }] }
+      }
+    }
+  }
+  const bundleFile = join(outDir, 'p07-bundle.json')
+  const annFile = join(outDir, 'p07-ann.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+  writeFileSync(annFile, JSON.stringify(annotations))
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--annotations', annFile,
+    '--snapshot-at', SNAP_ISO, '--since-hours', '24', '--until-hours', '0',
+    '--out', outDir, '--no-gh', '--report', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.commonCount, 2)
+  assert.equal(data.totalMerged, 2)
+  assert.equal(data.isRange, true)
+  assert.equal(data.score, null)
+  assert.equal(data.metrics.M01.numerator, 1)
+  assert.equal(data.metrics.M02.numerator, 1)
+  assert.equal(data.metrics.M02.denominator, 2) // new_regression excluded
+  assert.equal(data.metrics.M04.numerator, 1) // PR10 tree10==tree10, PR11 TREE_C!=tree11
+  assert.equal(data.metrics.M05.numerator, 1) // PR10 tree10==tree10, PR11 TREE_B!=tree11
+  assert.equal(data.metrics.M09.numerator, 0)
+  assert.equal(data.metrics.M09.numeratorHigh, 1) // pending_receipt only; coord_authorized stays fail
+  assert.equal(Math.round((data.scoreHigh - data.scoreLow) * 10) / 10, 3.8) // 7.5 * 1 / 2 = 3.75 -> 3.8
+  assert.equal(data.annotationsSummary.ignoredManualOverrides, 1)
+  assert.ok(data.confidence.blindSpots.includes('manual_score_override_ignored'))
+  // Three-layer versionEvidence stays distinct (does not attribute reportTimeLock as sessionLoadedHashes)
+  assert.equal(data.versionEvidence.reportTimeLock.primaryHash, 'feedface0011223344556677')
+  assert.equal(data.versionEvidence.repoTimeLock.primaryHash, 'repo_lock_prev')
+  assert.equal(data.versionEvidence.unknownSessionCount, 2)
+  // Markdown matches JSON numbers
+  const md = readFileSync(data.paths.report, 'utf8')
+  assert.ok(md.includes(`${data.scoreLow}–${data.scoreHigh}`), `markdown missing range ${data.scoreLow}–${data.scoreHigh}`)
+
+  // All-first-pass single PR -> M01 effectiveWeight = 25
+  const fp = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [] },
+      deliveries: [makeBaseV2Delivery({ prNumber: 55 })],
+      runRetros: {}
+    },
+    annotations: {
+      deliveries: {
+        'org/alpha#55': {
+          m01: 'APPROVE',
+          reviewTreeSha: TREE_A,
+          mergeGate: { status: 'pass', passTreeSha: TREE_A },
+          chain: { reviewed: true, status: 'continuous', issues: [] },
+          owner: { reviewed: true, rounds: [] },
+          effort: { initial: { addedTokens: 1000, proxyMs: 5000 }, hasRework: false }
+        }
+      }
+    },
+    target: { project: 'alpha' },
+    snapshotAt: SNAP_ISO
+  })
+  assert.equal(fp.metrics.M01.effectiveWeight, 25)
+  assert.equal(fp.score, 100)
+})
+
+test('P09/P10/P11/P12: cross-PR Owner dedupe, pre-window tracing isolation, unpriced models, uncapped P0 majorEvents & abandoned work', () => {
+  const winStart = Date.parse('2027-01-01T08:00:00.000Z')
+  const winEnd = SNAP_MS
+  const preTs = winStart - 3600_000 // BEFORE window!
+  const sharedOwner = { messageId: 'owner-shared-1', kind: 'additional_auth', inWindow: true }
+
+  const ev = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }, { id: 'p2', name: 'beta' }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [{ sessionId: 's_a' }, { sessionId: 's_b' }] },
+      requests: [
+        // Pre-window direct effort for org/alpha#1 (must NOT inflate window cost/tokens!)
+        { requestId: 'pre1', sessionId: 's_a', timestampMs: preTs, model: 'm-p', inputTokens: 2000, outputTokens: 0, cacheReadTokens: 10000, estimatedCostUsd: 2.5, deliveryKey: 'org/alpha#1', effortPhase: 'initial' },
+        { requestId: 'pre2', sessionId: 's_a', timestampMs: preTs + 50_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 1.0, deliveryKey: 'org/alpha#1', effortPhase: 'initial' },
+        // In-window rework with 180s gap (tests 60/120/300s sensitivity on M07!)
+        { requestId: 'rw1', sessionId: 's_a', timestampMs: winStart + 10_000, model: 'm-unknown', inputTokens: 500, outputTokens: 100, reasoningTokens: 40, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
+        { requestId: 'rw2', sessionId: 's_a', timestampMs: winStart + 190_000, model: 'm-unknown', inputTokens: 500, outputTokens: 100, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
+        // In-window org/beta#2 effort
+        { requestId: 'b1', sessionId: 's_b', timestampMs: winStart + 20_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 0.5, deliveryKey: 'org/beta#2', effortPhase: 'initial' },
+        { requestId: 'b2', sessionId: 's_b', timestampMs: winStart + 40_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 0.5, deliveryKey: 'org/beta#2', effortPhase: 'initial' }
+      ],
+      deliveries: [
+        makeBaseV2Delivery({ repo: 'org/alpha', prNumber: 1, mergedAt: '2027-01-02T01:00:00Z' }),
+        makeBaseV2Delivery({ repo: 'org/beta', prNumber: 2, mergedAt: '2027-01-02T02:00:00Z' })
+      ],
+      events: [
+        { eventId: 'e_wrong_env', kind: 'wrong_env', severity: 'P0', repo: 'org/alpha', prNumber: 1, detail: 'migrated wrong stack' },
+        { eventId: 'e_cross_run', kind: 'cross_run', severity: 'P1', repo: 'org/alpha', prNumber: 1, detail: 'handoff run mismatch' },
+        { eventId: 'e_interrupt', kind: 'interrupt_reattach', severity: 'P1', repo: 'org/alpha', prNumber: 1, detail: 'reattached after abort' },
+        { eventId: 'e_cut', kind: 'cut_scope', severity: 'P1', repo: 'org/alpha', prNumber: 1, detail: 'discarded feature branch' },
+        { eventId: 'e_guard', kind: 'guard_denied', repo: 'org/alpha', prNumber: 1, detail: 'blocked command' }
+      ],
+      runRetros: {}
+    },
+    annotations: {
+      deliveries: {
+        'org/alpha#1': {
+          m01: 'REQUEST_CHANGES',
+          m02: { originalBlockers: [{ id: 'R1', status: 'closed' }] },
+          m03: 'APPROVE',
+          reviewTreeSha: TREE_A,
+          lastReviewReceipt: 'verified',
+          mergeGate: { status: 'pass', passTreeSha: TREE_A },
+          chain: { reviewed: true, status: 'disrupted', issues: [{ kind: 'wrong_env', detail: 'wrong db target' }] },
+          owner: { reviewed: true, rounds: [sharedOwner, { messageId: 'm_routine', kind: 'routine_merge' }] },
+          phases: [{ phase: 'wait', startMs: winStart + 1000, endMs: winStart + 61_000, label: 'routine merge wait' }]
+        },
+        'org/beta#2': {
+          m01: 'APPROVE',
+          reviewTreeSha: TREE_A,
+          mergeGate: { status: 'pass', passTreeSha: TREE_A },
+          chain: { reviewed: true, status: 'continuous', issues: [] },
+          owner: { reviewed: true, rounds: [sharedOwner] },
+          effort: { hasRework: false }
+        }
+      }
+    },
+    target: { project: 'all', projects: ['alpha', 'beta'], windowStart: new Date(winStart).toISOString(), windowEnd: new Date(winEnd).toISOString() },
+    windowBounds: { startMs: winStart, endMs: winEnd, strictFilter: true },
+    snapshotAt: SNAP_ISO
+  })
+
+  // Cross-PR Owner messageId deduped to 1 round; routine_merge excluded from M10 but kept as wait phase
+  assert.equal(ev.metrics.M10.numerator, 2)
+  assert.equal(ev.metrics.M10.denominator, 3)
+  assert.equal(ev.metrics.M10.dedupedRoundCount, 1)
+  assert.equal(ev.timelines.window[0].byPhaseMs.wait, 60_000)
+  // Pre-window direct tracing does NOT inflate window resource tokens/cost
+  assert.equal(ev.directEffortSummary.preWindowTokens, 3000)
+  assert.equal(ev.directEffortSummary.preWindowCostUsd, 3.5)
+  assert.equal(ev.windowResources.tokens.addedTokens, 3200) // rw1(600)+rw2(600)+b1(1000)+b2(1000)
+  assert.equal(ev.windowResources.tokens.estimatedCostUsd, 1.0) // only priced b1+b2
+  assert.equal(ev.windowResources.tokens.costStatus, 'partial')
+  assert.deepEqual(ev.windowResources.tokens.unknownPriceModels, ['m-unknown'])
+  // 60/120/300s sensitivity alters ONLY M07
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.numerator, 70_000)
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 70_000)
+  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 250_000)
+  // Uncapped majorEvents retains ALL 5 risk/cut_scope items (> Top-3!) even though PRs merged!
+  assert.ok(ev.majorEvents.length >= 4, `expected >=4 major events, got ${ev.majorEvents.length}`)
+  assert.ok(ev.majorEvents.some(m => m.kind === 'wrong_env'))
+  assert.ok(ev.majorEvents.some(m => m.kind === 'cross_run'))
+  assert.ok(ev.majorEvents.some(m => m.kind === 'interrupt_reattach'))
+  assert.ok(ev.majorEvents.some(m => m.kind === 'cut_scope'))
+  assert.equal(ev.alert.exitCode, 2)
+  assert.deepEqual(ev.positiveEndorsements, [])
+})
+
+test('P14/P15/P16/P17: gate classifications, session scope isolation, ledger v1 preservation/dedupe/isolation, concurrent report hashes, and --html missing renderer', t => {
+  const { root } = makeGitRepoWithOrigin(t, 'https://github.com/org/alpha.git')
+  const outDir = mkdtempSync(join(tmpdir(), 'jsk-p17-out-'))
+  t.after(() => rmSync(outDir, { recursive: true, force: true }))
+  const t0 = SNAP_MS - 3600_000
+
+  // P14: merge_gate pass followed by stale_base must NOT pick the stale earlier pass
+  const p14 = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [] },
+      deliveries: [makeBaseV2Delivery({ prNumber: 14 })],
+      events: [
+        { ts: '2027-01-02T01:00:00Z', kind: 'merge_gate', mode: 'single', repo: 'org/alpha', prNumber: 14, outcome: 'pass', result: 'pass', treeSha: TREE_A },
+        { ts: '2027-01-02T01:10:00Z', kind: 'merge_gate', mode: 'watch', repo: 'org/alpha', prNumber: 14, outcome: 'pending', waiting: true },
+        { ts: '2027-01-02T01:20:00Z', kind: 'merge_gate', mode: 'watch', repo: 'org/alpha', prNumber: 14, outcome: 'drift', drift: true, treeSha: TREE_B },
+        { ts: '2027-01-02T01:30:00Z', kind: 'merge_gate', mode: 'single', repo: 'org/alpha', prNumber: 14, errorKind: 'wrong_dir', detail: 'wrong worktree dir' },
+        { ts: '2027-01-02T01:40:00Z', kind: 'merge_gate', mode: 'watch', repo: 'org/alpha', prNumber: 14, outcome: 'timeout', timeoutSec: 60 },
+        { ts: '2027-01-02T01:50:00Z', kind: 'merge_gate', mode: 'single', repo: 'org/alpha', prNumber: 14, sameTreeRerun: true, outcome: 'pass', treeSha: TREE_A }
+      ],
+      runRetros: {}
+    },
+    target: { project: 'alpha' },
+    snapshotAt: SNAP_ISO
+  })
+  assert.ok(p14.mergeGateRecords.some(r => r.classification === 'wrong_dir'))
+  assert.ok(p14.mergeGateRecords.some(r => r.classification === 'stale_base'))
+  assert.ok(p14.mergeGateRecords.some(r => r.classification === 'waiting'))
+  assert.ok(p14.mergeGateRecords.some(r => r.classification === 'timeout'))
+  assert.ok(p14.mergeGateRecords.some(r => r.classification === 'same_tree_rerun'))
+  assert.equal(p14.deliveries[0].m05.status, 'fail') // latest terminal is timeout (NOT stale earlier pass!)
+
+  // P15: session scope does NOT inherit PR score
+  const p15 = evaluateFromBundle({
+    bundle: {
+      catalog: { projects: [{ id: 'p1', name: 'alpha' }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [{ sessionId: 's_only' }] },
+      requests: [{ requestId: 'sr1', sessionId: 's_only', timestampMs: t0, model: 'm', inputTokens: 400, outputTokens: 100, estimatedCostUsd: 0.4 }],
+      deliveries: [makeBaseV2Delivery({ prNumber: 15, sessionIds: ['s_only'] })],
+      events: [{ kind: 'wrong_env', severity: 'P0', sessionId: 's_only', detail: 'bad env on no-merge session' }],
+      runRetros: {}
+    },
+    annotations: {
+      deliveries: {
+        'org/alpha#15': {
+          m01: 'APPROVE',
+          reviewTreeSha: TREE_A,
+          mergeGate: { status: 'pass', passTreeSha: TREE_A },
+          chain: { reviewed: true, status: 'continuous', issues: [] },
+          owner: { reviewed: true, rounds: [] },
+          effort: { initial: { addedTokens: 500, proxyMs: 1000 }, hasRework: false }
+        }
+      }
+    },
+    target: { project: 'alpha' },
+    scopeKind: 'session',
+    selectedIds: ['s_only'],
+    snapshotAt: SNAP_ISO
+  })
+  assert.equal(p15.status, 'session_scope_only')
+  assert.equal(p15.score, null)
+  assert.equal(p15.linkedDeliveries.length, 1)
+  assert.equal(p15.windowResources.tokens.addedTokens, 500)
+  assert.equal(p15.alert.exitCode, 2) // P0 risk retained even in session scope!
+
+  // P16 & P17: v1 ledger preserved byte-for-byte + v2 idempotent upsert + concurrent report isolation + missing render-html.mjs error
+  const ledgerPath = join(outDir, 'ledger.jsonl')
+  const legacyV1Line = JSON.stringify({ ts: '2026-12-01T00:00:00.000Z', formulaVersion: '1.0.0', primaryScore: 92, target: { project: 'alpha' } })
+  writeFileAtomic(ledgerPath, legacyV1Line + '\n')
+
+  const bundleFile = join(outDir, 'p17.json')
+  writeFileSync(bundleFile, JSON.stringify({
+    catalog: { projects: [{ id: 'p1', name: 'alpha', path: root }], workspaces: [] },
+    runs: { runs: [{ runId: 'run_1' }, { runId: 'run_2' }] },
+    sessions: { items: [{ sessionId: 's1', runId: 'run_1' }, { sessionId: 's2', runId: 'run_2' }] },
+    requests: [],
+    deliveries: [],
+    runRetros: { run_1: { subject: { id: 'run_1' }, facts: {} }, run_2: { subject: { id: 'run_2' }, facts: {} } }
+  }))
+
+  const runCli = extra => spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', SNAP_ISO,
+    '--since-hours', '24', '--until-hours', '0', '--out', outDir, '--no-gh', '--report', '--json', ...extra
+  ], { encoding: 'utf8' })
+
+  const first = runCli(['--select', 'run_1'])
+  assert.equal(first.status, 0, first.stderr)
+  const firstJson = JSON.parse(first.stdout)
+  const replay = runCli(['--select', 'run_1'])
+  assert.equal(replay.status, 0, replay.stderr)
+  const replayJson = JSON.parse(replay.stdout)
+  const other = runCli(['--select', 'run_2'])
+  assert.equal(other.status, 0, other.stderr)
+  const otherJson = JSON.parse(other.stdout)
+
+  assert.equal(firstJson.dedupeKey, replayJson.dedupeKey)
+  assert.notEqual(firstJson.scopeHash, otherJson.scopeHash)
+  assert.notEqual(firstJson.paths.report, otherJson.paths.report)
+  assert.ok(existsSync(firstJson.paths.report) && existsSync(otherJson.paths.report))
+
+  const lines = readFileSync(ledgerPath, 'utf8').trim().split('\n')
+  assert.equal(lines.length, 3) // 1 untouched v1 + 1 deduped run_1 + 1 distinct run_2
+  assert.equal(lines[0], legacyV1Line)
+  assert.equal(otherJson.trend.priorV1PreservedCount, 1)
+  assert.equal(otherJson.trend.priorV2EntryCount, 0) // isolated from run_1!
+
+  // Missing metricMode isolation check
+  assert.notEqual(
+    computeLedgerDedupeKey({ scopeKey: 'a', windowStart: 's', windowEnd: 'e', metricMode: 'gapMs=120000' }),
+    computeLedgerDedupeKey({ scopeKey: 'a', windowStart: 's', windowEnd: 'e', metricMode: 'gapMs=60000' })
+  )
+
+  // Missing ./render-html.mjs produces clear exit 1 error
+  const htmlRes = runCli(['--html'])
+  assert.equal(htmlRes.status, 1)
+  assert.match(htmlRes.stderr, /render-html\.mjs/)
 })

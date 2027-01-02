@@ -1,19 +1,48 @@
 #!/usr/bin/env node
 /**
- * Deterministic Flow Health Evaluation Collector & CLI for /jsk-retro.
+ * Deterministic Flow Health & Delivery Retro Collector / CLI for /jsk-retro v2.
  * Reads orca-insighter telemetry (auto-discovered CLI or --bundle JSON),
- * local git / jsk-sessions / events.jsonl / skills-lock.json, and optional
- * 1-call `gh pr list` enrichment; scores via score-engine.mjs, appends
- * compact ledger history, and exits 0 (healthy) / 2 (alert) / 1 (error).
+ * local git first-parent history, jsk-sessions/events.jsonl, skills-lock.json,
+ * optional --annotations semantic adjudications, and optional `gh pr list` enrichment.
+ * Delegates ALL scoring semantics to score-engine.mjs (v2), persists isolated
+ * versioned ledger.jsonl atomically, optionally invokes ./render-html.mjs (--html),
+ * and exits 0 (ok / empty window) / 2 (v2 alert) / 1 (invalid args / all sources failed).
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { aggregateEvaluation, FLAGSHIP_MODEL_RE, FORMULA_VERSION, renderMarkdownReport } from './score-engine.mjs'
+import {
+  classifyUnit,
+  computeConfidence,
+  computeProxyHours,
+  computeProxySensitivity,
+  computeWaitConcurrency,
+  DEFAULT_PROXY_GAP_MS,
+  FLAGSHIP_MODEL_RE,
+  FORMULA_VERSION,
+  PHASE_PRIORITY,
+  renderV2MarkdownReport,
+  resolveReworkLoopCounts,
+  scoreDeliveries,
+  splitTimelinePhases,
+  V2_DIMENSIONS,
+  V2_METRICS
+} from './score-engine.mjs'
+
+export const SCHEMA_VERSION = '2.0.0'
 
 const RANGE_MS = {
   today: 24 * 3600_000,
@@ -24,12 +53,115 @@ const RANGE_MS = {
   all: null
 }
 
+const VALID_SCOPE_KINDS = new Set(['flow', 'worktree', 'session', 'pr'])
+const VALID_TIMELINE_MODES = new Set(['window', 'full'])
+const DEFAULT_GH_LIMIT = 100
+const MAJOR_RISK_KINDS = new Set([
+  'wrong_env',
+  'cross_run',
+  'interrupt_reattach',
+  'interrupted',
+  'false_guard_block',
+  'abandoned',
+  'cut_scope',
+  'skill_drift',
+  'coordinator_guard_miss_or_compaction',
+  'p0_violation'
+])
+const TRACKED_SKILLS = ['jsk-workflow-orca', 'jsk-pr', 'jsk-spec', 'jsk-retro', 'jsk-tidy-workspace']
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i
+const HEX_SHA40_RE = /^[0-9a-f]{40}$/i
+const GIT_REC_SEP = '\x1e'
+const GIT_FLD_SEP = '\x1f'
+
 function parseNonNegNumber(raw, flagName) {
   const s = String(raw ?? '').trim()
   if (!s) throw new Error(`${flagName} 必须为非负数值`)
   const n = Number(s)
   if (!Number.isFinite(n) || n < 0) throw new Error(`${flagName} 必须为非负数值: ${raw}`)
   return n
+}
+
+function finiteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+function round1(v) {
+  return Math.round(v * 10) / 10
+}
+
+function round2(v) {
+  return Math.round(v * 100) / 100
+}
+
+function normSha40(raw) {
+  if (typeof raw !== 'string') return null
+  const s = raw.trim().toLowerCase()
+  return HEX_SHA40_RE.test(s) ? s : null
+}
+
+function sha256(str) {
+  return createHash('sha256').update(String(str)).digest('hex')
+}
+
+function slugify(str) {
+  return String(str || 'unknown').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'unknown'
+}
+
+function splitCsvValues(values) {
+  const out = []
+  for (const item of Array.isArray(values) ? values : (values ? [values] : [])) {
+    for (const part of String(item).split(',')) {
+      const trimmed = part.trim()
+      if (trimmed) out.push(trimmed)
+    }
+  }
+  return [...new Set(out)]
+}
+
+function readJsonSafe(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function readRawJsonl(file) {
+  if (!existsSync(file)) return []
+  const out = []
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const obj = JSON.parse(line)
+        if (obj && typeof obj === 'object') out.push({ raw: line, obj })
+      } catch {
+        out.push({ raw: line, obj: null })
+      }
+    }
+  } catch {}
+  return out
+}
+
+function readJsonlLines(file) {
+  return readRawJsonl(file).map(r => r.obj).filter(Boolean)
+}
+
+export function writeFileAtomic(filePath, content) {
+  const target = resolve(filePath)
+  mkdirSync(dirname(target), { recursive: true })
+  const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, target)
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp)
+    } catch {}
+    throw err
+  }
+  return target
 }
 
 export function parseTimestampMs(raw) {
@@ -72,7 +204,6 @@ export function resolveTimeWindow({ rangeArg, sinceHoursArg, untilHoursArg, isRu
     }
     const startMs = nowMs - sinceHours * 3600_000
     const endMs = nowMs - untilHours * 3600_000
-    // Leave margin for clock/bucketing boundaries when fetching upstream range before local [startMs, endMs) trim
     const upstreamRange = sinceHours <= 23 ? '24h' : sinceHours <= 160 ? '7d' : sinceHours <= 700 ? '30d' : 'all'
     return {
       mode: 'sliding',
@@ -133,19 +264,190 @@ export function resolveTimeWindow({ rangeArg, sinceHoursArg, untilHoursArg, isRu
   }
 }
 
-function sha256(str) {
-  return createHash('sha256').update(String(str)).digest('hex')
+/**
+ * Generates collision-free short labels starting at minLen (default 8),
+ * extending any colliding prefixes until every distinct ID is unambiguous.
+ */
+export function buildShortLabels(fullIds, { minLen = 8 } = {}) {
+  const unique = [...new Set((Array.isArray(fullIds) ? fullIds : []).filter(Boolean).map(String))]
+  const lens = new Map(unique.map(id => [id, Math.min(id.length, Math.max(1, minLen))]))
+  let changed = true
+  while (changed) {
+    changed = false
+    const buckets = new Map()
+    for (const id of unique) {
+      const label = id.slice(0, lens.get(id))
+      let list = buckets.get(label)
+      if (!list) buckets.set(label, list = [])
+      list.push(id)
+    }
+    for (const list of buckets.values()) {
+      if (list.length <= 1) continue
+      for (const id of list) {
+        const cur = lens.get(id)
+        if (cur < id.length) {
+          lens.set(id, cur + 1)
+          changed = true
+        }
+      }
+    }
+  }
+  const out = {}
+  for (const id of unique) out[id] = id.slice(0, lens.get(id))
+  return out
 }
 
-function slugify(str) {
-  return String(str || 'unknown').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'unknown'
+function requestDedupeKey(req, tsMs) {
+  if (req?.requestId !== undefined && req?.requestId !== null && String(req.requestId).trim() !== '') {
+    return `id:${String(req.requestId).trim()}`
+  }
+  const sid = String(req?.sessionId || '')
+  const model = String(req?.model || '')
+  const inTok = finiteNum(req?.inputTokens) ?? 0
+  const outTok = finiteNum(req?.outputTokens) ?? 0
+  const cwTok = finiteNum(req?.cacheWriteTokens) ?? 0
+  return `fb:${sid}|${tsMs}|${model}|${inTok}|${outTok}|${cwTok}`
 }
 
-function readJsonSafe(file) {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
-    return null
+function requestAddedTokens(req) {
+  const hasBreakdown = finiteNum(req?.inputTokens) !== null ||
+    finiteNum(req?.outputTokens) !== null ||
+    finiteNum(req?.cacheWriteTokens) !== null
+  if (hasBreakdown) {
+    // inputTokens excludes cacheRead/cacheWrite; reasoningTokens is already inside outputTokens.
+    return (finiteNum(req?.inputTokens) ?? 0) +
+      (finiteNum(req?.outputTokens) ?? 0) +
+      (finiteNum(req?.cacheWriteTokens) ?? 0)
+  }
+  return finiteNum(req?.addedTokens) ?? 0
+}
+
+export function dedupeRequests(requests) {
+  const seen = new Set()
+  const unique = []
+  const entries = []
+  let duplicateCount = 0
+  let invalidTimestampCount = 0
+  for (const req of Array.isArray(requests) ? requests : []) {
+    if (!req || typeof req !== 'object') continue
+    const tsMs = parseTimestampMs(req.timestampMs ?? req.timestamp ?? req.ts)
+    if (tsMs === null) {
+      invalidTimestampCount++
+      continue
+    }
+    const key = requestDedupeKey(req, tsMs)
+    if (seen.has(key)) {
+      duplicateCount++
+      continue
+    }
+    seen.add(key)
+    const normalized = { ...req, timestampMs: tsMs }
+    unique.push(normalized)
+    entries.push({ req: normalized, tsMs, key })
+  }
+  return { unique, entries, duplicateCount, invalidTimestampCount }
+}
+
+function summarizeRequestList(requests, { taskRoleBySession = null, sessRoleById = null } = {}) {
+  const { unique, duplicateCount, invalidTimestampCount } = dedupeRequests(requests)
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheWriteTokens = 0
+  let cacheReadTokens = 0
+  let reasoningTokens = 0
+  let addedTokens = 0
+  let costSum = 0
+  let pricedCount = 0
+  let unknownCostRequests = 0
+  const unknownPriceModels = new Set()
+  const byRoleMap = new Map()
+  const sessionIds = new Set()
+
+  for (const req of unique) {
+    if (req.sessionId) sessionIds.add(req.sessionId)
+    const inTok = finiteNum(req.inputTokens) ?? 0
+    const outTok = finiteNum(req.outputTokens) ?? 0
+    const cwTok = finiteNum(req.cacheWriteTokens) ?? 0
+    const crTok = finiteNum(req.cacheReadTokens) ?? 0
+    const rTok = finiteNum(req.reasoningTokens) ?? 0
+    const added = requestAddedTokens(req)
+    inputTokens += inTok
+    outputTokens += outTok
+    cacheWriteTokens += cwTok
+    cacheReadTokens += crTok
+    reasoningTokens += rTok
+    addedTokens += added
+    const cost = finiteNum(req.estimatedCostUsd)
+    if (cost !== null) {
+      costSum += cost
+      pricedCount++
+    } else {
+      unknownCostRequests++
+      if (req.model) unknownPriceModels.add(String(req.model))
+    }
+
+    const role = String(
+      req.role ||
+      req.taskRole ||
+      (req.sessionId && taskRoleBySession?.[req.sessionId]) ||
+      (req.sessionId && sessRoleById?.get(req.sessionId)) ||
+      'untagged'
+    ).toLowerCase()
+    let rb = byRoleMap.get(role)
+    if (!rb) {
+      rb = { role, requestCount: 0, sessionIds: new Set(), addedTokens: 0, cacheReadTokens: 0, costSum: 0, pricedCount: 0, unknownCostRequests: 0 }
+      byRoleMap.set(role, rb)
+    }
+    rb.requestCount++
+    if (req.sessionId) rb.sessionIds.add(req.sessionId)
+    rb.addedTokens += added
+    rb.cacheReadTokens += crTok
+    if (cost !== null) {
+      rb.costSum += cost
+      rb.pricedCount++
+    } else {
+      rb.unknownCostRequests++
+    }
+  }
+
+  const total = unique.length
+  const costCoveragePct = total > 0 ? round1((pricedCount / total) * 100) : null
+  const costStatus = total === 0 ? 'empty' : unknownCostRequests === 0 ? 'complete' : pricedCount > 0 ? 'partial' : 'unknown'
+  const byRole = [...byRoleMap.values()].map(rb => ({
+    role: rb.role,
+    requestCount: rb.requestCount,
+    sessionCount: rb.sessionIds.size,
+    addedTokens: rb.addedTokens,
+    cacheReadTokens: rb.cacheReadTokens,
+    estimatedCostUsd: rb.pricedCount > 0 ? rb.costSum : null,
+    unknownCostRequests: rb.unknownCostRequests,
+    tokenSharePct: addedTokens > 0 ? round1((rb.addedTokens / addedTokens) * 100) : null
+  })).sort((a, b) => b.addedTokens - a.addedTokens || b.requestCount - a.requestCount)
+
+  return {
+    requestCount: total,
+    sessionCount: sessionIds.size,
+    duplicateCount,
+    invalidTimestampCount,
+    inputTokens,
+    outputTokens,
+    cacheWriteTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    addedTokens,
+    totalWithCacheReadTokens: addedTokens + cacheReadTokens,
+    estimatedCostUsd: pricedCount > 0 ? costSum : null,
+    costStatus,
+    costCoveragePct,
+    unknownCostRequests,
+    unknownPriceModels: [...unknownPriceModels].sort(),
+    pricingCoverage: {
+      priced: pricedCount,
+      unpriced: unknownCostRequests,
+      total,
+      pct: costCoveragePct
+    },
+    byRole
   }
 }
 
@@ -229,13 +531,115 @@ function gitCommonDir(repoPath) {
   return r.ok && r.stdout.trim() ? resolve(repoPath, r.stdout.trim()) : null
 }
 
+function detectGithubRepo(repoRoot) {
+  if (!repoRoot || !existsSync(repoRoot)) return null
+  const origin = runCmd('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, timeout: 2000 })
+  const fromOrigin = origin.ok ? repoFromUrl(origin.stdout) : null
+  if (fromOrigin) return fromOrigin
+  const remotes = runCmd('git', ['remote', '-v'], { cwd: repoRoot, timeout: 2000 })
+  if (!remotes.ok) return null
+  for (const line of remotes.stdout.split('\n')) {
+    const parts = line.trim().split(/\s+/)
+    if (parts.length < 2) continue
+    const found = repoFromUrl(parts[1])
+    if (found) return found
+  }
+  return null
+}
+
+function resolveGitTreeSha(repoRoot, commitSha) {
+  if (!repoRoot || !existsSync(repoRoot) || typeof commitSha !== 'string') return null
+  const clean = commitSha.trim()
+  if (!HEX_SHA_RE.test(clean)) return null
+  const r = runCmd('git', ['rev-parse', `${clean}^{tree}`], { cwd: repoRoot, timeout: 3000 })
+  if (!r.ok) return null
+  return normSha40(r.stdout)
+}
+
+function parseIssueRefs(text) {
+  const issues = new Set()
+  const re = /(?:closes?|fixes?|resolves?|refs?)\s+#(\d+)/gi
+  let m
+  while ((m = re.exec(String(text || ''))) !== null) {
+    const n = Number(m[1])
+    if (Number.isInteger(n) && n > 0) issues.add(n)
+  }
+  return [...issues].sort((a, b) => a - b)
+}
+
+function parsePrNumberFromSubject(subject) {
+  const s = String(subject || '').trim()
+  const mMerge = s.match(/^Merge pull request #(\d+)\b/i)
+  if (mMerge) return Number(mMerge[1])
+  const mSquash = s.match(/\(#(\d+)\)\s*$/)
+  if (mSquash) return Number(mSquash[1])
+  return null
+}
+
+/**
+ * Local Git first-parent delivery discovery (merge commits & squash commits).
+ * Falls back cleanly across main repo + --extra-repo when worktrees are deleted.
+ */
+export function discoverGitDeliveries(repoRoots, { sinceMs = null, untilMs = null, repoLabels = null } = {}) {
+  const roots = [...new Set((repoRoots || []).filter(p => p && existsSync(p)).map(p => resolve(p)))]
+  const deliveries = []
+  const seenKeys = new Set()
+  const sourceErrors = []
+  const reposChecked = []
+
+  for (const root of roots) {
+    const args = ['log', '--first-parent', `--format=%x1e%H${GIT_FLD_SEP}%P${GIT_FLD_SEP}%ct${GIT_FLD_SEP}%s${GIT_FLD_SEP}%B`]
+    if (sinceMs !== null && sinceMs !== undefined) args.push(`--since=${Math.floor(sinceMs / 1000) - 60}`)
+    if (untilMs !== null && untilMs !== undefined) args.push(`--until=${Math.ceil(untilMs / 1000) + 60}`)
+    const res = runCmd('git', args, { cwd: root, timeout: 10_000 })
+    if (!res.ok) {
+      sourceErrors.push(`git_first_parent:${basename(root)}:${res.stderr || `exit_${res.status}`}`)
+      continue
+    }
+    reposChecked.push(root)
+    const repo = repoLabels?.get(root) || detectGithubRepo(root) || basename(root)
+    for (const rec of res.stdout.split(GIT_REC_SEP)) {
+      if (!rec.trim()) continue
+      const parts = rec.split(GIT_FLD_SEP)
+      if (parts.length < 4) continue
+      const [shaRaw, parentsRaw, ctRaw, subject, body = ''] = parts
+      const mergeCommitSha = normSha40(shaRaw)
+      const commitMs = Number(ctRaw) * 1000
+      if (!mergeCommitSha || !Number.isFinite(commitMs)) continue
+      if ((sinceMs !== null || untilMs !== null) && !isInTimeWindow(commitMs, sinceMs, untilMs)) continue
+      const prNumber = parsePrNumberFromSubject(subject)
+      if (!prNumber) continue
+      const key = `${repo}#${prNumber}`
+      if (seenKeys.has(key)) continue
+      seenKeys.add(key)
+      const parents = String(parentsRaw || '').trim().split(/\s+/).filter(Boolean)
+      const mergeTreeSha = resolveGitTreeSha(root, mergeCommitSha)
+      deliveries.push({
+        key,
+        repo,
+        repoRoot: root,
+        prNumber,
+        title: String(subject || '').trim() || null,
+        mergedAt: new Date(commitMs).toISOString(),
+        mergedAtMs: commitMs,
+        mergeCommitSha,
+        mergeTreeSha,
+        mergeKind: parents.length >= 2 ? 'merge' : 'squash',
+        issues: parseIssueRefs(`${subject}\n${body}`),
+        source: 'git_first_parent'
+      })
+    }
+  }
+
+  return { available: reposChecked.length > 0, reposChecked, deliveries, sourceErrors }
+}
+
 function loadSkillsLock(repoRoot) {
   if (!repoRoot || !existsSync(repoRoot)) return null
   const lock = readJsonSafe(join(repoRoot, 'skills-lock.json'))
   if (!lock || typeof lock !== 'object' || !lock.skills) return null
-  const tracked = ['jsk-workflow-orca', 'jsk-pr', 'jsk-spec', 'jsk-retro', 'jsk-tidy-workspace']
   const entries = {}
-  for (const name of tracked) {
+  for (const name of TRACKED_SKILLS) {
     if (lock.skills[name]) {
       entries[name] = {
         hash: lock.skills[name].computedHash || null,
@@ -246,34 +650,101 @@ function loadSkillsLock(repoRoot) {
   const primaryHash = entries['jsk-workflow-orca']?.hash || entries['jsk-pr']?.hash || entries['jsk-retro']?.hash || null
   return {
     version: lock.version || null,
+    repoRoot: resolve(repoRoot),
     primaryHash,
     skills: entries,
     drift: false
   }
 }
 
-function readJsonlLines(file) {
-  if (!existsSync(file)) return []
-  const out = []
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const obj = JSON.parse(line)
-        if (obj && typeof obj === 'object') out.push(obj)
-      } catch {}
-    }
-  } catch {}
-  return out
+function classifyMergeGateRecord(ev, fallbackRepo = null) {
+  const mode = ev.mode === 'watch' || ev.mode === 'single' ? ev.mode : 'unknown'
+  const outcome = typeof ev.outcome === 'string' ? ev.outcome.trim().toLowerCase() : null
+  const result = typeof ev.result === 'string' ? ev.result.trim().toLowerCase() : null
+  const reasonText = `${ev.reason || ''} ${ev.errorKind || ''} ${ev.detail || ''} ${ev.summary || ''}`
+
+  let classification = 'unknown'
+  if (ev.wrongDir === true || ev.errorKind === 'wrong_dir' || /wrong[_ ]dir|错误目录/i.test(reasonText)) {
+    classification = 'wrong_dir'
+  } else if (ev.sameTreeRerun === true || ev.rerunKind === 'same_tree') {
+    classification = 'same_tree_rerun'
+  } else if (outcome === 'drift' || ev.drift === true || ev.reason === 'stale_base' || /stale[_ ]base|基线漂移/i.test(reasonText)) {
+    classification = 'stale_base'
+  } else if (outcome === 'timeout' || result === 'timeout') {
+    classification = 'timeout'
+  } else if (outcome === 'pending' || result === 'pending' || ev.waiting === true || ev.pending === true || ev.hardFail === false) {
+    classification = 'waiting'
+  } else if (outcome === 'pass' || result === 'pass') {
+    classification = 'pass'
+  } else if (ev.hardFail === true || ['blocked', 'fail', 'checks_failed', 'conflict'].includes(outcome) || result === 'fail') {
+    classification = 'blocked'
+  }
+
+  const repo = (typeof ev.repo === 'string' && ev.repo.trim()) ? ev.repo.trim() : fallbackRepo
+  const prRaw = ev.prNumber ?? ev.pr
+  const prNumber = Number.isInteger(Number(prRaw)) && Number(prRaw) > 0 ? Number(prRaw) : null
+  const deliveryKey = repo && prNumber ? `${repo}#${prNumber}` : (ev.deliveryKey || null)
+  const treeSha = normSha40(ev.treeSha ?? ev.passTreeSha)
+  const onlyCiGreen = Boolean(ev.onlyCiGreen)
+  const onlyPassText = Boolean(ev.onlyPassText || (classification === 'pass' && !treeSha && !ev.mergeCommitSha))
+  const tsMs = parseTimestampMs(ev.ts)
+  const isTerminal = ['pass', 'blocked', 'stale_base', 'timeout', 'wrong_dir'].includes(classification)
+  const dedupeKey = ev.eventId || sha256([
+    'mg',
+    repo || '',
+    prNumber ?? '',
+    mode,
+    classification,
+    outcome || '',
+    result || '',
+    normSha40(ev.headSha) || ev.headSha || '',
+    normSha40(ev.baseSha) || ev.baseSha || '',
+    treeSha || '',
+    tsMs ?? ''
+  ].join('|'))
+
+  return {
+    eventId: `mg_${dedupeKey.slice(0, 16)}`,
+    dedupeKey,
+    ts: tsMs !== null ? new Date(tsMs).toISOString() : (ev.ts || null),
+    tsMs,
+    mode,
+    classification,
+    isTerminal,
+    outcome,
+    result,
+    repo,
+    prNumber,
+    deliveryKey,
+    baseRef: ev.baseRef || null,
+    baseSha: normSha40(ev.baseSha) || ev.baseSha || null,
+    remoteBaseSha: normSha40(ev.remoteBaseSha) || ev.remoteBaseSha || null,
+    headSha: normSha40(ev.headSha) || ev.headSha || null,
+    mergeCommitSha: normSha40(ev.mergeCommitSha) || ev.mergeCommitSha || null,
+    treeSha,
+    onlyCiGreen,
+    onlyPassText,
+    blockCount: finiteNum(ev.blockCount) ?? 0,
+    timeoutSec: finiteNum(ev.timeoutSec),
+    hardFail: Boolean(ev.hardFail),
+    pending: Boolean(ev.pending || ev.waiting || classification === 'waiting'),
+    drift: Boolean(ev.drift || classification === 'stale_base'),
+    sessionKey: ev.sessionKey || null,
+    runId: ev.runId || null,
+    skillHash: ev.skillHash || null,
+    detail: ev.detail || ev.summary || ev.reason || null,
+    refs: Array.isArray(ev.refs) ? ev.refs : []
+  }
 }
 
-function classifyMergeGateEvent(ev) {
+function classifyMergeGateLegacy(ev) {
   if (!ev || ev.kind !== 'merge_gate') return null
-  if (ev.outcome === 'drift') return 'drift'
-  if (ev.outcome === 'timeout') return 'timeout'
-  if (ev.outcome === 'pass') return 'pass'
-  if (ev.outcome === 'pending' || ev.pending === true || ev.hardFail === false) return 'pending'
-  if (ev.hardFail === true || ['blocked', 'fail', 'checks_failed', 'conflict'].includes(ev.outcome)) return 'blocked'
+  const cls = classifyMergeGateRecord(ev).classification
+  if (cls === 'stale_base') return 'drift'
+  if (cls === 'timeout') return 'timeout'
+  if (cls === 'pass') return 'pass'
+  if (cls === 'waiting') return 'pending'
+  if (cls === 'blocked' || cls === 'wrong_dir') return 'blocked'
   return null
 }
 
@@ -289,7 +760,9 @@ function summarizeJskEvents(events) {
     mergeGateDriftCount: 0,
     mergeGateBlockedCount: 0,
     mergeGatePendingCount: 0,
-    mergeGateTimeoutCount: 0
+    mergeGateTimeoutCount: 0,
+    mergeGateWrongDirCount: 0,
+    mergeGateSameTreeRerunCount: 0
   }
   for (const ev of events) {
     if (ev.kind === 'guard_denied') summary.guardDeniedCount++
@@ -299,17 +772,19 @@ function summarizeJskEvents(events) {
     else if (ev.kind === 'checkpoint') {
       if (ev.action === 'conflict') summary.checkpointConflicts++
     } else if (ev.kind === 'merge_gate') {
-      const cls = classifyMergeGateEvent(ev)
-      if (cls === 'drift') summary.mergeGateDriftCount++
-      else if (cls === 'blocked') summary.mergeGateBlockedCount++
-      else if (cls === 'pending') summary.mergeGatePendingCount++
-      else if (cls === 'timeout') summary.mergeGateTimeoutCount++
+      const rec = classifyMergeGateRecord(ev)
+      if (rec.classification === 'stale_base') summary.mergeGateDriftCount++
+      else if (rec.classification === 'blocked') summary.mergeGateBlockedCount++
+      else if (rec.classification === 'waiting') summary.mergeGatePendingCount++
+      else if (rec.classification === 'timeout') summary.mergeGateTimeoutCount++
+      else if (rec.classification === 'wrong_dir') summary.mergeGateWrongDirCount++
+      else if (rec.classification === 'same_tree_rerun') summary.mergeGateSameTreeRerunCount++
     }
   }
   return summary
 }
 
-function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {}) {
+function loadLocalJskEvidenceForRoot(repoRoot, { sinceMs = null, untilMs = null } = {}) {
   const empty = {
     hasEvents: false,
     sessionsDir: null,
@@ -322,13 +797,15 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
     checkpointEvents: [],
     mergeGateEvents: [],
     lastFires: {},
+    repoLabel: null,
     summary: summarizeJskEvents([])
   }
   if (!repoRoot || !existsSync(repoRoot)) return empty
 
   const common = gitCommonDir(repoRoot)
   const sessionsDir = common ? join(common, 'jsk-sessions') : join(repoRoot, '.jsk', 'sessions')
-  if (!existsSync(sessionsDir)) return { ...empty, sessionsDir }
+  const repoLabel = detectGithubRepo(repoRoot) || basename(repoRoot)
+  if (!existsSync(sessionsDir)) return { ...empty, sessionsDir, repoLabel }
 
   const rawEvents = [
     ...readJsonlLines(join(sessionsDir, 'events.jsonl.1')),
@@ -336,17 +813,19 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
   ]
   const hasWindow = sinceMs !== null || untilMs !== null
   let invalidTimestampEvents = 0
-  const events = rawEvents.filter(ev => {
-    const t = parseTimestampMs(ev?.ts)
-    if (t === null) {
-      if (hasWindow) {
-        invalidTimestampEvents++
-        return false
+  const events = rawEvents
+    .filter(ev => {
+      const t = parseTimestampMs(ev?.ts)
+      if (t === null) {
+        if (hasWindow) {
+          invalidTimestampEvents++
+          return false
+        }
+        return true
       }
-      return true
-    }
-    return isInTimeWindow(t, sinceMs, untilMs)
-  })
+      return isInTimeWindow(t, sinceMs, untilMs)
+    })
+    .map(ev => (ev.repo ? ev : { ...ev, _repoHint: repoLabel }))
 
   const eventsBySessionKey = new Map()
   const eventsByRunId = new Map()
@@ -367,7 +846,6 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
     if (ev.kind === 'checkpoint') checkpointEvents.push(ev)
     else if (ev.kind === 'merge_gate') mergeGateEvents.push(ev)
   }
-  const summary = summarizeJskEvents(events)
 
   const metaBySessionKey = new Map()
   const lockFlagsBySessionKey = new Map()
@@ -407,8 +885,60 @@ function loadLocalJskEvidence(repoRoot, { sinceMs = null, untilMs = null } = {})
     checkpointEvents,
     mergeGateEvents,
     lastFires,
-    summary
+    repoLabel,
+    summary: summarizeJskEvents(events)
   }
+}
+
+function loadLocalJskEvidence(repoRoots, opts = {}) {
+  const roots = [...new Set((Array.isArray(repoRoots) ? repoRoots : [repoRoots]).filter(p => p && existsSync(p)).map(p => resolve(p)))]
+  if (roots.length === 0) return loadLocalJskEvidenceForRoot(null, opts)
+  if (roots.length === 1) return loadLocalJskEvidenceForRoot(roots[0], opts)
+
+  const merged = {
+    hasEvents: false,
+    sessionsDir: null,
+    events: [],
+    invalidTimestampEvents: 0,
+    eventsBySessionKey: new Map(),
+    eventsByRunId: new Map(),
+    metaBySessionKey: new Map(),
+    lockFlagsBySessionKey: new Map(),
+    checkpointEvents: [],
+    mergeGateEvents: [],
+    lastFires: {},
+    summary: null
+  }
+  const seenEvents = new Set()
+  for (const root of roots) {
+    const part = loadLocalJskEvidenceForRoot(root, opts)
+    if (part.hasEvents) merged.hasEvents = true
+    if (!merged.sessionsDir && part.sessionsDir) merged.sessionsDir = part.sessionsDir
+    merged.invalidTimestampEvents += part.invalidTimestampEvents
+    for (const ev of part.events) {
+      const k = ev.eventId || sha256(JSON.stringify(ev))
+      if (seenEvents.has(k)) continue
+      seenEvents.add(k)
+      merged.events.push(ev)
+      if (ev.sessionKey) {
+        let arr = merged.eventsBySessionKey.get(ev.sessionKey)
+        if (!arr) merged.eventsBySessionKey.set(ev.sessionKey, arr = [])
+        arr.push(ev)
+      }
+      if (ev.runId) {
+        let arr = merged.eventsByRunId.get(ev.runId)
+        if (!arr) merged.eventsByRunId.set(ev.runId, arr = [])
+        arr.push(ev)
+      }
+      if (ev.kind === 'checkpoint') merged.checkpointEvents.push(ev)
+      else if (ev.kind === 'merge_gate') merged.mergeGateEvents.push(ev)
+    }
+    for (const [k, v] of part.metaBySessionKey) merged.metaBySessionKey.set(k, v)
+    for (const [k, v] of part.lockFlagsBySessionKey) merged.lockFlagsBySessionKey.set(k, v)
+    Object.assign(merged.lastFires, part.lastFires)
+  }
+  merged.summary = summarizeJskEvents(merged.events)
+  return merged
 }
 
 function fetchGitWindowSummary(repoRoots, { sinceMs = null, untilMs = null } = {}) {
@@ -463,46 +993,39 @@ function fetchGitWindowSummary(repoRoots, { sinceMs = null, untilMs = null } = {
   }
 }
 
-function detectGithubRepo(repoRoot) {
-  if (!repoRoot || !existsSync(repoRoot)) return null
-  const origin = runCmd('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, timeout: 2000 })
-  const fromOrigin = origin.ok ? repoFromUrl(origin.stdout) : null
-  if (fromOrigin) return fromOrigin
-  const remotes = runCmd('git', ['remote', '-v'], { cwd: repoRoot, timeout: 2000 })
-  if (!remotes.ok) return null
-  for (const line of remotes.stdout.split('\n')) {
-    const parts = line.trim().split(/\s+/)
-    if (parts.length < 2) continue
-    const found = repoFromUrl(parts[1])
-    if (found) return found
+function fetchGhPrSummaryForRepo(repoRoot, { noGh = false, sinceMs = null, untilMs = null, limit = DEFAULT_GH_LIMIT } = {}) {
+  if (noGh || !repoRoot || !existsSync(repoRoot)) {
+    return { available: false, prs: [], repo: null, ghTruncated: false, reason: noGh ? 'disabled' : 'no_repo' }
   }
-  return null
-}
-
-function fetchGhPrSummary(repoRoot, { noGh = false, sinceMs = null, untilMs = null } = {}) {
-  if (noGh || !repoRoot || !existsSync(repoRoot)) return { available: false, prs: [], repo: null, reason: noGh ? 'disabled' : 'no_repo' }
   const repo = detectGithubRepo(repoRoot)
-  if (!repo) return { available: false, prs: [], repo: null, reason: 'no_github_remote' }
+  if (!repo) return { available: false, prs: [], repo: null, ghTruncated: false, reason: 'no_github_remote' }
   const res = runJson('gh', [
-    'pr', 'list', '--repo', repo, '--state', 'all', '--limit', '50',
-    '--json', 'number,headRefName,state,createdAt,updatedAt,mergedAt,closedAt,reviewDecision,statusCheckRollup'
+    'pr', 'list', '--repo', repo, '--state', 'all', '--limit', String(limit),
+    '--json', 'number,title,headRefName,state,createdAt,updatedAt,mergedAt,closedAt,mergeCommit,reviewDecision,statusCheckRollup'
   ], { cwd: repoRoot, timeout: 10_000 })
   if (!res.ok || !Array.isArray(res.data)) {
-    return { available: false, prs: [], repo, reason: res.error || 'gh_failed' }
+    return { available: false, prs: [], repo, ghTruncated: false, reason: res.error || 'gh_failed' }
   }
+  const ghTruncated = res.data.length >= limit
   const hasWindow = sinceMs !== null || untilMs !== null
   const allPrs = res.data.map(pr => {
     const checks = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : []
     const failedChecks = checks.filter(c => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED'].includes(String(c.conclusion || c.state || '').toUpperCase())).length
     const activityIso = pr.mergedAt || pr.closedAt || pr.updatedAt || pr.createdAt || null
+    const mergeCommitSha = normSha40(pr.mergeCommit?.oid || pr.mergeCommitSha)
     return {
+      key: `${repo}#${pr.number}`,
+      repo,
       number: pr.number,
+      prNumber: pr.number,
+      title: pr.title || null,
       headRefName: pr.headRefName || null,
       state: pr.state || null,
       createdAt: pr.createdAt || null,
       updatedAt: pr.updatedAt || null,
       mergedAt: pr.mergedAt || null,
       closedAt: pr.closedAt || null,
+      mergeCommitSha,
       activityAt: activityIso,
       reviewDecision: pr.reviewDecision || null,
       totalChecks: checks.length,
@@ -522,7 +1045,65 @@ function fetchGhPrSummary(repoRoot, { noGh = false, sinceMs = null, untilMs = nu
     : allPrs
   const mergedCount = prs.filter(p => p.state === 'MERGED' || Boolean(p.mergedAt)).length
   const failedCheckPrCount = prs.filter(p => p.failedChecks > 0).length
-  return { available: true, prs, repo, totalFetched: allPrs.length, mergedCount, failedCheckPrCount, invalidTimestampPrs, windowFiltered: hasWindow, reason: null }
+  return {
+    available: true,
+    prs,
+    repo,
+    totalFetched: allPrs.length,
+    limit,
+    ghTruncated,
+    mergedCount,
+    failedCheckPrCount,
+    invalidTimestampPrs,
+    windowFiltered: hasWindow,
+    reason: null
+  }
+}
+
+function fetchGhPrSummaryMulti(repoRoots, opts = {}) {
+  const roots = [...new Set((Array.isArray(repoRoots) ? repoRoots : [repoRoots]).filter(p => p && existsSync(p)).map(p => resolve(p)))]
+  if (!roots.length) {
+    return { available: false, prs: [], repos: [], repo: null, ghTruncated: false, invalidTimestampPrs: 0, sourceErrors: [], reason: opts.noGh ? 'disabled' : 'no_repo' }
+  }
+  const seenRepos = new Set()
+  const allPrs = []
+  const repos = []
+  const sourceErrors = []
+  let available = false
+  let ghTruncated = false
+  let invalidTimestampPrs = 0
+  let lastReason = null
+  for (const root of roots) {
+    const res = fetchGhPrSummaryForRepo(root, opts)
+    if (res.repo && seenRepos.has(res.repo)) continue
+    if (res.repo) seenRepos.add(res.repo)
+    if (!res.available) {
+      lastReason = res.reason
+      if (res.reason && !['disabled', 'no_repo', 'no_github_remote'].includes(res.reason)) {
+        sourceErrors.push(`gh:${res.repo || basename(root)}:${res.reason}`)
+      }
+      continue
+    }
+    available = true
+    repos.push(res.repo)
+    if (res.ghTruncated) ghTruncated = true
+    invalidTimestampPrs += res.invalidTimestampPrs || 0
+    allPrs.push(...res.prs)
+  }
+  return {
+    available,
+    repo: repos[0] || null,
+    repos,
+    prs: allPrs,
+    totalFetched: allPrs.length,
+    mergedCount: allPrs.filter(p => p.state === 'MERGED' || Boolean(p.mergedAt)).length,
+    failedCheckPrCount: allPrs.filter(p => p.failedChecks > 0).length,
+    ghTruncated,
+    invalidTimestampPrs,
+    windowFiltered: opts.sinceMs !== null || opts.untilMs !== null,
+    sourceErrors,
+    reason: available ? null : lastReason
+  }
 }
 
 function loadBundle(bundlePath) {
@@ -531,7 +1112,7 @@ function loadBundle(bundlePath) {
   const isDir = !full.endsWith('.json')
   if (!isDir) {
     const data = readJsonSafe(full)
-    if (!data) throw new Error(`bundle JSON 解析失败: ${full}`)
+    if (!data || typeof data !== 'object') throw new Error(`bundle JSON 解析失败: ${full}`)
     return data
   }
   const runRetros = {}
@@ -548,6 +1129,10 @@ function loadBundle(bundlePath) {
     runs: readJsonSafe(join(full, 'runs.json')),
     sessions: readJsonSafe(join(full, 'sessions.json')),
     scopeRetro: readJsonSafe(join(full, 'scope-retro.json')),
+    requests: readJsonSafe(join(full, 'requests.json')),
+    deliveries: readJsonSafe(join(full, 'deliveries.json')),
+    events: readJsonSafe(join(full, 'events.json')),
+    annotations: readJsonSafe(join(full, 'annotations.json')),
     runRetros
   }
 }
@@ -575,6 +1160,28 @@ function resolveProjectMeta(catalog, { projectArg, worktreeArg }) {
     return { id: null, name: slug, path: existsSync(normWt) ? normWt : null }
   }
   return null
+}
+
+function resolveProjectsFromCatalog(catalog, projectFilters) {
+  const projects = Array.isArray(catalog?.projects) ? catalog.projects : []
+  if (!projectFilters.length) return []
+  if (projectFilters.includes('all')) return projects
+  const matched = []
+  const seen = new Set()
+  for (const key of projectFilters) {
+    const hit = projects.find(p => p.id === key || p.name === key || p.repo === key || (p.path && basename(p.path) === key))
+    if (hit) {
+      const dedupe = hit.id || hit.repo || hit.name || hit.path
+      if (!seen.has(dedupe)) {
+        seen.add(dedupe)
+        matched.push(hit)
+      }
+    } else if (!seen.has(key)) {
+      seen.add(key)
+      matched.push({ id: null, name: key, path: null })
+    }
+  }
+  return matched
 }
 
 export function inferProjectFromWorkspacePaths(catalog, workspacePaths) {
@@ -652,7 +1259,6 @@ function isStrongerCommittedCodeOutput(parentCode, twinCode) {
   const twinCommits = Number(twinCode.committed?.commitsCount ?? twinCode.commitsCount ?? 0)
   const twinLines = Number(twinCode.insertions || 0) + Number(twinCode.deletions || 0)
   if (twinCommits <= 0 || twinLines <= 0) return false
-  // Only promote when parent output is unavailable or uncommitted_only; never overwrite a real exact_worktree/worktree_window zero-commit result
   return !parentCode ||
     !parentCode.attribution ||
     parentCode.attribution === 'unavailable' ||
@@ -674,11 +1280,9 @@ function mergeTwinCodeOutput(parentReport, twinReports) {
     }
   }
   if (!mergedFrom || !best) return parentReport.codeOutput || null
-  const parentCost = typeof parentReport.facts?.estimatedCostUsd === 'number' && Number.isFinite(parentReport.facts.estimatedCostUsd)
-    ? parentReport.facts.estimatedCostUsd
-    : null
+  const parentCost = finiteNum(parentReport.facts?.estimatedCostUsd)
   const costPer100LinesUsd = parentCost !== null && bestLines > 0
-    ? Math.round((parentCost / (bestLines / 100)) * 100) / 100
+    ? round2(parentCost / (bestLines / 100))
     : null
   return {
     ...best,
@@ -822,7 +1426,6 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
   let hasBinding = false
 
   const unitEvents = collectUnitJskEvents(sessionIds, localEvidence, runId)
-  const eventCount = unitEvents.length
   for (const ev of unitEvents) {
     if (ev.kind === 'guard_denied') guardDeniedCount++
     else if (ev.kind === 'handoff') ev.ok ? handoffOkCount++ : handoffFailedCount++
@@ -831,7 +1434,7 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
     else if (ev.kind === 'checkpoint') {
       if (ev.action === 'conflict') checkpointConflicts++
     } else if (ev.kind === 'merge_gate') {
-      const cls = classifyMergeGateEvent(ev)
+      const cls = classifyMergeGateLegacy(ev)
       if (cls === 'drift') mergeGateDriftCount++
       else if (cls === 'blocked') mergeGateBlockedCount++
       else if (cls === 'pending') mergeGatePendingCount++
@@ -855,7 +1458,7 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
 
   return {
     hasBinding,
-    eventCount,
+    eventCount: unitEvents.length,
     guardDeniedCount,
     handoffOkCount,
     handoffFailedCount,
@@ -871,21 +1474,21 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
   }
 }
 
-function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false, extraSessionIds = null, codeOutputOverride = null } = {}) {
+/**
+ * Builds diagnostic Run telemetry unit (NO legacy fake-100 scoring, NO guard_saved endorsement).
+ */
+function buildDiagnosticRunUnit(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false, extraSessionIds = null, codeOutputOverride = null } = {}) {
   const f = report.facts || {}
   const sub = report.subject || {}
   const sids = collectRunSessionIds(report, extraSessionIds, runMeta)
   const coordSids = collectCoordinatorSessionIds(report, runMeta)
-
   const jsk = aggregateJskForSessions(sids, localEvidence, { runId: sub.id || null, skillsLock })
-  // Coordinator compaction fallback from orca-insighter link watermark
   if (jsk.coordinatorCompactionCount === 0) {
     for (const cl of (sub.coordinatorLinks?.length ? sub.coordinatorLinks : [sub.coordinatorLink].filter(Boolean))) {
       if ((cl?.compactionCount || 0) >= 1) jsk.coordinatorCompactionCount += cl.compactionCount
     }
   }
 
-  // Approximate meta coverage from semantic breakdowns (byRole includes non-unknown roles)
   const byRole = report.breakdowns?.byRole || []
   const dispatchTotal = Number(f.dispatchCount || 0)
   const taggedDispatches = byRole
@@ -893,45 +1496,16 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     .reduce((s, r) => s + Number(r.dispatches || 0), 0)
   jsk.metaTaggedRatio = dispatchTotal >= 2 ? Math.min(1, taggedDispatches / dispatchTotal) : null
 
-  // Scout flagship spend estimate (only when role === 'scout' and model matches score-engine FLAGSHIP_MODEL_RE)
   const roleModelRows = report.breakdowns?.roleModelMatrix || []
   const scoutFlagshipSpendUsd = roleModelRows
     .filter(r => /scout/i.test(String(r.key || r.label || '')) && FLAGSHIP_MODEL_RE.test(String(r.sublabel || r.label || r.key || '')))
-    .reduce((s, r) => s + (typeof r.estimatedCostUsd === 'number' ? r.estimatedCostUsd : 0), 0)
-
-  const ctxSamples = Array.isArray(report.contextSamples) ? report.contextSamples : []
-  const maxToolOutputSharePct = ctxSamples.length
-    ? Math.max(...ctxSamples.map(c => (typeof c.toolOutputSharePct === 'number' ? c.toolOutputSharePct : -1)))
-    : -1
-  const overheadSamples = ctxSamples.filter(c =>
-    typeof c.initialOverheadPct === 'number' &&
-    (typeof c.initialOverheadTokens !== 'number' || c.initialOverheadTokens >= 35_000)
-  )
-  const maxInitialOverheadPct = overheadSamples.length
-    ? Math.max(...overheadSamples.map(c => c.initialOverheadPct))
-    : -1
-
-  const bottlenecks = report.breakdowns?.bottlenecks || []
-  const topSessions = report.breakdowns?.topSessions || []
-  const wallMs = Number(f.wallMs || 0)
-  const topBottleneckSharePct = bottlenecks.length && wallMs > 0
-    ? (Number(bottlenecks[0].wallMs || 0) / wallMs) * 100
-    : null
-  const topNodeSharePct = topSessions.length >= 3
-    ? Number(topSessions[0].sharePct || 0)
-    : (bottlenecks.length >= 3 ? Number(bottlenecks[0].sharePct || 0) : null)
+    .reduce((s, r) => s + (finiteNum(r.estimatedCostUsd) ?? 0), 0)
 
   const linkCounts = sub.linkCounts || {
     exact: Number(runMeta?.exactCount || 0),
     inferred: Number(runMeta?.inferredCount || 0),
     unlinked: Number(runMeta?.unlinkedCount || 0)
   }
-  const failedPreflightCount = Number(linkCounts.failedPreflight || sub.linkCoverage?.stateCounts?.failedPreflight || 0)
-
-  const evidence = [sub.id, ...[...sids].slice(0, 2)].filter(Boolean)
-  const source = runMeta?.source || (String(sub.id || '').startsWith('session:') ? 'session' : 'orca')
-  const isReadOnly = byRole.length > 0 && byRole.every(r => ['reviewer', 'scout'].includes(String(r.key).toLowerCase()))
-
   const subWsPaths = Array.isArray(sub.workspacePaths) ? sub.workspacePaths.filter(Boolean) : []
   const metaWsPaths = Array.isArray(runMeta?.workspacePaths) ? runMeta.workspacePaths.filter(Boolean) : []
   const wsPaths = [...new Set([...subWsPaths, ...metaWsPaths])]
@@ -953,116 +1527,632 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     }
   }
 
+  const codeAvailable = Boolean(normalizedCodeOutput && normalizedCodeOutput.attribution && normalizedCodeOutput.attribution !== 'unavailable')
+  const totalChangedLines = codeAvailable ? Number(normalizedCodeOutput.insertions || 0) + Number(normalizedCodeOutput.deletions || 0) : null
+  const filesChanged = codeAvailable ? Number(normalizedCodeOutput.filesChanged || 0) : null
+  const eg = normalizeEventGraphSummary(report)
+  const findings = Array.isArray(report.findings) ? report.findings : []
+  const { reworkLoopCount, excludedErrorLoopCount } = resolveReworkLoopCounts(eg, findings)
+  const isReadOnly = byRole.length > 0 && byRole.every(r => ['reviewer', 'scout'].includes(String(r.key).toLowerCase()))
+  const blindSpots = []
+  if (!codeAvailable) blindSpots.push(`code_output_unavailable:${sub.id || 'unknown'}`)
+
+  const anomalies = []
+  const ev = [sub.id, ...[...sids].slice(0, 2)].filter(Boolean)
+  if (jsk.coordinatorCompactionCount >= 1 && jsk.handoffOkCount === 0) {
+    anomalies.push({
+      code: 'coordinator_guard_miss_or_compaction',
+      severity: 'P0',
+      dimension: 'orchestrationQuality',
+      suggestedBucket: 'agent-kit 规则/脚本缺陷',
+      title: 'Coordinator 发生压缩且未主动交接',
+      detail: `coordinatorCompactionCount=${jsk.coordinatorCompactionCount}, handoffOkCount=${jsk.handoffOkCount}`,
+      evidence: ev
+    })
+  }
+  if (jsk.skillDriftCount > 0 || jsk.skillsLockDrift) {
+    anomalies.push({
+      code: 'skill_drift_detected',
+      severity: 'P0',
+      dimension: 'orchestrationQuality',
+      suggestedBucket: 'agent-kit 规则/脚本缺陷',
+      title: '检测到技能版本/锁文件漂移',
+      detail: `skillDriftCount=${jsk.skillDriftCount}, skillsLockDrift=${Boolean(jsk.skillsLockDrift)}`,
+      evidence: ev
+    })
+  }
+  if (reworkLoopCount > 0) {
+    anomalies.push({
+      code: 'review_or_ping_pong_loop',
+      severity: reworkLoopCount >= 2 ? 'P1' : 'P2',
+      dimension: 'firstPassQuality',
+      suggestedBucket: '人工派工/需求边界不清',
+      title: '审修/派工往返循环线索',
+      detail: `Event Graph 检测到 ${reworkLoopCount} 个非纯工具报错往返（已剔除 ${excludedErrorLoopCount} 个工具报错连击）`,
+      evidence: ev
+    })
+  }
+  if (codeAvailable && Number(f.totalTokens || 0) >= 150_000 && filesChanged === 0 && !isReadOnly) {
+    anomalies.push({
+      code: 'high_spend_low_yield',
+      severity: 'P1',
+      dimension: 'executionEfficiency',
+      suggestedBucket: '人工派工/需求边界不清',
+      title: '高消耗但未检测到代码改动',
+      detail: `消耗 ${Number(f.totalTokens || 0)} tokens 但改动文件数为 0`,
+      evidence: ev
+    })
+  }
+  if (scoutFlagshipSpendUsd > 2) {
+    anomalies.push({
+      code: 'process_overkill_or_tier_mismatch',
+      severity: 'P2',
+      dimension: 'executionEfficiency',
+      suggestedBucket: 'agent-kit 流程过重/错配',
+      title: '只读 Scout 使用旗舰高价模型',
+      detail: `Scout 阶段花费 $${round2(scoutFlagshipSpendUsd)}`,
+      evidence: ev
+    })
+  }
+
   return {
     id: sub.id,
     label: sub.label || runMeta?.objective || sub.id,
     kind: 'run',
-    source,
+    cohort: 'run',
+    source: runMeta?.source || (String(sub.id || '').startsWith('session:') ? 'session' : 'orca'),
+    isTrivial: false,
     isReadOnly,
-    evidence,
-    metrics: {
+    workspacePaths: wsPaths,
+    sessionIds: [...sids],
+    evidence: ev,
+    score: null,
+    scoringNote: 'v2 评分仅针对已合入交付（repo#prNumber），单 Run 仅作诊断与资源视图。',
+    anomalies,
+    positiveEndorsements: [],
+    blindSpots,
+    linkCounts,
+    coordinatorLink: sub.coordinatorLink || null,
+    eventGraphSummary: eg,
+    codeOutput: normalizedCodeOutput,
+    jsk: { ...jsk, coordinatorSessionCount: coordSids.size },
+    rawMetrics: {
       totalTokens: Number(f.totalTokens || 0),
-      estimatedCostUsd: typeof f.estimatedCostUsd === 'number' ? f.estimatedCostUsd : null,
-      costCoveragePct: typeof f.costCoveragePct === 'number' ? f.costCoveragePct : null,
-      wallMs,
-      llmMs: Number(f.llmMs || 0),
-      toolMs: Number(f.toolMs || 0),
-      waitMs: Number(f.waitMs || 0),
-      waitBreakdown: f.waitBreakdown || null,
+      estimatedCostUsd: finiteNum(f.estimatedCostUsd),
+      wallMs: Number(f.wallMs || 0),
+      humanWaitMs: Number(f.waitBreakdown?.humanGateMs || 0),
+      internalWaitMs: f.waitBreakdown?.workerWaitMs !== undefined && f.waitBreakdown?.workerWaitMs !== null
+        ? Number(f.waitBreakdown.workerWaitMs)
+        : Math.max(0, Number(f.waitMs || 0) - Number(f.waitBreakdown?.humanGateMs || 0)),
+      dispatchCount: dispatchTotal || Number(runMeta?.workerCount || 0),
       sessionCount: Number(f.sessionCount || sids.size || 1),
       requestCount: Number(f.requestCount || 0),
-      taskCount: Number(f.taskCount || 0),
-      dispatchCount: dispatchTotal || Number(runMeta?.workerCount || 0),
-      subagentCount: Number(f.subagentCount || runMeta?.subagentCount || 0),
+      // A02: keep followUp/retry separate from verified review rework rounds.
       followUpCount: Number(f.followUpCount || 0),
       retryCount: Number(f.retryCount || 0),
-      reworkTotal: Number(f.reworkTotal ?? (Number(f.followUpCount || 0) + Number(f.retryCount || 0))),
+      reworkTotal: null,
       maxChainDepth: Number(f.maxChainDepth || 0),
+      loopCount: reworkLoopCount,
+      excludedErrorLoopCount,
       toolErrorCount: Number(f.toolErrorCount || 0),
       consecutiveToolErrorMax: Number(f.consecutiveToolErrorMax || 0),
       errorSessionCount: Number(f.errorSessionCount || 0),
       abortedCount: Number(f.abortedCount || 0),
       compactionCount: Number(f.compactionCount || 0),
-      peakContextUsed: typeof f.peakContextUsed === 'number' ? f.peakContextUsed : null,
-      peakContextPct: typeof f.peakContextPct === 'number' ? f.peakContextPct : null,
-      cacheHitRate: typeof f.cacheHitRate === 'number' ? f.cacheHitRate : null,
-      maxToolOutputSharePct: maxToolOutputSharePct >= 0 ? maxToolOutputSharePct : null,
-      maxInitialOverheadPct: maxInitialOverheadPct >= 0 ? maxInitialOverheadPct : null,
-      failedPreflightCount,
-      parallelismRatio: typeof f.parallelismRatio === 'number' ? f.parallelismRatio : null,
-      bottleneckCount: bottlenecks.length,
-      topBottleneckSharePct,
-      nodeCount: Math.max(topSessions.length, bottlenecks.length),
-      topNodeSharePct,
-      scoutFlagshipSpendUsd: scoutFlagshipSpendUsd > 0 ? scoutFlagshipSpendUsd : null
-    },
-    linkCounts,
-    coordinatorLink: sub.coordinatorLink || null,
-    eventGraphSummary: normalizeEventGraphSummary(report),
-    findings: report.findings || [],
-    codeOutput: normalizedCodeOutput,
-    jsk: { ...jsk, coordinatorSessionCount: coordSids.size }
+      peakContextPct: finiteNum(f.peakContextPct),
+      cacheHitRate: finiteNum(f.cacheHitRate),
+      parallelismRatio: finiteNum(f.parallelismRatio),
+      filesChanged,
+      totalChangedLines,
+      costPer100LinesUsd: codeAvailable ? finiteNum(normalizedCodeOutput?.costPer100LinesUsd) : null,
+      codeAttribution: normalizedCodeOutput?.attribution || 'unavailable'
+    }
   }
 }
 
-function buildUnitFromStandaloneSession(item, localEvidence, skillsLock) {
+function buildDiagnosticSessionUnit(item, localEvidence, skillsLock) {
   const jsk = aggregateJskForSessions(new Set([item.sessionId]), localEvidence, { runId: null, skillsLock })
   const role = String(item.agentRole || '').toLowerCase()
-  return {
+  const baseUnit = {
     id: `session:${item.sessionId}`,
     label: item.title || item.sessionId,
     kind: 'session',
     source: 'session',
-    isReadOnly: role === 'reviewer' || role === 'scout',
-    evidence: [item.sessionId],
     metrics: {
-      totalTokens: Number(item.totalTokens || 0),
-      estimatedCostUsd: typeof item.estimatedCostUsd === 'number' ? item.estimatedCostUsd : null,
-      wallMs: Number(item.wallMs || 0),
-      llmMs: Number(item.llmMs || 0),
-      toolMs: Number(item.toolMs || 0),
-      waitMs: Number(item.inTurnWaitMs || 0),
-      waitBreakdown: null,
       turnCount: Number(item.turnCount || 0),
       requestCount: Number(item.requestCount || 0),
-      sessionCount: 1,
+      totalTokens: Number(item.totalTokens || 0),
+      toolMs: Number(item.toolMs || 0),
+      toolErrorCount: Number(item.toolErrorCount || 0),
       dispatchCount: 0,
-      subagentCount: 0,
+      subagentCount: 0
+    },
+    codeOutput: null
+  }
+  const { isTrivial } = classifyUnit(baseUnit)
+  const anomalies = []
+  if (jsk.skillDriftCount > 0) {
+    anomalies.push({
+      code: 'skill_drift_detected',
+      severity: 'P0',
+      dimension: 'orchestrationQuality',
+      suggestedBucket: 'agent-kit 规则/脚本缺陷',
+      title: '检测到技能版本/锁文件漂移',
+      detail: `skillDriftCount=${jsk.skillDriftCount}`,
+      evidence: [item.sessionId]
+    })
+  }
+  return {
+    id: `session:${item.sessionId}`,
+    sessionId: item.sessionId,
+    label: item.title || item.sessionId,
+    kind: 'session',
+    cohort: 'session',
+    source: 'session',
+    isTrivial,
+    isReadOnly: role === 'reviewer' || role === 'scout',
+    workspacePaths: item.cwd ? [item.cwd] : [],
+    sessionIds: [item.sessionId],
+    evidence: [item.sessionId],
+    score: null,
+    anomalies,
+    positiveEndorsements: [],
+    blindSpots: [],
+    linkCounts: { exact: 0, inferred: 0, unlinked: 0 },
+    codeOutput: null,
+    jsk,
+    rawMetrics: {
+      totalTokens: Number(item.totalTokens || 0),
+      estimatedCostUsd: finiteNum(item.estimatedCostUsd),
+      wallMs: Number(item.wallMs || 0),
+      dispatchCount: 0,
+      sessionCount: 1,
+      requestCount: Number(item.requestCount || 0),
       followUpCount: Number(item.followUpCount || 0),
       retryCount: Number(item.retryCount || 0),
-      reworkTotal: Number(item.reworkCount ?? (Number(item.followUpCount || 0) + Number(item.retryCount || 0))),
-      maxChainDepth: Number(item.maxChainDepth || 0),
+      reworkTotal: null,
+      compactionCount: Number(item.compactionCount || 0),
       toolErrorCount: Number(item.toolErrorCount || 0),
-      consecutiveToolErrorMax: Number(item.consecutiveToolErrorMax || 0),
       errorSessionCount: item.status === 'error' ? 1 : 0,
       abortedCount: Number(item.abortedCount || 0),
-      compactionCount: Number(item.compactionCount || 0),
-      peakContextUsed: typeof item.peakContextUsed === 'number' ? item.peakContextUsed : null,
-      peakContextPct: typeof item.peakContextPct === 'number' ? item.peakContextPct : null,
-      cacheHitRate: typeof item.cacheHitRate === 'number' ? item.cacheHitRate : null,
-      maxToolOutputSharePct: null,
-      maxInitialOverheadPct: null,
-      failedPreflightCount: 0,
-      parallelismRatio: null
-    },
-    linkCounts: { exact: 0, inferred: 0, unlinked: 0 },
-    coordinatorLink: null,
-    eventGraphSummary: null,
-    findings: [],
-    codeOutput: null,
-    jsk
+      codeAttribution: 'unavailable'
+    }
+  }
+}
+
+function normalizeDeliveryAnnotation(raw) {
+  if (!raw || typeof raw !== 'object') return { data: null, ignoredOverride: false }
+  const ignoredOverride = raw.score !== undefined || raw.scoreOverride !== undefined
+  const m01 = raw.m01
+  const m02 = raw.m02
+  const m03 = raw.m03
+  const review = { ...(raw.review || {}) }
+  if (typeof m01 === 'string') review.firstVerdict = m01
+  else if (m01 && typeof m01 === 'object') {
+    if (Array.isArray(m01.taskVerdicts)) review.firstTaskVerdicts = m01.taskVerdicts
+    if (m01.verdict && !review.firstVerdict) review.firstVerdict = m01.verdict
+  }
+  if (raw.firstVerdict && !review.firstVerdict) review.firstVerdict = raw.firstVerdict
+  if (Array.isArray(raw.firstTaskVerdicts) && !review.firstTaskVerdicts) review.firstTaskVerdicts = raw.firstTaskVerdicts
+  if (m02 && typeof m02 === 'object') {
+    if (Array.isArray(m02.originalBlockers)) review.originalBlockers = m02.originalBlockers
+    if (finiteNum(m02.closedCount) !== null) review.m02ClosedCount = m02.closedCount
+    if (finiteNum(m02.totalCount) !== null) review.m02TotalCount = m02.totalCount
+    if (Array.isArray(m02.newRegressions)) review.newRegressions = m02.newRegressions
+    if (Array.isArray(m02.preExisting)) review.preExisting = m02.preExisting
+    if (Array.isArray(m02.sameTreeReruns)) review.sameTreeReruns = m02.sameTreeReruns
+  }
+  if (Array.isArray(raw.originalBlockers) && !review.originalBlockers) review.originalBlockers = raw.originalBlockers
+  if (typeof m03 === 'string') review.secondVerdict = m03
+  else if (m03 && typeof m03 === 'object' && m03.verdict) review.secondVerdict = m03.verdict
+  if (raw.secondVerdict && !review.secondVerdict) review.secondVerdict = raw.secondVerdict
+  if (raw.reviewTreeSha !== undefined) review.reviewTreeSha = raw.reviewTreeSha
+  if (raw.reviewKind !== undefined) review.reviewKind = raw.reviewKind
+  if (raw.postReviewDelta !== undefined) review.postReviewDelta = raw.postReviewDelta
+  if (raw.lastRoundKind !== undefined) review.lastRoundKind = raw.lastRoundKind
+  if (raw.lastReviewReceipt !== undefined) review.lastReviewReceipt = raw.lastReviewReceipt
+  if (Array.isArray(raw.sameTreeReruns) && !review.sameTreeReruns) review.sameTreeReruns = raw.sameTreeReruns
+  if (Array.isArray(raw.newRegressions) && !review.newRegressions) review.newRegressions = raw.newRegressions
+  if (Array.isArray(raw.preExisting) && !review.preExisting) review.preExisting = raw.preExisting
+
+  return {
+    ignoredOverride,
+    data: {
+      title: raw.title,
+      mergedAt: raw.mergedAt,
+      mergeCommitSha: raw.mergeCommitSha,
+      mergeTreeSha: raw.mergeTreeSha,
+      issues: raw.issues,
+      runIds: raw.runIds,
+      sessionIds: raw.sessionIds,
+      worktree: raw.worktree,
+      review,
+      mergeGate: raw.mergeGate,
+      chain: raw.chain,
+      owner: raw.owner,
+      effort: raw.effort,
+      taskRoleBySession: raw.taskRoleBySession,
+      phases: raw.phases,
+      startMs: raw.startMs ?? raw.startedAt,
+      endMs: raw.endMs ?? raw.mergedAt,
+      evidenceRefs: Array.isArray(raw.evidenceRefs) ? raw.evidenceRefs : (Array.isArray(raw.refs) ? raw.refs : [])
+    }
+  }
+}
+
+function mergeAnnotations(bundleAnnotations, cliAnnotations) {
+  const merged = {
+    deliveries: {},
+    events: [],
+    majorEvents: [],
+    versionEvidence: {},
+    ignoredManualOverrides: 0,
+    applied: false
+  }
+  for (const src of [bundleAnnotations, cliAnnotations]) {
+    if (!src || typeof src !== 'object') continue
+    merged.applied = true
+    if (src.score !== undefined || src.scoreOverride !== undefined) merged.ignoredManualOverrides++
+    if (src.deliveries && typeof src.deliveries === 'object') {
+      for (const [k, v] of Object.entries(src.deliveries)) {
+        const norm = normalizeDeliveryAnnotation(v)
+        if (norm.ignoredOverride) merged.ignoredManualOverrides++
+        if (!norm.data) continue
+        const prev = merged.deliveries[k]
+        merged.deliveries[k] = prev
+          ? {
+            ...prev,
+            ...Object.fromEntries(Object.entries(norm.data).filter(([, val]) => val !== undefined)),
+            review: { ...(prev.review || {}), ...(norm.data.review || {}) },
+            mergeGate: norm.data.mergeGate ? { ...(prev.mergeGate || {}), ...norm.data.mergeGate } : prev.mergeGate,
+            chain: norm.data.chain || prev.chain,
+            owner: norm.data.owner || prev.owner,
+            effort: norm.data.effort ? { ...(prev.effort || {}), ...norm.data.effort } : prev.effort,
+            taskRoleBySession: { ...(prev.taskRoleBySession || {}), ...(norm.data.taskRoleBySession || {}) },
+            phases: Array.isArray(norm.data.phases) ? norm.data.phases : prev.phases,
+            evidenceRefs: [...new Set([...(prev.evidenceRefs || []), ...(norm.data.evidenceRefs || [])])]
+          }
+          : norm.data
+      }
+    }
+    if (Array.isArray(src.events)) merged.events.push(...src.events)
+    if (Array.isArray(src.majorEvents)) merged.majorEvents.push(...src.majorEvents)
+    if (src.versionEvidence && typeof src.versionEvidence === 'object') {
+      merged.versionEvidence = { ...merged.versionEvidence, ...src.versionEvidence }
+    }
+  }
+  return merged
+}
+
+function deliveryKeyOf(d) {
+  const repo = typeof d?.repo === 'string' && d.repo.trim() ? d.repo.trim() : null
+  const pr = d?.prNumber ?? d?.pr
+  if (repo && pr !== undefined && pr !== null) return `${repo}#${pr}`
+  if (typeof d?.key === 'string' && d.key.trim()) return d.key.trim()
+  return `unknown#${pr ?? 'unknown'}`
+}
+
+function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = null } = {}) {
+  const map = new Map()
+  for (const ev of rawEvents) {
+    if (!ev || typeof ev !== 'object') continue
+    const tsMs = parseTimestampMs(ev.ts ?? ev.timestampMs ?? ev.timestamp)
+    const repo = (typeof ev.repo === 'string' && ev.repo.trim()) ? ev.repo.trim() : (ev._repoHint || defaultRepo || null)
+    const prRaw = ev.prNumber ?? ev.pr
+    const prNumber = Number.isInteger(Number(prRaw)) && Number(prRaw) > 0 ? Number(prRaw) : null
+    const deliveryKey = ev.deliveryKey || (repo && prNumber ? `${repo}#${prNumber}` : null)
+    const sid = ev.sessionId || (ev.sessionKey ? sessionKeyToId.get(ev.sessionKey) : null) || null
+    const mg = ev.kind === 'merge_gate' ? classifyMergeGateRecord(ev, repo) : null
+    const eventId = (typeof ev.eventId === 'string' && ev.eventId.trim())
+      ? ev.eventId.trim()
+      : (mg ? mg.eventId : `ev_${sha256([
+        ev.kind || 'event',
+        ev.rule || '',
+        ev.action || '',
+        ev.outcome || '',
+        ev.sessionKey || sid || '',
+        ev.runId || '',
+        deliveryKey || '',
+        tsMs ?? '',
+        ev.detail || ev.summary || ''
+      ].join('|')).slice(0, 16)}`)
+
+    const rawVerdict = typeof ev.verdict === 'string' ? ev.verdict.trim().toLowerCase() : null
+    const verdict = ['benefit', 'false_positive', 'missed', 'neutral', 'pending'].includes(rawVerdict)
+      ? rawVerdict
+      : (ev.kind === 'guard_denied' ? 'pending' : (ev.kind === 'merge_gate' && mg?.classification === 'stale_base' ? 'pending' : 'pending'))
+    const isMajorRisk = Boolean(
+      ev.severity === 'P0' ||
+      ev.major === true ||
+      MAJOR_RISK_KINDS.has(String(ev.kind || '').toLowerCase()) ||
+      (mg && ['wrong_dir'].includes(mg.classification))
+    )
+
+    const record = {
+      eventId,
+      ts: tsMs !== null ? new Date(tsMs).toISOString() : (ev.ts || null),
+      tsMs,
+      kind: ev.kind || 'event',
+      severity: ev.severity || (isMajorRisk ? 'P0' : 'info'),
+      rule: ev.rule || null,
+      client: ev.client || ev.agent || null,
+      sessionId: sid,
+      sessionKey: ev.sessionKey || (sid ? sha256(sid) : null),
+      runId: ev.runId || null,
+      repo,
+      prNumber,
+      deliveryKey,
+      worktree: ev.worktree || null,
+      skillHash: ev.skillHash || null,
+      action: ev.action || null,
+      outcome: ev.outcome || mg?.classification || null,
+      verdict,
+      bucket: ev.bucket || null,
+      cause: ev.cause || null,
+      detail: ev.detail || ev.summary || ev.reason || null,
+      refs: Array.isArray(ev.refs) ? [...ev.refs] : [],
+      isMajorRisk,
+      ...(mg ? { mergeGate: mg } : {})
+    }
+
+    const prev = map.get(eventId)
+    if (!prev) {
+      map.set(eventId, record)
+    } else {
+      // Annotation enrichment merges onto existing event without duplicating eventId.
+      map.set(eventId, {
+        ...prev,
+        verdict: record.verdict !== 'pending' ? record.verdict : prev.verdict,
+        bucket: record.bucket || prev.bucket,
+        cause: record.cause || prev.cause,
+        detail: record.detail || prev.detail,
+        severity: record.severity === 'P0' ? 'P0' : prev.severity,
+        isMajorRisk: prev.isMajorRisk || record.isMajorRisk,
+        skillHash: record.skillHash || prev.skillHash,
+        deliveryKey: record.deliveryKey || prev.deliveryKey,
+        runId: record.runId || prev.runId,
+        sessionId: record.sessionId || prev.sessionId,
+        refs: [...new Set([...prev.refs, ...record.refs])]
+      })
+    }
+  }
+  return [...map.values()].sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0) || a.eventId.localeCompare(b.eventId))
+}
+
+function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, annotations, allSessionIds, agentKitEvents, localEvidence, sessionKeyToId }) {
+  const hashMap = new Map()
+  const addHash = (hash, sid, source) => {
+    if (!hash || typeof hash !== 'string') return
+    let entry = hashMap.get(hash)
+    if (!entry) {
+      entry = { hash, sessionIds: new Set(), sources: new Set() }
+      hashMap.set(hash, entry)
+    }
+    if (sid) entry.sessionIds.add(sid)
+    if (source) entry.sources.add(source)
+  }
+
+  for (const ev of agentKitEvents) {
+    if (ev.skillHash) addHash(ev.skillHash, ev.sessionId, `event:${ev.kind}`)
+  }
+  for (const [sKey, meta] of localEvidence.metaBySessionKey || []) {
+    if (meta?.skillHash) addHash(meta.skillHash, sessionKeyToId.get(sKey) || null, 'session_meta')
+  }
+  if (annotations?.versionEvidence?.sessionLoadedHashes && typeof annotations.versionEvidence.sessionLoadedHashes === 'object') {
+    for (const [sid, hash] of Object.entries(annotations.versionEvidence.sessionLoadedHashes)) {
+      if (typeof hash === 'string') addHash(hash, sid, 'annotation')
+    }
+  }
+  if (bundle?.versionEvidence?.sessionLoadedHashes && typeof bundle.versionEvidence.sessionLoadedHashes === 'object') {
+    for (const [sid, hash] of Object.entries(bundle.versionEvidence.sessionLoadedHashes)) {
+      if (typeof hash === 'string') addHash(hash, sid, 'bundle')
+    }
+  }
+
+  const knownSessions = new Set()
+  const sessionLoadedHashes = {}
+  for (const [hash, entry] of hashMap) {
+    for (const sid of entry.sessionIds) knownSessions.add(sid)
+    sessionLoadedHashes[hash] = {
+      hash,
+      sessionIds: [...entry.sessionIds].sort(),
+      count: entry.sessionIds.size,
+      sources: [...entry.sources].sort()
+    }
+  }
+  const unknownSessionIds = [...allSessionIds].filter(sid => !knownSessions.has(sid)).sort()
+  const repoTimeLock = annotations?.versionEvidence?.repoTimeLock ?? bundle?.repoTimeLock ?? bundle?.versionEvidence?.repoTimeLock ?? null
+
+  return {
+    reportTimeLock: reportTimeLock || null,
+    reportTimeLocks: reportTimeLocks.length ? reportTimeLocks : (reportTimeLock ? [reportTimeLock] : []),
+    repoTimeLock,
+    sessionLoadedHashes,
+    knownSessionCount: knownSessions.size,
+    unknownSessionCount: unknownSessionIds.length,
+    driftEventsCount: agentKitEvents.filter(e => e.kind === 'skill_drift').length
+  }
+}
+
+function resolveStageTotals(timelines) {
+  const byPhase = new Map()
+  const rawIvsByPhase = new Map()
+  let totalDurationMs = 0
+  for (const tl of timelines) {
+    totalDurationMs += tl.rowDurationMs || 0
+    for (const seg of tl.segments || []) {
+      let row = byPhase.get(seg.phase)
+      if (!row) {
+        row = { phase: seg.phase, totalMs: 0, unionMs: 0, sharePct: 0, deliveryKeys: new Set() }
+        byPhase.set(seg.phase, row)
+      }
+      row.totalMs += seg.durationMs || 0
+      row.deliveryKeys.add(tl.deliveryKey)
+      let ivs = rawIvsByPhase.get(seg.phase)
+      if (!ivs) rawIvsByPhase.set(seg.phase, ivs = [])
+      ivs.push([seg.startMs, seg.endMs])
+    }
+  }
+  const rows = []
+  for (const row of byPhase.values()) {
+    const ivs = (rawIvsByPhase.get(row.phase) || []).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    let unionMs = 0
+    let curS = null
+    let curE = null
+    for (const [s, e] of ivs) {
+      if (e <= s) continue
+      if (curS === null || s > curE) {
+        if (curS !== null) unionMs += curE - curS
+        curS = s
+        curE = e
+      } else if (e > curE) {
+        curE = e
+      }
+    }
+    if (curS !== null) unionMs += curE - curS
+    rows.push({
+      phase: row.phase,
+      priority: PHASE_PRIORITY.indexOf(row.phase),
+      totalMs: row.totalMs,
+      unionMs,
+      sharePct: totalDurationMs > 0 ? round1((row.totalMs / totalDurationMs) * 100) : 0,
+      deliveryCount: row.deliveryKeys.size,
+      deliveryKeys: [...row.deliveryKeys].sort()
+    })
+  }
+  rows.sort((a, b) => b.totalMs - a.totalMs || a.priority - b.priority)
+  return { totalDurationMs, phases: rows }
+}
+
+function defaultOutDir(projectSlug) {
+  return join(homedir(), '.agent-kit', 'eval', slugify(projectSlug))
+}
+
+function computeScopeKey({ target, scopeKind, selectedIds, projectKeys }) {
+  const parts = [
+    `kind=${scopeKind || target?.scope || 'flow'}`,
+    `projects=${[...(projectKeys || [target?.project || 'unknown'])].sort().join(',')}`,
+    ...(target?.worktree ? [`wt=${target.worktree}`] : []),
+    ...(target?.runId ? [`run=${target.runId}`] : []),
+    `sel=${selectedIds?.length ? [...selectedIds].sort().join(',') : '*'}`
+  ]
+  return parts.join('|')
+}
+
+export function computeLedgerDedupeKey({ formulaVersion = FORMULA_VERSION, scopeKey, windowStart, windowEnd, metricMode }) {
+  return sha256([formulaVersion, scopeKey || '', windowStart || '', windowEnd || '', metricMode || ''].join('|'))
+}
+
+function buildLedgerEntry(ev) {
+  return {
+    ts: ev.generatedAt,
+    snapshotAt: ev.snapshotAt,
+    formulaVersion: ev.formulaVersion,
+    schemaVersion: ev.schemaVersion,
+    dedupeKey: ev.dedupeKey,
+    scopeKey: ev.scopeKey,
+    metricMode: ev.metricMode,
+    target: ev.target,
+    windowLabel: ev.target?.windowLabel || ev.target?.range || null,
+    windowStart: ev.target?.windowStart || null,
+    windowEnd: ev.target?.windowEnd || null,
+    skillsLockHash: ev.versionEvidence?.reportTimeLock?.primaryHash || null,
+    status: ev.status,
+    primaryScore: ev.score,
+    scoreLow: ev.scoreLow,
+    scoreHigh: ev.scoreHigh,
+    isRange: ev.isRange,
+    totalMerged: ev.totalMerged,
+    commonCount: ev.commonCount,
+    flowCount: ev.flowCohort.count,
+    standaloneCount: ev.standaloneCohort.count,
+    excludedTrivialCount: ev.excludedTrivialCount,
+    requestCount: ev.windowResources?.tokens?.requestCount ?? 0,
+    addedTokens: ev.windowResources?.tokens?.addedTokens ?? 0,
+    estimatedCostUsd: ev.windowResources?.tokens?.estimatedCostUsd ?? null,
+    confidenceLevel: ev.confidence.level,
+    confidenceScore: ev.confidence.score,
+    alertTriggered: ev.alert.triggered,
+    alertReasons: ev.alert.reasons,
+    anomalyCodes: ev.anomalies.map(a => a.code),
+    majorEventIds: ev.majorEvents.map(e => e.eventId)
+  }
+}
+
+/**
+ * Atomically upserts a v2 ledger row by dedupeKey, preserving ALL non-matching lines
+ * (including legacy v1 lines byte-for-byte untouched).
+ */
+function upsertLedgerV2(ledgerPath, entry) {
+  const existing = readRawJsonl(ledgerPath)
+  const serialized = JSON.stringify(entry)
+  let replaced = false
+  const nextLines = existing.map(item => {
+    if (item.obj && item.obj.formulaVersion === FORMULA_VERSION && item.obj.dedupeKey === entry.dedupeKey) {
+      replaced = true
+      return serialized
+    }
+    return item.raw
+  })
+  if (!replaced) nextLines.push(serialized)
+  writeFileAtomic(ledgerPath, nextLines.join('\n') + '\n')
+  return { path: ledgerPath, replaced, totalLines: nextLines.length }
+}
+
+function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupeKey, currentScoreLow }) {
+  const v1Preserved = priorLedgerEntries.filter(e => e && e.formulaVersion && e.formulaVersion !== FORMULA_VERSION)
+  const comparable = priorLedgerEntries.filter(e =>
+    e &&
+    e.formulaVersion === FORMULA_VERSION &&
+    e.scopeKey === scopeKey &&
+    e.metricMode === metricMode &&
+    e.dedupeKey !== dedupeKey
+  )
+  const recent = comparable.slice(-5)
+  const priorScores = recent.map(e => finiteNum(e.scoreLow ?? e.primaryScore)).filter(v => v !== null)
+  const rollingBaseline = priorScores.length
+    ? round1(priorScores.reduce((s, v) => s + v, 0) / priorScores.length)
+    : null
+  const deltaVsBaseline = currentScoreLow !== null && rollingBaseline !== null
+    ? round1(currentScoreLow - rollingBaseline)
+    : null
+  const byVersion = {}
+  for (const e of comparable) {
+    const hash = e.skillsLockHash || 'unknown'
+    if (!byVersion[hash]) byVersion[hash] = { hash, entries: 0, scoreSum: 0, scoredCount: 0 }
+    byVersion[hash].entries++
+    const s = finiteNum(e.scoreLow ?? e.primaryScore)
+    if (s !== null) {
+      byVersion[hash].scoreSum += s
+      byVersion[hash].scoredCount++
+    }
+  }
+  return {
+    priorEntryCount: comparable.length,
+    priorV2EntryCount: comparable.length,
+    priorV1PreservedCount: v1Preserved.length,
+    rollingBaseline,
+    deltaVsBaseline,
+    byVersion: Object.values(byVersion).map(v => ({
+      skillsLockHash: v.hash,
+      entries: v.entries,
+      avgScore: v.scoredCount ? round1(v.scoreSum / v.scoredCount) : null
+    }))
   }
 }
 
 export function evaluateFromBundle({
   bundle,
-  target,
-  repoRoot,
-  localEvidence,
-  skillsLock,
+  target = {},
+  repoRoot = null,
+  repoRoots = null,
+  localEvidence = null,
+  skillsLock = null,
+  reportTimeLocks = null,
   gitSummary = null,
-  ghSummary,
-  priorLedgerEntries,
+  gitDeliveries = null,
+  ghSummary = null,
+  priorLedgerEntries = [],
   worktreeDeleted = false,
   runsTotal = null,
   runsSelected = null,
@@ -1073,12 +2163,50 @@ export function evaluateFromBundle({
   sessionsTruncated = false,
   sessionsSampled = null,
   sessionsTotal = null,
-  windowBounds = null
+  sourceErrors = [],
+  windowBounds = null,
+  annotations = null,
+  snapshotAt = null,
+  timezone = null,
+  scopeKind = null,
+  selectedIds = null,
+  gapMs = DEFAULT_PROXY_GAP_MS,
+  timelineMode = 'window',
+  alertPolicy = null,
+  nowIso = null
 }) {
+  const effectiveNowIso = nowIso || snapshotAt || new Date().toISOString()
+  const effectiveSnapshotAt = snapshotAt || effectiveNowIso
+  const effectiveTimezone = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  const effectiveGap = Number.isFinite(gapMs) && gapMs > 0 ? gapMs : DEFAULT_PROXY_GAP_MS
+  const effectiveTimelineMode = VALID_TIMELINE_MODES.has(timelineMode) ? timelineMode : 'window'
+  const effectiveScopeKind = VALID_SCOPE_KINDS.has(scopeKind)
+    ? scopeKind
+    : (target?.runId ? 'flow' : target?.worktree ? 'worktree' : 'flow')
+  const explicitSelection = Array.isArray(selectedIds)
+  const effectiveSelectedIds = explicitSelection ? [...new Set(selectedIds.filter(Boolean).map(String))] : null
   const strictWin = Boolean(windowBounds?.strictFilter && (windowBounds.startMs !== null || windowBounds.endMs !== null))
-  const runRetrosObj = bundle.runRetros || {}
-  const runsIndex = new Map((bundle.runs?.runs || []).map(r => [r.runId, r]))
+  const winStartMs = windowBounds?.startMs ?? parseTimestampMs(target?.windowStart)
+  const winEndMs = windowBounds?.endMs ?? parseTimestampMs(target?.windowEnd)
+
+  const effLocalEv = localEvidence || loadLocalJskEvidence(null)
+  const mergedAnnotations = mergeAnnotations(bundle?.annotations, annotations)
+  const allRepoRoots = [...new Set([...(repoRoots || []), ...(repoRoot ? [repoRoot] : []), ...(target?.extraRepos || [])].filter(Boolean).map(p => resolve(p)))]
   const targetRunId = target?.runId || null
+
+  // --- 1. Load & deduplicate requests (A03, P02, P10) ---
+  const hasRequestLevel = Array.isArray(bundle?.requests)
+  const dedupedReqInfo = hasRequestLevel
+    ? dedupeRequests(bundle.requests)
+    : { unique: [], entries: [], duplicateCount: 0, invalidTimestampCount: 0 }
+  const allUniqueRequests = dedupedReqInfo.unique
+  const windowAllRequests = hasRequestLevel
+    ? allUniqueRequests.filter(r => (winStartMs === null && winEndMs === null) ? true : isInTimeWindow(r.timestampMs, winStartMs, winEndMs))
+    : []
+
+  // --- 2. Load Runs & Sessions (keeping W2 R1/R2 twin & closure safety) ---
+  const runRetrosObj = bundle?.runRetros || {}
+  const runsIndex = new Map((bundle?.runs?.runs || []).map(r => [r.runId, r]))
   let droppedInvalidTimestampRuns = 0
   const runRetroList = Object.values(runRetrosObj).filter(report => {
     if (!report?.subject?.id) return false
@@ -1093,9 +2221,10 @@ export function evaluateFromBundle({
       droppedInvalidTimestampRuns++
       return false
     }
-    return isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs)
+    return isInTimeWindow(ts, winStartMs, winEndMs)
   })
-  const rawSessItems = Array.isArray(bundle.sessions?.items) ? bundle.sessions.items : []
+
+  const rawSessItems = Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []
   let droppedInvalidTimestampSessions = 0
   const sessItems = strictWin
     ? rawSessItems.filter(item => {
@@ -1104,7 +2233,7 @@ export function evaluateFromBundle({
         droppedInvalidTimestampSessions++
         return false
       }
-      return isInTimeWindow(ts, windowBounds.startMs, windowBounds.endMs)
+      return isInTimeWindow(ts, winStartMs, winEndMs)
     })
     : rawSessItems
 
@@ -1116,21 +2245,59 @@ export function evaluateFromBundle({
     s.add(sid)
   }
   const sessById = new Map()
+  const sessRoleById = new Map()
   const explicitRunIdsBySessionId = new Map()
+  const addExplicitRun = (sid, rid) => {
+    if (!sid || !rid) return
+    let s = explicitRunIdsBySessionId.get(sid)
+    if (!s) explicitRunIdsBySessionId.set(sid, s = new Set())
+    s.add(rid)
+  }
+
   for (const item of rawSessItems) {
     if (!item?.sessionId) continue
     sessById.set(item.sessionId, item)
-    const rids = [...new Set([item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean))]
-    if (rids.length > 0) explicitRunIdsBySessionId.set(item.sessionId, new Set(rids))
+    if (item.agentRole) sessRoleById.set(item.sessionId, String(item.agentRole).toLowerCase())
+    for (const rid of [item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])]) {
+      if (rid) addExplicitRun(item.sessionId, rid)
+    }
   }
+  // Synthesize minimal session metadata for sessions appearing only in requests[]
+  for (const req of allUniqueRequests) {
+    if (!req.sessionId) continue
+    if (!sessById.has(req.sessionId)) {
+      sessById.set(req.sessionId, {
+        sessionId: req.sessionId,
+        runId: req.runId || null,
+        parentSessionId: req.parentSessionId || null,
+        childSessionIds: Array.isArray(req.childSessionIds) ? req.childSessionIds : [],
+        cwd: req.worktree || req.cwd || null,
+        repo: req.repo || null
+      })
+    }
+    if (req.runId) addExplicitRun(req.sessionId, req.runId)
+    if (req.role && !sessRoleById.has(req.sessionId)) sessRoleById.set(req.sessionId, String(req.role).toLowerCase())
+  }
+
   const canAssignToOrcaRun = (runId, sid) => {
     const exp = explicitRunIdsBySessionId.get(sid)
+    const item = sessById.get(sid)
+    if (item?.attributionConflict) return false
     return !exp || exp.size === 0 || exp.has(runId)
   }
-  for (const item of rawSessItems) {
-    if (!item?.sessionId) continue
+  for (const item of sessById.values()) {
     const rids = explicitRunIdsBySessionId.get(item.sessionId)
-    if (!rids) continue
+    if (!rids || rids.size !== 1 || item.attributionConflict) continue
+    const [rid] = rids
+    addLinked(rid, item.sessionId)
+    for (const cid of item.childSessionIds || []) {
+      if (canAssignToOrcaRun(rid, cid)) addLinked(rid, cid)
+    }
+  }
+  // Also link explicit multi-run items strictly to their listed runs when not conflicting
+  for (const item of rawSessItems) {
+    if (!item?.sessionId || item.attributionConflict) continue
+    const rids = [item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean)
     for (const rid of rids) {
       addLinked(rid, item.sessionId)
       for (const cid of item.childSessionIds || []) {
@@ -1139,7 +2306,7 @@ export function evaluateFromBundle({
     }
   }
 
-  // Deduplicate child/coordinator `session:*` runs against parent Orca Runs in the same window
+  // Deduplicate child/coordinator `session:*` runs against parent Orca Runs
   const orcaRunRetros = runRetroList.filter(r => !String(r.subject?.id || '').startsWith('session:'))
   const sessionRunRetros = runRetroList.filter(r => String(r.subject?.id || '').startsWith('session:'))
   const orcaRunIds = new Set(orcaRunRetros.map(r => r.subject.id))
@@ -1159,22 +2326,18 @@ export function evaluateFromBundle({
     owners.add(runId)
     return addedOwned || addedOwner
   }
-
   for (const report of orcaRunRetros) {
     const rid = report.subject.id
     const runMeta = runsIndex.get(rid) || null
-    const coordSet = collectCoordinatorSessionIds(report, runMeta)
-    orcaCoordByRunId.set(rid, coordSet)
+    orcaCoordByRunId.set(rid, collectCoordinatorSessionIds(report, runMeta))
     for (const sid of collectRunSessionIds(report, linkedSessionIdsByRunId.get(rid) || null, runMeta)) {
       registerOrcaSession(rid, sid)
     }
   }
-
-  // Transitive parentSessionId / childSessionIds closure respecting explicit parent Run boundaries
   let closureChanged = true
   while (closureChanged) {
     closureChanged = false
-    for (const item of rawSessItems) {
+    for (const item of sessById.values()) {
       if (!item?.sessionId) continue
       const parentOwners = item.parentSessionId ? orcaOwnersBySessionId.get(item.parentSessionId) : null
       if (parentOwners) {
@@ -1217,11 +2380,8 @@ export function evaluateFromBundle({
     const allCandidates = [...new Set([...directRids, ...graphRids])]
 
     if (allCandidates.length > 0 && !targetRunId) {
-      // Disambiguate parent Run: reject explicit conflicts and known disjoint time spans before promotion
       let pool = directRids.length > 0 ? directRids : graphRids
-      if (allExplicitRids.size > 0) {
-        pool = pool.filter(rid => allExplicitRids.has(rid))
-      }
+      if (allExplicitRids.size > 0) pool = pool.filter(rid => allExplicitRids.has(rid))
       if (pool.length > 0) {
         const sSpan = getReportTimeSpan(sReport, runsIndex.get(sReport.subject.id) || null, sItem)
         if (sSpan) {
@@ -1254,8 +2414,7 @@ export function evaluateFromBundle({
 
   const activeRunRetros = [...orcaRunRetros, ...keptSessionRunRetros]
   const runSessionIds = new Set(subsumedSessionIds)
-  const units = []
-
+  const allUnits = []
   for (const report of orcaRunRetros) {
     const rid = report.subject.id
     const runMeta = runsIndex.get(rid) || null
@@ -1263,13 +2422,12 @@ export function evaluateFromBundle({
     for (const sid of collectRunSessionIds(report, extraSids, runMeta)) runSessionIds.add(sid)
     const twins = coordTwinsByRunId.get(rid) || null
     const promotedCode = twins ? mergeTwinCodeOutput(report, twins) : null
-    units.push(buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, {
+    allUnits.push(buildDiagnosticRunUnit(report, runMeta, effLocalEv, skillsLock, {
       worktreeDeleted,
       extraSessionIds: extraSids,
       codeOutputOverride: promotedCode
     }))
   }
-
   for (const sReport of keptSessionRunRetros) {
     const rid = sReport.subject.id
     const rootSid = String(rid).slice('session:'.length)
@@ -1277,13 +2435,11 @@ export function evaluateFromBundle({
     const extraSids = linkedSessionIdsByRunId.get(rid) || null
     if (rootSid) runSessionIds.add(rootSid)
     for (const sid of collectRunSessionIds(sReport, extraSids, runMeta)) runSessionIds.add(sid)
-    units.push(buildUnitFromRunRetro(sReport, runMeta, localEvidence, skillsLock, {
+    allUnits.push(buildDiagnosticRunUnit(sReport, runMeta, effLocalEv, skillsLock, {
       worktreeDeleted,
       extraSessionIds: extraSids
     }))
   }
-
-  // Propagate parentSessionId / childSessionIds closure onto runSessionIds for standalone filtering
   let standaloneClosure = true
   while (standaloneClosure) {
     standaloneClosure = false
@@ -1303,28 +2459,867 @@ export function evaluateFromBundle({
       }
     }
   }
-
   if (!targetRunId) {
     for (const item of sessItems) {
       if (!item?.sessionId) continue
       if (runSessionIds.has(item.sessionId)) continue
       if (item.parentSessionId && runSessionIds.has(item.parentSessionId)) continue
       if (item.runId || item.worker?.runId || (Array.isArray(item.linkRunIds) && item.linkRunIds.length > 0)) continue
-      units.push(buildUnitFromStandaloneSession(item, localEvidence, skillsLock))
+      allUnits.push(buildDiagnosticSessionUnit(item, effLocalEv, skillsLock))
     }
   }
 
-  // Coverage computation (single --run never inherits project/bundle-wide linkCoverage)
+  // --- 3. Session attribution status: bound / unbound / conflict (P03, P15) ---
+  const sessionKeyToId = new Map()
+  const allSessionIds = new Set()
+  for (const item of sessById.values()) {
+    allSessionIds.add(item.sessionId)
+    sessionKeyToId.set(sha256(item.sessionId), item.sessionId)
+  }
+  for (const u of allUnits) {
+    for (const sid of u.sessionIds || []) {
+      allSessionIds.add(sid)
+      sessionKeyToId.set(sha256(sid), sid)
+    }
+  }
+  const attributionBySessionId = new Map()
+  const boundRunBySessionId = new Map()
+  for (const sid of allSessionIds) {
+    const item = sessById.get(sid) || null
+    const explicit = new Set(explicitRunIdsBySessionId.get(sid) || [])
+    const owners = new Set(orcaOwnersBySessionId.get(sid) || [])
+    const hasConflict = Boolean(item?.attributionConflict) || explicit.size > 1
+    let status = 'unbound'
+    let assignedRunIds = []
+    if (hasConflict) {
+      status = 'conflict'
+      assignedRunIds = [...new Set([...explicit, ...owners])].sort()
+    } else if (explicit.size === 1) {
+      status = 'bound'
+      assignedRunIds = [...explicit]
+      boundRunBySessionId.set(sid, assignedRunIds[0])
+    } else if (owners.size === 1) {
+      status = 'bound'
+      assignedRunIds = [...owners]
+      boundRunBySessionId.set(sid, assignedRunIds[0])
+    } else if (owners.size > 1) {
+      status = 'conflict'
+      assignedRunIds = [...owners].sort()
+    }
+    attributionBySessionId.set(sid, {
+      sessionId: sid,
+      attributionStatus: status,
+      assignedRunIds,
+      explicitRunIds: [...explicit].sort()
+    })
+  }
+  // Also infer worktree composite keys for sessions
+  const resolveSessionRepo = sid => {
+    const item = sessById.get(sid)
+    if (item?.repo) return item.repo
+    const reqRepo = windowAllRequests.find(r => r.sessionId === sid && r.repo)?.repo
+    if (reqRepo) return reqRepo
+    const cwd = item?.cwd
+    if (cwd && Array.isArray(bundle?.catalog?.workspaces)) {
+      const ws = bundle.catalog.workspaces.find(w => w.path && resolve(w.path) === resolve(cwd))
+      if (ws) {
+        const proj = (bundle.catalog.projects || []).find(p => p.id === ws.projectId)
+        if (proj?.repo || proj?.name) return proj.repo || proj.name
+      }
+    }
+    return target?.project || 'unknown'
+  }
+
+  // --- 4. Merge shared agentKitEvents & mergeGateRecords (A04, A05, P13, P14) ---
+  const rawCombinedEvents = [
+    ...(effLocalEv.events || []),
+    ...(Array.isArray(bundle?.events) ? bundle.events : []),
+    ...(mergedAnnotations.events || [])
+  ]
+  const agentKitEvents = buildSharedAgentKitEvents(rawCombinedEvents, {
+    sessionKeyToId,
+    defaultRepo: (!Array.isArray(target?.projects) || target.projects.length <= 1) && target?.project && target.project !== 'all'
+      ? target.project
+      : null
+  })
+  const mergeGateRecords = agentKitEvents.filter(e => e.kind === 'merge_gate' && e.mergeGate).map(e => ({
+    ...e.mergeGate,
+    eventId: e.eventId,
+    verdict: e.verdict,
+    bucket: e.bucket,
+    cause: e.cause
+  }))
+
+  // --- 5. Assemble deliveries (repo#prNumber) from Git first-parent + bundle + gh + annotations ---
+  const deliveryMap = new Map()
+  const upsertRawDelivery = (raw, sourceTag) => {
+    if (!raw || typeof raw !== 'object') return
+    const key = deliveryKeyOf(raw)
+    const prev = deliveryMap.get(key)
+    if (!prev) {
+      deliveryMap.set(key, {
+        key,
+        repo: raw.repo || (key.includes('#') ? key.split('#')[0] : null),
+        prNumber: raw.prNumber ?? raw.pr ?? null,
+        title: raw.title || null,
+        mergedAt: raw.mergedAt || null,
+        mergeCommitSha: normSha40(raw.mergeCommitSha) || raw.mergeCommitSha || null,
+        mergeTreeSha: normSha40(raw.mergeTreeSha) || raw.mergeTreeSha || null,
+        mergeKind: raw.mergeKind || null,
+        issues: Array.isArray(raw.issues) ? [...new Set(raw.issues)] : [],
+        runIds: Array.isArray(raw.runIds) ? [...new Set(raw.runIds)] : [],
+        sessionIds: Array.isArray(raw.sessionIds) ? [...new Set(raw.sessionIds)] : [],
+        worktree: raw.worktree || null,
+        worktrees: Array.isArray(raw.worktrees) ? [...new Set(raw.worktrees)] : (raw.worktree ? [raw.worktree] : []),
+        review: raw.review ? { ...raw.review } : {},
+        mergeGate: raw.mergeGate ? { ...raw.mergeGate } : null,
+        chain: raw.chain || null,
+        owner: raw.owner || null,
+        effort: raw.effort ? { ...raw.effort } : null,
+        taskRoleBySession: raw.taskRoleBySession ? { ...raw.taskRoleBySession } : {},
+        phases: Array.isArray(raw.phases) ? raw.phases : null,
+        startMs: raw.startMs ?? raw.startedAt ?? null,
+        endMs: raw.endMs ?? raw.mergedAt ?? null,
+        evidenceRefs: Array.isArray(raw.evidenceRefs) ? [...raw.evidenceRefs] : [],
+        sources: [sourceTag]
+      })
+      return
+    }
+    const mergedIssues = [...new Set([...(prev.issues || []), ...(Array.isArray(raw.issues) ? raw.issues : [])])]
+    const mergedRunIds = [...new Set([...(prev.runIds || []), ...(Array.isArray(raw.runIds) ? raw.runIds : [])])]
+    const mergedSids = [...new Set([...(prev.sessionIds || []), ...(Array.isArray(raw.sessionIds) ? raw.sessionIds : [])])]
+    const mergedWts = [...new Set([...(prev.worktrees || []), ...(Array.isArray(raw.worktrees) ? raw.worktrees : (raw.worktree ? [raw.worktree] : []))])]
+    deliveryMap.set(key, {
+      ...prev,
+      title: raw.title || prev.title,
+      mergedAt: raw.mergedAt || prev.mergedAt,
+      mergeCommitSha: normSha40(raw.mergeCommitSha) || prev.mergeCommitSha,
+      mergeTreeSha: normSha40(raw.mergeTreeSha) || prev.mergeTreeSha,
+      mergeKind: raw.mergeKind || prev.mergeKind,
+      issues: mergedIssues,
+      runIds: mergedRunIds,
+      sessionIds: mergedSids,
+      worktree: raw.worktree || prev.worktree,
+      worktrees: mergedWts,
+      review: { ...(prev.review || {}), ...(raw.review || {}) },
+      mergeGate: raw.mergeGate ? { ...(prev.mergeGate || {}), ...raw.mergeGate } : prev.mergeGate,
+      chain: raw.chain || prev.chain,
+      owner: raw.owner || prev.owner,
+      effort: raw.effort ? { ...(prev.effort || {}), ...raw.effort } : prev.effort,
+      taskRoleBySession: { ...(prev.taskRoleBySession || {}), ...(raw.taskRoleBySession || {}) },
+      phases: Array.isArray(raw.phases) ? raw.phases : prev.phases,
+      startMs: raw.startMs ?? raw.startedAt ?? prev.startMs,
+      endMs: raw.endMs ?? raw.mergedAt ?? prev.endMs,
+      evidenceRefs: [...new Set([...(prev.evidenceRefs || []), ...(Array.isArray(raw.evidenceRefs) ? raw.evidenceRefs : [])])],
+      sources: [...new Set([...prev.sources, sourceTag])]
+    })
+  }
+
+  for (const gd of gitDeliveries?.deliveries || []) upsertRawDelivery(gd, 'git_first_parent')
+  for (const pr of ghSummary?.prs || []) {
+    if (pr.state === 'MERGED' || pr.mergedAt) {
+      upsertRawDelivery({
+        key: pr.key || `${pr.repo}#${pr.number}`,
+        repo: pr.repo,
+        prNumber: pr.number,
+        title: pr.title || null,
+        mergedAt: pr.mergedAt,
+        mergeCommitSha: pr.mergeCommitSha || null
+      }, 'gh')
+    }
+  }
+  const bundleDuplicateDeliveryKeys = []
+  const seenBundleKeys = new Set()
+  for (const bd of Array.isArray(bundle?.deliveries) ? bundle.deliveries : []) {
+    const key = deliveryKeyOf(bd)
+    if (seenBundleKeys.has(key)) {
+      bundleDuplicateDeliveryKeys.push(key)
+      continue
+    }
+    seenBundleKeys.add(key)
+    upsertRawDelivery(bd, 'bundle')
+  }
+  for (const [key, ann] of Object.entries(mergedAnnotations.deliveries)) {
+    const m = key.match(/^(.+)#(\d+)$/)
+    const repo = m ? m[1] : null
+    const prNumber = m ? Number(m[2]) : null
+    upsertRawDelivery({ key, repo, prNumber, ...ann }, 'annotation')
+  }
+
+  // Filter deliveries to window when strictWin is enabled, and resolve missing mergeTreeSha from local Git
+  let droppedInvalidTimestampDeliveries = 0
+  const allDeliveries = []
+  for (const d of deliveryMap.values()) {
+    if (strictWin) {
+      const mMs = parseTimestampMs(d.mergedAt)
+      if (mMs === null) {
+        if (!d.sources.includes('annotation') || d.sources.length === 1) {
+          droppedInvalidTimestampDeliveries++
+          continue
+        }
+      } else if (!isInTimeWindow(mMs, winStartMs, winEndMs)) {
+        continue
+      }
+    }
+    // Resolve mergeTreeSha from local git if mergeCommitSha is known
+    if (!normSha40(d.mergeTreeSha) && d.mergeCommitSha) {
+      for (const root of allRepoRoots) {
+        const tree = resolveGitTreeSha(root, d.mergeCommitSha)
+        if (tree) {
+          d.mergeTreeSha = tree
+          break
+        }
+      }
+    }
+    // Reconcile merge_gate history strictly by composite repo#prNumber key
+    const gateHistory = mergeGateRecords
+      .filter(r => r.deliveryKey && r.deliveryKey === d.key)
+      .sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0))
+    d.mergeGateHistory = gateHistory
+    if (!d.mergeGate && gateHistory.length > 0) {
+      const terminal = gateHistory.filter(r => r.isTerminal)
+      const chosen = terminal[terminal.length - 1] || gateHistory[gateHistory.length - 1]
+      if (chosen) {
+        d.mergeGate = {
+          status: chosen.classification === 'pass' ? 'pass'
+            : chosen.classification === 'stale_base' ? 'drift'
+              : chosen.classification === 'timeout' ? 'timeout'
+                : chosen.classification === 'waiting' ? 'pending'
+                  : 'fail',
+          passTreeSha: chosen.classification === 'pass' ? chosen.treeSha : null,
+          treeSha: chosen.treeSha,
+          onlyCiGreen: chosen.onlyCiGreen,
+          onlyPassText: chosen.onlyPassText,
+          mode: chosen.mode,
+          eventId: chosen.eventId
+        }
+      }
+    }
+    // Default M09 lastRoundKind='no_rework' only when explicitly first-pass approved and no post-review delta exists
+    if (!d.review.lastReviewReceipt && !d.review.lastRoundKind && !d.review.postReviewDelta) {
+      const firstVerdicts = Array.isArray(d.review.firstTaskVerdicts) && d.review.firstTaskVerdicts.length
+        ? d.review.firstTaskVerdicts
+        : (d.review.firstVerdict ? [d.review.firstVerdict] : [])
+      if (firstVerdicts.length > 0 && firstVerdicts.every(v => ['APPROVE', 'APPROVE_WITH_NOTES'].includes(String(v).toUpperCase()))) {
+        d.review.lastRoundKind = 'no_rework'
+      }
+    }
+    // Attach direct effort requests from full deduped pool (cross-window, single-owner)
+    allDeliveries.push(d)
+  }
+
+  // Assign direct delivery effort (initial/rework) from full deduped request pool once per request
+  const claimedEffortReqKeys = new Set()
+  const requestsByDeliveryAndPhase = new Map()
+  for (const entry of dedupedReqInfo.entries) {
+    const { req, key: reqKey } = entry
+    const dKey = req.deliveryKey || (req.repo && req.prNumber ? `${req.repo}#${req.prNumber}` : null)
+    const phase = typeof req.effortPhase === 'string' ? req.effortPhase.trim().toLowerCase() : null
+    if (!dKey || !phase || (phase !== 'initial' && phase !== 'rework')) continue
+    if (claimedEffortReqKeys.has(reqKey)) continue
+    claimedEffortReqKeys.add(reqKey)
+    let bucket = requestsByDeliveryAndPhase.get(dKey)
+    if (!bucket) requestsByDeliveryAndPhase.set(dKey, bucket = { initial: [], rework: [] })
+    bucket[phase].push(req)
+  }
+
+  let directInitTokens = 0
+  let directReworkTokens = 0
+  let directInitMs = 0
+  let directReworkMs = 0
+  let preWindowDirectTokens = 0
+  let preWindowDirectCostUsd = 0
+  let preWindowDirectCostPresent = false
+  let directUnattributedCount = 0
+
+  for (const d of allDeliveries) {
+    const assigned = requestsByDeliveryAndPhase.get(d.key)
+    if (assigned && (assigned.initial.length || assigned.rework.length)) {
+      const nextEffort = { ...(d.effort || {}) }
+      if (!nextEffort.initial && assigned.initial.length) nextEffort.initial = { requests: assigned.initial }
+      if (!nextEffort.rework && assigned.rework.length) {
+        nextEffort.rework = { requests: assigned.rework }
+        nextEffort.hasRework = true
+      } else if (nextEffort.hasRework === undefined && assigned.rework.length === 0) {
+        const fv = Array.isArray(d.review?.firstTaskVerdicts) && d.review.firstTaskVerdicts.length
+          ? d.review.firstTaskVerdicts
+          : (d.review?.firstVerdict ? [d.review.firstVerdict] : [])
+        if (fv.length && fv.every(v => ['APPROVE', 'APPROVE_WITH_NOTES'].includes(String(v).toUpperCase()))) {
+          nextEffort.hasRework = false
+        }
+      }
+      d.effort = nextEffort
+    }
+    const initReqs = Array.isArray(d.effort?.initial?.requests) ? d.effort.initial.requests : []
+    const rwReqs = Array.isArray(d.effort?.rework?.requests) ? d.effort.rework.requests : []
+    for (const r of [...initReqs, ...rwReqs]) {
+      const t = parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts)
+      if (winStartMs !== null && t !== null && t < winStartMs) {
+        preWindowDirectTokens += requestAddedTokens(r)
+        const c = finiteNum(r.estimatedCostUsd)
+        if (c !== null) {
+          preWindowDirectCostUsd += c
+          preWindowDirectCostPresent = true
+        }
+      }
+      if (r.sessionId && !d.sessionIds.includes(r.sessionId)) d.sessionIds.push(r.sessionId)
+    }
+    // Also resolve linked runIds/worktrees from delivery sessions
+    for (const sid of d.sessionIds) {
+      const runId = boundRunBySessionId.get(sid)
+      if (runId && !d.runIds.includes(runId)) d.runIds.push(runId)
+      const sItem = sessById.get(sid)
+      if (sItem?.cwd && !d.worktrees.includes(sItem.cwd)) d.worktrees.push(sItem.cwd)
+    }
+  }
+
+  // --- 6. Build short labels (adaptive disambiguation for 17+ prefix collisions!) ---
+  const allShortIdCandidates = [
+    ...allSessionIds,
+    ...allUnits.filter(u => u.kind === 'run').map(u => u.id)
+  ]
+  const shortLabels = buildShortLabels(allShortIdCandidates, { minLen: 8 })
+
+  // --- 7. Build Scope Catalog for --list-scope and Stage 3 HTML ---
+  const flowCatalogMap = new Map()
+  for (const r of activeRunRetros) {
+    const rid = r.subject.id
+    const meta = runsIndex.get(rid) || null
+    const unit = allUnits.find(u => u.id === rid)
+    flowCatalogMap.set(rid, {
+      id: rid,
+      shortLabel: shortLabels[rid] || rid.slice(0, 8),
+      name: r.subject?.label || meta?.objective || rid,
+      repo: meta?.repo || r.subject?.repo || target?.project || null,
+      kind: 'flow',
+      linkedIssues: [],
+      linkedPrs: [],
+      sessionIds: new Set(unit?.sessionIds || collectRunSessionIds(r, orcaOwnedByRunId.get(rid) || null, meta)),
+      hasMajorRisk: Boolean(unit?.anomalies?.some(a => a.severity === 'P0'))
+    })
+  }
+  const worktreeCatalogMap = new Map()
+  const ensureWorktreeItem = (repo, wtPath) => {
+    if (!wtPath) return null
+    const key = `${repo || 'unknown'}::${wtPath}`
+    let item = worktreeCatalogMap.get(key)
+    if (!item) {
+      item = {
+        id: key,
+        shortLabel: `${repo || 'unknown'}::${basename(wtPath)}`,
+        name: basename(wtPath),
+        repo: repo || null,
+        worktreePath: wtPath,
+        kind: 'worktree',
+        linkedIssues: new Set(),
+        linkedPrs: new Set(),
+        sessionIds: new Set(),
+        hasMajorRisk: false
+      }
+      worktreeCatalogMap.set(key, item)
+    }
+    return item
+  }
+  for (const d of allDeliveries) {
+    for (const rid of d.runIds) {
+      const fc = flowCatalogMap.get(rid)
+      if (fc) {
+        if (!fc.linkedPrs.includes(d.key)) fc.linkedPrs.push(d.key)
+        for (const iss of d.issues || []) if (!fc.linkedIssues.includes(iss)) fc.linkedIssues.push(iss)
+      }
+    }
+    for (const wt of d.worktrees) {
+      const wi = ensureWorktreeItem(d.repo, wt)
+      if (wi) {
+        wi.linkedPrs.add(d.key)
+        for (const iss of d.issues || []) wi.linkedIssues.add(iss)
+        for (const sid of d.sessionIds) wi.sessionIds.add(sid)
+      }
+    }
+  }
+  for (const sid of allSessionIds) {
+    const sItem = sessById.get(sid)
+    const attr = attributionBySessionId.get(sid)
+    const repo = resolveSessionRepo(sid)
+    if (sItem?.cwd) {
+      const wi = ensureWorktreeItem(repo, sItem.cwd)
+      if (wi) wi.sessionIds.add(sid)
+    }
+    if (attr?.attributionStatus === 'bound') {
+      for (const rid of attr.assignedRunIds) {
+        flowCatalogMap.get(rid)?.sessionIds.add(sid)
+      }
+    }
+  }
+
+  const reqsBySessionId = new Map()
+  for (const req of windowAllRequests) {
+    if (!req.sessionId) continue
+    let arr = reqsBySessionId.get(req.sessionId)
+    if (!arr) reqsBySessionId.set(req.sessionId, arr = [])
+    arr.push(req)
+  }
+
+  const summarizeSessionSet = sids => {
+    const reqs = []
+    for (const sid of sids) for (const r of reqsBySessionId.get(sid) || []) reqs.push(r)
+    const tok = summarizeRequestList(reqs, { sessRoleById })
+    const ph = hasRequestLevel ? computeProxyHours(allUniqueRequests.filter(r => sids.has(r.sessionId)), { startMs: winStartMs, endMs: winEndMs, gapMs: effectiveGap }) : null
+    return {
+      sessionCount: sids.size,
+      requestCount: tok.requestCount,
+      addedTokens: tok.addedTokens,
+      cacheReadTokens: tok.cacheReadTokens,
+      estimatedCostUsd: tok.estimatedCostUsd,
+      costStatus: tok.costStatus,
+      costCoveragePct: tok.costCoveragePct,
+      proxyMs: ph ? ph.totalMs : null
+    }
+  }
+
+  const scopeFlows = [...flowCatalogMap.values()].map(fc => {
+    const sum = summarizeSessionSet(fc.sessionIds)
+    return {
+      id: fc.id,
+      shortLabel: fc.shortLabel,
+      name: fc.name,
+      repo: fc.repo,
+      kind: 'flow',
+      linkedIssues: fc.linkedIssues,
+      linkedPrs: fc.linkedPrs,
+      sessionIds: [...fc.sessionIds].sort(),
+      ...sum,
+      hasMajorRisk: fc.hasMajorRisk
+    }
+  })
+  const scopeWorktrees = [...worktreeCatalogMap.values()].map(wi => {
+    const sum = summarizeSessionSet(wi.sessionIds)
+    return {
+      id: wi.id,
+      shortLabel: wi.shortLabel,
+      name: wi.name,
+      repo: wi.repo,
+      worktreePath: wi.worktreePath,
+      kind: 'worktree',
+      linkedIssues: [...wi.linkedIssues].sort((a, b) => a - b),
+      linkedPrs: [...wi.linkedPrs].sort(),
+      sessionIds: [...wi.sessionIds].sort(),
+      ...sum,
+      hasMajorRisk: wi.hasMajorRisk
+    }
+  })
+  const scopeSessions = [...allSessionIds].sort().map(sid => {
+    const sItem = sessById.get(sid)
+    const attr = attributionBySessionId.get(sid)
+    const sum = summarizeSessionSet(new Set([sid]))
+    const linkedPrs = allDeliveries.filter(d => d.sessionIds.includes(sid)).map(d => d.key)
+    const linkedIssues = [...new Set(allDeliveries.filter(d => d.sessionIds.includes(sid)).flatMap(d => d.issues || []))].sort((a, b) => a - b)
+    return {
+      id: sid,
+      shortLabel: shortLabels[sid] || sid.slice(0, 8),
+      name: sItem?.title || sid,
+      repo: resolveSessionRepo(sid),
+      kind: 'session',
+      attributionStatus: attr?.attributionStatus || 'unbound',
+      assignedRunIds: attr?.assignedRunIds || [],
+      linkedIssues,
+      linkedPrs,
+      ...sum,
+      hasMajorRisk: agentKitEvents.some(e => e.sessionId === sid && e.isMajorRisk)
+    }
+  })
+  const scopePrs = allDeliveries.map(d => {
+    const sum = summarizeSessionSet(new Set(d.sessionIds))
+    return {
+      id: d.key,
+      shortLabel: d.key,
+      name: d.title || d.key,
+      repo: d.repo,
+      prNumber: d.prNumber,
+      kind: 'pr',
+      linkedIssues: d.issues || [],
+      linkedPrs: [d.key],
+      sessionIds: [...d.sessionIds].sort(),
+      ...sum,
+      hasMajorRisk: agentKitEvents.some(e => e.deliveryKey === d.key && e.isMajorRisk)
+    }
+  })
+
+  // --- 8. Apply selection filtering (--scope-kind + --select) ---
+  const isEmptyExplicitSelection = explicitSelection && effectiveSelectedIds.length === 0
+  let selectedSet = null
+  if (explicitSelection) {
+    if (effectiveScopeKind === 'pr') {
+      const resolvedIds = []
+      for (const sel of effectiveSelectedIds) {
+        if (sel.includes('#')) {
+          resolvedIds.push(sel)
+          continue
+        }
+        const matches = allDeliveries.filter(d => String(d.prNumber) === sel).map(d => d.key)
+        if (matches.length > 1) {
+          throw new Error(`PR 选择项 "#${sel}" 跨仓库重名，请使用完整主键: ${matches.join(', ')}`)
+        }
+        resolvedIds.push(matches[0] || sel)
+      }
+      selectedSet = new Set(resolvedIds)
+    } else if (effectiveScopeKind === 'worktree') {
+      const resolvedIds = []
+      for (const sel of effectiveSelectedIds) {
+        if (sel.includes('::')) {
+          resolvedIds.push(sel)
+          continue
+        }
+        const matches = scopeWorktrees.filter(w => w.worktreePath === sel || basename(w.worktreePath) === sel).map(w => w.id)
+        if (matches.length > 1) {
+          throw new Error(`Worktree 选择项 "${sel}" 存在重名，请使用完整主键: ${matches.join(', ')}`)
+        }
+        resolvedIds.push(matches[0] || sel)
+      }
+      selectedSet = new Set(resolvedIds)
+    } else {
+      selectedSet = new Set(effectiveSelectedIds)
+    }
+  } else if (targetRunId) {
+    selectedSet = new Set([targetRunId])
+  }
+
+  let scopedSessionIds = new Set(allSessionIds)
+  let scopedDeliveries = allDeliveries
+  let scopedUnits = allUnits
+  let excludedFromSelection = { unboundSessions: 0, conflictSessions: 0 }
+
+  if (selectedSet !== null) {
+    if (isEmptyExplicitSelection) {
+      scopedSessionIds = new Set()
+      scopedDeliveries = []
+      scopedUnits = []
+    } else if (effectiveScopeKind === 'flow') {
+      // Single/multi Flow selection: include ONLY sessions deterministically bound to selected Flow(s) (P03/P15)!
+      scopedSessionIds = new Set()
+      for (const sid of allSessionIds) {
+        const attr = attributionBySessionId.get(sid)
+        if (attr?.attributionStatus === 'bound' && attr.assignedRunIds.some(rid => selectedSet.has(rid))) {
+          scopedSessionIds.add(sid)
+        } else if (attr?.attributionStatus === 'unbound') {
+          excludedFromSelection.unboundSessions++
+        } else if (attr?.attributionStatus === 'conflict') {
+          excludedFromSelection.conflictSessions++
+        }
+      }
+      scopedDeliveries = allDeliveries.filter(d => d.runIds.some(rid => selectedSet.has(rid)))
+      scopedUnits = allUnits.filter(u => selectedSet.has(u.id))
+    } else if (effectiveScopeKind === 'session') {
+      scopedSessionIds = new Set([...selectedSet].filter(sid => allSessionIds.has(sid)))
+      scopedDeliveries = allDeliveries.filter(d => d.sessionIds.some(sid => scopedSessionIds.has(sid)))
+      scopedUnits = allUnits.filter(u => u.sessionIds?.some(sid => scopedSessionIds.has(sid)))
+    } else if (effectiveScopeKind === 'worktree') {
+      const matchedWts = scopeWorktrees.filter(w => selectedSet.has(w.id))
+      scopedSessionIds = new Set(matchedWts.flatMap(w => w.sessionIds))
+      scopedDeliveries = allDeliveries.filter(d => d.worktrees.some(wt => matchedWts.some(w => w.repo === d.repo && w.worktreePath === wt)))
+      scopedUnits = allUnits.filter(u => u.workspacePaths?.some(wt => matchedWts.some(w => w.worktreePath === wt)))
+    } else if (effectiveScopeKind === 'pr') {
+      scopedDeliveries = allDeliveries.filter(d => selectedSet.has(d.key))
+      scopedSessionIds = new Set(scopedDeliveries.flatMap(d => d.sessionIds))
+      const runIds = new Set(scopedDeliveries.flatMap(d => d.runIds))
+      scopedUnits = allUnits.filter(u => runIds.has(u.id) || u.sessionIds?.some(sid => scopedSessionIds.has(sid)))
+    }
+  }
+
+  // Attribution summary over all sessions in the snapshot
+  const attributionSummary = {
+    totalSessions: allSessionIds.size,
+    boundSessions: [...attributionBySessionId.values()].filter(a => a.attributionStatus === 'bound').length,
+    unboundSessions: [...attributionBySessionId.values()].filter(a => a.attributionStatus === 'unbound').length,
+    conflictSessions: [...attributionBySessionId.values()].filter(a => a.attributionStatus === 'conflict').length,
+    excludedFromSelection
+  }
+
+  // Filter requests strictly to selected scope (session/flow/worktree/pr)
+  const scopedAllRequests = hasRequestLevel
+    ? (selectedSet === null
+      ? allUniqueRequests
+      : allUniqueRequests.filter(r => r.sessionId && scopedSessionIds.has(r.sessionId)))
+    : []
+  const scopedWindowRequests = hasRequestLevel
+    ? scopedAllRequests.filter(r => (winStartMs === null && winEndMs === null) ? true : isInTimeWindow(r.timestampMs, winStartMs, winEndMs))
+    : []
+
+  // Preview & Total summaries (deduplicated union!)
+  const makeScopePreview = (sids, reqsWindow, reqsAll, delivs) => {
+    const tok = summarizeRequestList(reqsWindow, { sessRoleById })
+    const ph = hasRequestLevel ? computeProxyHours(reqsAll, { startMs: winStartMs, endMs: winEndMs, gapMs: effectiveGap }) : null
+    return {
+      sessionCount: sids.size,
+      requestCount: tok.requestCount,
+      deliveryCount: delivs.length,
+      addedTokens: tok.addedTokens,
+      cacheReadTokens: tok.cacheReadTokens,
+      proxyMs: ph ? ph.totalMs : null,
+      estimatedCostUsd: tok.estimatedCostUsd,
+      costStatus: tok.costStatus,
+      costCoveragePct: tok.costCoveragePct,
+      unknownCostRequests: tok.unknownCostRequests,
+      unknownPriceModels: tok.unknownPriceModels
+    }
+  }
+  const totalSummary = makeScopePreview(allSessionIds, windowAllRequests, allUniqueRequests, allDeliveries)
+  const previewSummary = makeScopePreview(scopedSessionIds, scopedWindowRequests, scopedAllRequests, scopedDeliveries)
+
+  // --- 9. Filter shared events & build UNCAPPED majorEvents (A08, P11, P15) ---
+  const scopedAgentKitEvents = selectedSet === null
+    ? agentKitEvents
+    : agentKitEvents.filter(e =>
+      (e.sessionId && scopedSessionIds.has(e.sessionId)) ||
+      (e.runId && selectedSet.has(e.runId)) ||
+      (e.deliveryKey && scopedDeliveries.some(d => d.key === e.deliveryKey))
+    )
+  const scopedMergeGateRecords = mergeGateRecords.filter(r =>
+    selectedSet === null ||
+    (r.deliveryKey && scopedDeliveries.some(d => d.key === r.deliveryKey)) ||
+    (r.sessionKey && scopedSessionIds.has(sessionKeyToId.get(r.sessionKey)))
+  )
+
+  const majorEventMap = new Map()
+  const addMajor = item => {
+    if (!item) return
+    const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
+    if (!majorEventMap.has(key)) majorEventMap.set(key, { eventId: key, ...item })
+  }
+  for (const e of scopedAgentKitEvents) {
+    if (e.isMajorRisk) {
+      addMajor({
+        eventId: e.eventId,
+        ts: e.ts,
+        severity: e.severity === 'P0' ? 'P0' : 'P1',
+        kind: e.kind,
+        source: 'event',
+        deliveryKey: e.deliveryKey,
+        runId: e.runId,
+        sessionId: e.sessionId,
+        detail: e.detail || e.outcome || e.kind,
+        verdict: e.verdict,
+        bucket: e.bucket,
+        refs: e.refs
+      })
+    }
+  }
+  for (const d of scopedDeliveries) {
+    for (const issue of d.chain?.issues || []) {
+      const k = String(issue?.kind || '').toLowerCase()
+      if (MAJOR_RISK_KINDS.has(k) || issue?.severity === 'P0' || issue?.major === true) {
+        addMajor({
+          eventId: issue.eventId || `chain_${sha256(`${d.key}|${k}|${issue.detail || ''}`).slice(0, 16)}`,
+          ts: issue.ts || d.mergedAt || null,
+          severity: issue.severity || (k === 'wrong_env' ? 'P0' : 'P1'),
+          kind: k || 'chain_risk',
+          source: 'delivery_chain',
+          deliveryKey: d.key,
+          runId: issue.runId || d.runIds[0] || null,
+          sessionId: issue.sessionId || null,
+          detail: issue.detail || issue.summary || k,
+          refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || [])
+        })
+      }
+    }
+  }
+  for (const me of [...(Array.isArray(bundle?.majorEvents) ? bundle.majorEvents : []), ...(mergedAnnotations.majorEvents || [])]) {
+    if (!me || typeof me !== 'object') continue
+    if (selectedSet !== null) {
+      const matches = (me.deliveryKey && scopedDeliveries.some(d => d.key === me.deliveryKey)) ||
+        (me.runId && selectedSet.has(me.runId)) ||
+        (me.sessionId && scopedSessionIds.has(me.sessionId))
+      if (!matches) continue
+    }
+    addMajor({
+      eventId: me.eventId,
+      ts: me.ts || null,
+      severity: me.severity || 'P0',
+      kind: me.kind || 'major_event',
+      source: 'major_event',
+      deliveryKey: me.deliveryKey || null,
+      runId: me.runId || null,
+      sessionId: me.sessionId || null,
+      detail: me.detail || me.summary || me.kind || 'major event',
+      refs: Array.isArray(me.refs) ? me.refs : []
+    })
+  }
+  for (const u of scopedUnits) {
+    for (const a of u.anomalies || []) {
+      if (a.severity === 'P0') {
+        addMajor({
+          eventId: `unit_${sha256(`${u.id}|${a.code}`).slice(0, 16)}`,
+          ts: null,
+          severity: 'P0',
+          kind: a.code,
+          source: 'diagnostic_unit',
+          deliveryKey: null,
+          runId: u.kind === 'run' ? u.id : null,
+          sessionId: u.kind === 'session' ? u.sessionId : null,
+          detail: a.detail,
+          refs: a.evidence || []
+        })
+      }
+    }
+  }
+  // UNCAPPED: never slice majorEvents to Top-3!
+  const majorEvents = [...majorEventMap.values()]
+
+  // --- 10. Single authoritative v2 scoring via scoreDeliveries (NEVER override scores!) ---
+  const p0EventsForScorer = majorEvents
+    .filter(m => m.severity === 'P0')
+    .map(m => ({ kind: m.kind, severity: 'P0', deliveryKey: m.deliveryKey, detail: m.detail }))
+  const guardDeniedEventsForScorer = scopedAgentKitEvents
+    .filter(e => e.kind === 'guard_denied')
+    .map(e => ({ kind: 'guard_denied', deliveryKey: e.deliveryKey, detail: e.detail }))
+
+  const isSessionScope = effectiveScopeKind === 'session' && selectedSet !== null
+  const scoreRes = scoreDeliveries(
+    {
+      deliveries: isSessionScope ? [] : scopedDeliveries,
+      requests: hasRequestLevel ? scopedAllRequests : undefined,
+      events: [...p0EventsForScorer, ...guardDeniedEventsForScorer],
+      guardDeniedCount: guardDeniedEventsForScorer.length
+    },
+    {
+      gapMs: effectiveGap,
+      windowStartMs: winStartMs,
+      windowEndMs: winEndMs,
+      alertPolicy: alertPolicy || undefined
+    }
+  )
+
+  // Session scope: do NOT inherit parent PR's score; still keep P0 alerts & linked delivery background (P15)!
+  const finalStatus = isSessionScope ? 'session_scope_only' : scoreRes.status
+  const finalDisplayLabel = isSessionScope ? '会话范围（不继承 PR 评分）' : scoreRes.displayLabel
+  const finalScore = isSessionScope ? null : scoreRes.score
+  const finalScoreLow = isSessionScope ? null : scoreRes.scoreLow
+  const finalScoreHigh = isSessionScope ? null : scoreRes.scoreHigh
+  const finalIsRange = isSessionScope ? false : scoreRes.isRange
+  const linkedDeliveries = isSessionScope
+    ? scopedDeliveries.map(d => ({
+      key: d.key,
+      repo: d.repo,
+      prNumber: d.prNumber,
+      title: d.title,
+      mergedAt: d.mergedAt,
+      issues: d.issues,
+      note: '仅作会话背景关联，不继承整笔 PR 评分。'
+    }))
+    : []
+
+  // Summarize direct delivery effort from scoreRes.deliveries
+  for (const sd of scoreRes.deliveries) {
+    if (sd.m06.status === 'scored') {
+      directInitTokens += sd.m06.initialTokens
+      directReworkTokens += sd.m06.reworkTokens
+    } else {
+      directUnattributedCount++
+    }
+    if (sd.m07.status === 'scored') {
+      directInitMs += sd.m07.initialMs
+      directReworkMs += sd.m07.reworkMs
+    }
+  }
+  const directEffortSummary = {
+    deliveryCount: scoreRes.deliveries.length,
+    initialTokens: directInitTokens,
+    reworkTokens: directReworkTokens,
+    totalDirectTokens: directInitTokens + directReworkTokens,
+    initialMs: directInitMs,
+    reworkMs: directReworkMs,
+    totalDirectMs: directInitMs + directReworkMs,
+    preWindowTokens: preWindowDirectTokens,
+    preWindowCostUsd: preWindowDirectCostPresent ? preWindowDirectCostUsd : null,
+    unattributedCount: directUnattributedCount
+  }
+
+  // --- 11. Timelines (window + full) & wait concurrency (P08) ---
+  const deliveriesWithTimeline = (isSessionScope ? [] : scopedDeliveries)
+    .filter(d => (Array.isArray(d.phases) && d.phases.length > 0) || (d.startMs !== null && d.endMs !== null))
+  const timelinesWindow = deliveriesWithTimeline.map(d =>
+    splitTimelinePhases(d, { windowStartMs: winStartMs, windowEndMs: winEndMs, mode: 'window' })
+  )
+  const timelinesFull = deliveriesWithTimeline.map(d =>
+    splitTimelinePhases(d, { windowStartMs: winStartMs, windowEndMs: winEndMs, mode: 'full' })
+  )
+  const waitConcurrencyWindow = computeWaitConcurrency(timelinesWindow)
+  const waitConcurrencyFull = computeWaitConcurrency(timelinesFull)
+  const unresolvedWaits = [...timelinesWindow, ...timelinesFull]
+    .flatMap(tl => tl.unresolvedWaits || [])
+    .filter((w, i, arr) => arr.findIndex(x => x.deliveryKey === w.deliveryKey && x.startMs === w.startMs && x.label === w.label) === i)
+
+  const timelines = {
+    defaultMode: effectiveTimelineMode,
+    window: timelinesWindow,
+    full: timelinesFull,
+    waitConcurrency: { window: waitConcurrencyWindow, full: waitConcurrencyFull },
+    stageTotals: { window: resolveStageTotals(timelinesWindow), full: resolveStageTotals(timelinesFull) },
+    unresolvedWaits,
+    coverage: { covered: deliveriesWithTimeline.length, total: isSessionScope ? 0 : scopedDeliveries.length }
+  }
+
+  // --- 12. Window resource summary (separate from direct delivery effort!) ---
+  const windowTokens = hasRequestLevel
+    ? summarizeRequestList(scopedWindowRequests, { sessRoleById })
+    : {
+      requestCount: scopedUnits.reduce((s, u) => s + Number(u.rawMetrics?.requestCount || 0), 0),
+      sessionCount: scopedSessionIds.size,
+      duplicateCount: 0,
+      invalidTimestampCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheWriteTokens: 0,
+      cacheReadTokens: 0,
+      reasoningTokens: 0,
+      addedTokens: scopedUnits.reduce((s, u) => s + Number(u.rawMetrics?.totalTokens || 0), 0),
+      totalWithCacheReadTokens: null,
+      estimatedCostUsd: null,
+      costStatus: 'unknown',
+      costCoveragePct: null,
+      unknownCostRequests: null,
+      unknownPriceModels: [],
+      pricingCoverage: { priced: 0, unpriced: 0, total: 0, pct: null },
+      byRole: []
+    }
+  const windowProxyHours = hasRequestLevel
+    ? computeProxyHours(scopedAllRequests, { startMs: winStartMs, endMs: winEndMs, gapMs: effectiveGap })
+    : null
+  const windowProxySensitivity = hasRequestLevel
+    ? computeProxySensitivity(scopedAllRequests, { startMs: winStartMs, endMs: winEndMs })
+    : null
+  const windowResources = {
+    granularity: hasRequestLevel ? 'request' : 'session_summary',
+    tokens: windowTokens,
+    proxyHours: windowProxyHours,
+    proxySensitivity: windowProxySensitivity,
+    byRole: windowTokens.byRole,
+    attributionSummary,
+    duplicateRequestCount: dedupedReqInfo.duplicateCount,
+    invalidTimestampRequestCount: dedupedReqInfo.invalidTimestampCount
+  }
+
+  // --- 13. Three-layer versionEvidence (A06) & Coverage / Confidence / Blind Spots (P16) ---
+  const versionEvidence = buildVersionEvidence({
+    reportTimeLock: skillsLock,
+    reportTimeLocks: reportTimeLocks || [],
+    bundle,
+    annotations: mergedAnnotations,
+    allSessionIds,
+    agentKitEvents,
+    localEvidence: effLocalEv,
+    sessionKeyToId
+  })
+
   const targetReportForCov = targetRunId ? runRetroList[0] || null : null
   const scopeCov = targetRunId
     ? (targetReportForCov?.subject?.linkCoverage || null)
-    : (bundle.sessions?.linkCoverage || bundle.scopeRetro?.subject?.linkCoverage || null)
-  const exactSum = units.reduce((s, u) => s + Number(u.linkCounts?.exact || 0), 0)
-  const infSum = units.reduce((s, u) => s + Number(u.linkCounts?.inferred || 0), 0)
-  const unlSum = units.reduce((s, u) => s + Number(u.linkCounts?.unlinked || 0), 0)
-  const ambSum = units.reduce((s, u) => s + Number(u.linkCounts?.ambiguous || 0), 0)
+    : (bundle?.sessions?.linkCoverage || bundle?.scopeRetro?.subject?.linkCoverage || null)
+  const exactSum = scopedUnits.reduce((s, u) => s + Number(u.linkCounts?.exact || 0), 0)
+  const infSum = scopedUnits.reduce((s, u) => s + Number(u.linkCounts?.inferred || 0), 0)
+  const unlSum = scopedUnits.reduce((s, u) => s + Number(u.linkCounts?.unlinked || 0), 0)
+  const ambSum = scopedUnits.reduce((s, u) => s + Number(u.linkCounts?.ambiguous || 0), 0)
   const linkDenom = exactSum + infSum + unlSum + ambSum
-
   let exactLinkRatio = null
   if (linkDenom > 0) {
     exactLinkRatio = exactSum / linkDenom
@@ -1337,43 +3332,44 @@ export function evaluateFromBundle({
     const scDenom = scExact + scInferred + scUnlinked + scAmbiguous
     if (scDenom > 0) exactLinkRatio = scExact / scDenom
   }
-
-  const runUnits = units.filter(u => u.kind === 'run')
+  const runUnits = scopedUnits.filter(u => u.kind === 'run')
   const codeAvailCount = runUnits.filter(u => u.codeOutput && u.codeOutput.attribution && u.codeOutput.attribution !== 'unavailable').length
-
   const egCov = {
     inboxAvailable: orcaRunRetros.length ? orcaRunRetros.every(r => r.eventGraphSummary?.coverage?.inboxAvailable !== false) : true,
     hasLegacyV6Files: activeRunRetros.some(r => Boolean(r.eventGraphSummary?.coverage?.hasLegacyV6Files)),
     truncated: activeRunRetros.some(r => isEventGraphTruncated(r))
   }
 
-  const costCovs = activeRunRetros.map(r => r.facts?.costCoveragePct).filter(v => typeof v === 'number')
-  let avgCostCov = costCovs.length
-    ? costCovs.reduce((s, v) => s + v, 0) / costCovs.length
-    : null
+  let avgCostCov = hasRequestLevel ? windowTokens.costCoveragePct : null
+  if (avgCostCov === null) {
+    const costCovs = activeRunRetros.map(r => r.facts?.costCoveragePct).filter(v => typeof v === 'number')
+    avgCostCov = costCovs.length ? costCovs.reduce((s, v) => s + v, 0) / costCovs.length : null
+  }
   if (avgCostCov === null && sessItems.length) {
     const priced = sessItems.filter(s => typeof s.estimatedCostUsd === 'number').length
     avgCostCov = (priced / sessItems.length) * 100
   }
-  if (avgCostCov === null && !strictWin && typeof bundle.scopeRetro?.facts?.costCoveragePct === 'number') {
+  if (avgCostCov === null && !strictWin && typeof bundle?.scopeRetro?.facts?.costCoveragePct === 'number') {
     avgCostCov = bundle.scopeRetro.facts.costCoveragePct
   }
 
   const invalidTimestampDrops = {
     runs: Math.max(droppedInvalidTimestampRuns, droppedInvalidTimestampRunList),
     sessions: droppedInvalidTimestampSessions,
-    events: Number(localEvidence.invalidTimestampEvents || 0),
-    prs: Number(ghSummary?.invalidTimestampPrs || 0)
+    requests: dedupedReqInfo.invalidTimestampCount,
+    events: Number(effLocalEv.invalidTimestampEvents || 0),
+    prs: Number(ghSummary?.invalidTimestampPrs || 0),
+    deliveries: droppedInvalidTimestampDeliveries
   }
-
   const computedOrcaStatus = scopeCov?.orcaSourceStatus ||
-    (orcaSourcePartial ? 'partial' : (runRetroList.length || sessItems.length ? 'available' : 'unavailable'))
+    (orcaSourcePartial ? 'partial' : (runRetroList.length || sessItems.length || allUniqueRequests.length ? 'available' : 'unavailable'))
+  const allSourceErrors = [...new Set([...(sourceErrors || []), ...(gitDeliveries?.sourceErrors || []), ...(ghSummary?.sourceErrors || [])])]
 
-  const coverageInput = {
+  const confidence = computeConfidence({
     orcaSourceStatus: orcaSourcePartial && computedOrcaStatus === 'available' ? 'partial' : computedOrcaStatus,
     exactLinkRatio,
     costCoveragePct: avgCostCov,
-    hasJskEvents: localEvidence.hasEvents,
+    hasJskEvents: effLocalEv.hasEvents || agentKitEvents.length > 0,
     codeOutputAvailableRatio: runUnits.length > 0 ? codeAvailCount / runUnits.length : null,
     eventGraphCoverage: egCov,
     ghAvailable: ghSummary?.available ?? false,
@@ -1387,132 +3383,414 @@ export function evaluateFromBundle({
     sessionsSampled,
     sessionsTotal,
     worktreeDeleted
+  })
+  const pushBlindSpot = bs => {
+    if (!confidence.blindSpots.includes(bs)) confidence.blindSpots.push(bs)
+  }
+  if (!hasRequestLevel) pushBlindSpot('request_level_granularity_missing')
+  if (ghSummary?.ghTruncated) pushBlindSpot(`gh_pr_list_capped:${ghSummary.limit || DEFAULT_GH_LIMIT}`)
+  if (mergedAnnotations.ignoredManualOverrides > 0) pushBlindSpot('manual_score_override_ignored')
+  if (bundleDuplicateDeliveryKeys.length > 0) pushBlindSpot(`duplicate_delivery_keys:${bundleDuplicateDeliveryKeys.join(',')}`)
+  if (attributionSummary.conflictSessions > 0) pushBlindSpot(`attribution_conflicts:${attributionSummary.conflictSessions}`)
+  if (allSourceErrors.length > 0) pushBlindSpot(`source_errors:${allSourceErrors.length}`)
+  for (const u of scopedUnits) for (const bs of u.blindSpots || []) pushBlindSpot(bs)
+
+  const coverage = {
+    orcaSourceStatus: orcaSourcePartial && computedOrcaStatus === 'available' ? 'partial' : computedOrcaStatus,
+    requestGranularity: hasRequestLevel ? 'request' : 'session_summary',
+    exactLinkRatio,
+    costCoveragePct: avgCostCov,
+    unknownCostRequests: windowTokens.unknownCostRequests,
+    unknownPriceModels: windowTokens.unknownPriceModels,
+    ghAvailable: ghSummary?.available ?? false,
+    ghTruncated: Boolean(ghSummary?.ghTruncated),
+    runsTruncated: Boolean(runsTruncated),
+    runSampleCapped: Boolean(runsTruncated),
+    runsSampled: runRetroList.length,
+    runsTotal: runsTotal ?? runRetroList.length,
+    sessionsTruncated: Boolean(sessionsTruncated),
+    sessionsSampled,
+    sessionsTotal,
+    sourceErrors: allSourceErrors,
+    invalidTimestampDrops,
+    deliveryCommonCount: isSessionScope ? 0 : scoreRes.commonCount,
+    deliveryTotalMerged: isSessionScope ? 0 : scoreRes.totalMerged
   }
 
-  const jskSummary = targetRunId
-    ? summarizeJskEvents(collectUnitJskEvents(runSessionIds, localEvidence, targetRunId))
-    : localEvidence.summary
+  // --- 14. Operational cohorts & anomalies (diagnostic only, no fake scores) ---
+  const flowUnits = scopedUnits.filter(u => u.cohort === 'run')
+  const standaloneUnits = scopedUnits.filter(u => u.cohort === 'session' && !u.isTrivial)
+  const trivialUnits = scopedUnits.filter(u => u.cohort === 'session' && u.isTrivial)
+  const anomalyMap = new Map()
+  for (const u of [...flowUnits, ...standaloneUnits]) {
+    for (const a of u.anomalies || []) {
+      const prev = anomalyMap.get(a.code)
+      if (!prev) anomalyMap.set(a.code, { ...a, count: 1, evidence: [...(a.evidence || [])] })
+      else {
+        prev.count++
+        for (const e of a.evidence || []) if (!prev.evidence.includes(e)) prev.evidence.push(e)
+      }
+    }
+  }
+  const anomalies = [...anomalyMap.values()]
 
-  return aggregateEvaluation({
+  const projectKeys = Array.isArray(target?.projects) && target.projects.length
+    ? target.projects
+    : [target?.project || 'unknown']
+  const scopeKey = computeScopeKey({
     target,
-    units,
-    priorLedgerEntries,
-    coverageInput,
-    skillsLock,
+    scopeKind: effectiveScopeKind,
+    selectedIds: effectiveSelectedIds,
+    projectKeys
+  })
+  const metricMode = `gapMs=${effectiveGap}|timelineMode=${effectiveTimelineMode}|threshold=${scoreRes.alertPolicy.scoreThreshold ?? 'none'}|granularity=${hasRequestLevel ? 'request' : 'session_summary'}`
+  const scopeHash = sha256(`${scopeKey}|${target?.windowStart || ''}|${target?.windowEnd || ''}|${metricMode}`).slice(0, 8)
+  const dedupeKey = computeLedgerDedupeKey({
+    formulaVersion: FORMULA_VERSION,
+    scopeKey,
+    windowStart: target?.windowStart || null,
+    windowEnd: target?.windowEnd || null,
+    metricMode
+  })
+  const trend = buildTrendFromLedger(priorLedgerEntries, {
+    scopeKey,
+    metricMode,
+    dedupeKey,
+    currentScoreLow: finalScoreLow
+  })
+
+  const jskSummary = targetRunId
+    ? summarizeJskEvents(collectUnitJskEvents(runSessionIds, effLocalEv, targetRunId))
+    : effLocalEv.summary
+
+  // Enrich deliveries with short labels & shared eventIds
+  const enrichedDeliveries = scoreRes.deliveries.map(sd => {
+    const src = allDeliveries.find(d => d.key === sd.key) || {}
+    return {
+      ...sd,
+      issues: src.issues || [],
+      runIds: src.runIds || [],
+      sessionIds: src.sessionIds || [],
+      worktrees: src.worktrees || [],
+      sources: src.sources || [],
+      evidenceRefs: src.evidenceRefs || [],
+      mergeGateHistory: src.mergeGateHistory || [],
+      eventIds: scopedAgentKitEvents.filter(e => e.deliveryKey === sd.key).map(e => e.eventId)
+    }
+  })
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    formulaVersion: FORMULA_VERSION,
+    generatedAt: effectiveNowIso,
+    snapshotAt: effectiveSnapshotAt,
+    timezone: effectiveTimezone,
+    scopeKey,
+    scopeHash,
+    metricMode,
+    dedupeKey,
+    target: {
+      ...target,
+      scope: target?.scope || effectiveScopeKind,
+      scopeKind: effectiveScopeKind,
+      projects: projectKeys,
+      selectedIds: effectiveSelectedIds,
+      windowStartMs: winStartMs,
+      windowEndMs: winEndMs,
+      timelineMode: effectiveTimelineMode,
+      gapMs: effectiveGap
+    },
+    // Authoritative v2 scoring fields:
+    status: finalStatus,
+    displayLabel: finalDisplayLabel,
+    score: finalScore,
+    scoreLow: finalScoreLow,
+    scoreHigh: finalScoreHigh,
+    isRange: finalIsRange,
+    allFirstPass: isSessionScope ? false : scoreRes.allFirstPass,
+    pendingReceiptCount: isSessionScope ? 0 : scoreRes.pendingReceiptCount,
+    totalMerged: isSessionScope ? 0 : scoreRes.totalMerged,
+    commonCount: isSessionScope ? 0 : scoreRes.commonCount,
+    excludedCount: isSessionScope ? 0 : scoreRes.excludedCount,
+    dimensions: scoreRes.dimensions,
+    metrics: scoreRes.metrics,
+    partialMetrics: isSessionScope ? null : scoreRes.partialMetrics,
+    sensitivityByGapMs: isSessionScope ? null : scoreRes.sensitivityByGapMs,
+    deliveries: enrichedDeliveries,
+    excluded: isSessionScope ? [] : scoreRes.excluded,
+    duplicateDeliveryKeys: [...new Set([...scoreRes.duplicateDeliveryKeys, ...bundleDuplicateDeliveryKeys])],
+    exceptions: scoreRes.exceptions,
+    guardSummary: scoreRes.guardSummary,
+    positiveEndorsements: [],
+    riskEvents: scoreRes.riskEvents,
+    alertPolicy: scoreRes.alertPolicy,
+    alert: scoreRes.alert,
+    // Resource / effort / timeline boundaries:
+    windowResources,
+    directEffortSummary,
+    timelines,
+    // Shared entities & evidence:
+    scopeCatalog: {
+      flows: scopeFlows,
+      worktrees: scopeWorktrees,
+      sessions: scopeSessions,
+      prs: scopePrs,
+      projects: projectKeys,
+      shortLabels,
+      totalSummary,
+      previewSummary,
+      canGenerate: !isEmptyExplicitSelection && (scopedSessionIds.size > 0 || scopedDeliveries.length > 0 || allSessionIds.size === 0)
+    },
+    attributionSummary,
+    linkedDeliveries,
+    majorEvents,
+    agentKitEvents: scopedAgentKitEvents,
+    mergeGateRecords: scopedMergeGateRecords,
+    versionEvidence,
+    skillsLock: versionEvidence.reportTimeLock,
+    annotationsSummary: {
+      applied: mergedAnnotations.applied,
+      deliveryCount: Object.keys(mergedAnnotations.deliveries).length,
+      eventCount: mergedAnnotations.events.length,
+      ignoredManualOverrides: mergedAnnotations.ignoredManualOverrides
+    },
+    coverage,
+    confidence,
+    trend,
+    // Operational & backward-compatible fields:
+    flowCohort: { count: flowUnits.length, score: null },
+    standaloneCohort: { count: standaloneUnits.length, score: null },
+    excludedTrivialCount: trivialUnits.length,
+    units: [...flowUnits, ...standaloneUnits],
+    anomalies,
+    jskSummary,
     gitSummary: gitSummary?.available ? gitSummary : null,
     ghSummary: ghSummary?.available
       ? {
         available: true,
         repo: ghSummary.repo,
+        repos: ghSummary.repos || [ghSummary.repo].filter(Boolean),
         prCount: ghSummary.prs.length,
         mergedCount: ghSummary.mergedCount ?? ghSummary.prs.filter(p => p.state === 'MERGED' || Boolean(p.mergedAt)).length,
         failedCheckPrCount: ghSummary.failedCheckPrCount ?? ghSummary.prs.filter(p => p.failedChecks > 0).length,
+        ghTruncated: Boolean(ghSummary.ghTruncated),
         windowFiltered: Boolean(ghSummary.windowFiltered),
-        prs: ghSummary.prs.slice(0, 10)
+        prs: ghSummary.prs.slice(0, 20)
       }
-      : null,
-    jskSummary
-  })
-}
-
-function defaultOutDir(projectSlug) {
-  return join(homedir(), '.agent-kit', 'eval', slugify(projectSlug))
-}
-
-function buildLedgerEntry(ev) {
-  // shortcut: ledger persists rawMetrics + formulaVersion; add recompute CLI only when formulaVersion bumps to 2.0.0
-  return {
-    ts: ev.generatedAt,
-    formulaVersion: ev.formulaVersion,
-    target: ev.target,
-    windowLabel: ev.target?.windowLabel || ev.target?.range || null,
-    windowStart: ev.target?.windowStart || null,
-    windowEnd: ev.target?.windowEnd || null,
-    skillsLockHash: ev.skillsLock?.primaryHash || null,
-    primaryScore: ev.primaryScore,
-    flowScore: ev.flowCohort.score,
-    flowCount: ev.flowCohort.count,
-    flowP25: ev.flowCohort.p25Score,
-    flowMin: ev.flowCohort.minScore,
-    standaloneScore: ev.standaloneCohort.score,
-    standaloneCount: ev.standaloneCohort.count,
-    excludedTrivialCount: ev.excludedTrivialCount,
-    confidenceLevel: ev.confidence.level,
-    confidenceScore: ev.confidence.score,
-    alertTriggered: ev.alert.triggered,
-    alertReasons: ev.alert.reasons,
-    anomalyCodes: ev.anomalies.map(a => a.code),
-    unitMetrics: ev.units.slice(0, 30).map(u => ({
-      id: u.id,
-      cohort: u.cohort,
-      score: u.score,
-      dimensions: u.dimensions,
-      rawMetrics: u.rawMetrics
-    }))
+      : null
   }
 }
 
-function formatCompactSummary(ev, reportPath, ledgerPath) {
-  const fmt = v => (v === null || v === undefined ? 'N/A' : String(v))
-  const winLine = ev.target?.windowStart || ev.target?.windowEnd
-    ? `时间窗: ${ev.target.windowLabel || ev.target.range || 'custom'} [${ev.target.windowStart || '—'}, ${ev.target.windowEnd || '—'})`
-    : null
-  const lines = [
-    `[jsk-retro] ${ev.alert.triggered ? 'ALERT (exit 2)' : 'HEALTHY (exit 0)'} · v${ev.formulaVersion} · 置信度 ${ev.confidence.level} (${ev.confidence.score})`,
-    ...(winLine ? [winLine] : []),
-    `主分: ${fmt(ev.primaryScore)} | 编排 Run (${ev.flowCohort.count}): ${fmt(ev.flowCohort.score)} (P25=${fmt(ev.flowCohort.p25Score)}, min=${fmt(ev.flowCohort.minScore)}) | 独立会话 (${ev.standaloneCohort.count}): ${fmt(ev.standaloneCohort.score)} | 轻问答过滤: ${ev.excludedTrivialCount}`,
-    ev.trend.rollingBaseline !== null
-      ? `趋势: ${ev.trend.deltaVsBaseline >= 0 ? '+' : ''}${ev.trend.deltaVsBaseline} vs 基线 ${ev.trend.rollingBaseline} (前 ${ev.trend.priorEntryCount} 期)`
-      : '趋势: 首次基线',
-    ev.anomalies.length
-      ? `异常 (${ev.anomalies.length}): ${ev.anomalies.slice(0, 5).map(a => `[${a.severity}] ${a.code}(${a.count}${a.recurrence >= 2 ? `,复发${a.recurrence}x` : ''})`).join(', ')}`
-      : '异常: 无',
-    ev.positiveEndorsements.length
-      ? `正向背书: ${ev.positiveEndorsements.slice(0, 4).map(e => `${e.title}(${e.count}x)`).join(', ')}`
-      : '正向背书: 暂无'
+export function renderEvaluationMarkdown(ev) {
+  const t = ev.target || {}
+  const winLabel = t.windowLabel || t.range || '7d'
+  const tok = ev.windowResources?.tokens || {}
+  const ph = ev.windowResources?.proxyHours || null
+  const core = ev.status === 'session_scope_only'
+    ? [
+      `# /jsk-retro v2 会话范围复盘（${ev.displayLabel}）`,
+      '',
+      `- 公式版本：\`v${ev.formulaVersion}\` · 代理工时上限：\`${t.gapMs}ms\``,
+      `- 告警状态：${ev.alert.triggered ? `**ALERT (exit 2)** — ${ev.alert.reasons.join('；')}` : 'HEALTHY (exit 0)'}`,
+      `- 告警策略：${ev.alertPolicy.note}`,
+      '',
+      '> 当前为单选/多选 Session 范围，仅统计所选请求投入与背景关联，不继承整笔 PR 评分。',
+      ''
+    ].join('\n')
+    : renderV2MarkdownReport({
+      formulaVersion: ev.formulaVersion,
+      gapMs: t.gapMs,
+      status: ev.status,
+      displayLabel: ev.displayLabel,
+      totalMerged: ev.totalMerged,
+      commonCount: ev.commonCount,
+      isRange: ev.isRange,
+      score: ev.score,
+      scoreLow: ev.scoreLow,
+      scoreHigh: ev.scoreHigh,
+      dimensions: ev.dimensions,
+      metrics: ev.metrics,
+      alert: ev.alert,
+      alertPolicy: ev.alertPolicy,
+      riskEvents: ev.riskEvents,
+      resourceSummary: ev.windowResources?.granularity === 'request'
+        ? { tokens: { ...tok, missingPriceModels: tok.missingPriceModels ?? tok.unknownPriceModels ?? [] }, proxyHours: ph }
+        : null,
+      excluded: ev.excluded,
+      exceptions: ev.exceptions,
+      guardSummary: ev.guardSummary
+    })
+
+  const metaLines = [
+    '## 范围、证据与版本层',
+    '',
+    `- 快照时间：\`${ev.snapshotAt}\` · 时区：\`${ev.timezone}\` · 粒度：\`${ev.windowResources?.granularity}\``,
+    `- 评估时间窗：\`${winLabel}\`（\`[${t.windowStart || '—'}, ${t.windowEnd || '—'})\`）· 范围键：\`${ev.scopeHash}\``,
+    `- 证据置信度：**${ev.confidence.level} (${ev.confidence.score}/100)**（独立指标，不计入评分）`,
+    `- 会话归属：绑定 \`${ev.attributionSummary.boundSessions}\` / 未绑定 \`${ev.attributionSummary.unboundSessions}\` / 冲突 \`${ev.attributionSummary.conflictSessions}\``,
+    `- 窗内资源：新增 token=\`${tok.addedTokens ?? 0}\` · 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`}（覆盖 \`${tok.costCoveragePct ?? 'N/A'}%\`）`,
+    `- 交付直接投入：首版 \`${ev.directEffortSummary.initialTokens}\` / 返修 \`${ev.directEffortSummary.reworkTokens}\` token · 窗前追溯 \`${ev.directEffortSummary.preWindowTokens}\` token（不增加本窗费用）`,
+    `- 版本证据：报告时锁=\`${ev.versionEvidence.reportTimeLock?.primaryHash?.slice(0, 12) || 'unknown'}\` · 仓库当时锁=\`${ev.versionEvidence.repoTimeLock?.primaryHash?.slice(0, 12) || 'unknown'}\` · 会话已证加载=\`${ev.versionEvidence.knownSessionCount}\` / 未知=\`${ev.versionEvidence.unknownSessionCount}\``,
+    ...((ev.gitSummary?.available || ev.ghSummary?.available) ? [[
+      '- 窗口 Git/PR：',
+      ev.gitSummary?.available
+        ? `commits=${ev.gitSummary.commitsCount} (+${ev.gitSummary.insertions}/-${ev.gitSummary.deletions}, ${ev.gitSummary.filesChanged} files)`
+        : 'git=N/A',
+      ' · ',
+      ev.ghSummary?.available
+        ? `PR=${ev.ghSummary.prCount} (merged=${ev.ghSummary.mergedCount ?? 0}${ev.ghSummary.ghTruncated ? ', capped' : ''})`
+        : 'PR=N/A'
+    ].join('')] : []),
+    ''
   ]
-  if (ledgerPath) lines.push(`账本: ${ledgerPath}`)
-  if (reportPath) lines.push(`报告: ${reportPath}`)
+
+  if (ev.majorEvents?.length) {
+    metaLines.push(`## 重大与高风险事件（全量保留，共 ${ev.majorEvents.length} 项）`, '')
+    for (const m of ev.majorEvents) {
+      metaLines.push(`- **[${m.severity}] \`${m.kind}\`**${m.deliveryKey ? ` (${m.deliveryKey})` : ''}${m.runId ? ` [run:${m.runId}]` : ''}：${m.detail}`)
+    }
+    metaLines.push('')
+  }
+
+  if (ev.confidence.blindSpots?.length) {
+    metaLines.push('## 数据盲区（Blind Spots）', '')
+    for (const bs of ev.confidence.blindSpots) metaLines.push(`- \`${bs}\``)
+    metaLines.push('')
+  }
+
+  return `${core}\n${metaLines.join('\n')}`
+}
+
+function buildScopeListOutput(ev) {
+  const kind = ev.target.scopeKind
+  const items = kind === 'worktree' ? ev.scopeCatalog.worktrees
+    : kind === 'session' ? ev.scopeCatalog.sessions
+      : kind === 'pr' ? ev.scopeCatalog.prs
+        : ev.scopeCatalog.flows
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    formulaVersion: FORMULA_VERSION,
+    mode: 'list-scope',
+    snapshotAt: ev.snapshotAt,
+    timezone: ev.timezone,
+    window: {
+      label: ev.target.windowLabel,
+      start: ev.target.windowStart,
+      end: ev.target.windowEnd
+    },
+    scopeKind: kind,
+    projects: ev.scopeCatalog.projects,
+    canGenerate: ev.scopeCatalog.canGenerate,
+    emptyReason: items.length === 0 ? '当前窗口内无活跃工作对象' : (ev.scopeCatalog.canGenerate ? null : '未选择任何工作项'),
+    totalSummary: ev.scopeCatalog.totalSummary,
+    previewSummary: ev.scopeCatalog.previewSummary,
+    attributionSummary: ev.attributionSummary,
+    blindSpots: ev.confidence.blindSpots,
+    items
+  }
+}
+
+function formatCompactSummary(ev, paths = {}) {
+  const scoreStr = ev.isRange ? `${ev.scoreLow}–${ev.scoreHigh}` : (ev.score === null ? ev.displayLabel : String(ev.score))
+  const tok = ev.windowResources?.tokens || {}
+  const lines = [
+    `[jsk-retro v2] ${ev.alert.triggered ? 'ALERT (exit 2)' : 'HEALTHY (exit 0)'} · ${ev.displayLabel} · 评分: ${scoreStr}`,
+    `快照: ${ev.snapshotAt} | 时间窗: ${ev.target.windowLabel || 'run'} [${ev.target.windowStart || '—'}, ${ev.target.windowEnd || '—'}) | 范围: ${ev.scopeHash}`,
+    `窗内资源: 请求=${tok.requestCount ?? 0} | 新增 token=${tok.addedTokens ?? 0} | 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`} | 粒度=${ev.windowResources?.granularity}`,
+    `置信度: ${ev.confidence.level} (${ev.confidence.score}/100) | 重大事件: ${ev.majorEvents.length} | 归属: bound=${ev.attributionSummary.boundSessions}, unbound=${ev.attributionSummary.unboundSessions}, conflict=${ev.attributionSummary.conflictSessions}`
+  ]
+  if (paths.ledger) lines.push(`账本: ${paths.ledger}`)
+  if (paths.report) lines.push(`报告: ${paths.report}`)
+  if (paths.html) lines.push(`HTML: ${paths.html}`)
   return lines.join('\n')
 }
 
-function main() {
+function preprocessHtmlFlag(rawArgs) {
+  let htmlRequested = false
+  let htmlPath = null
+  const cleaned = []
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]
+    if (arg === '--html') {
+      htmlRequested = true
+      const next = rawArgs[i + 1]
+      if (next !== undefined && !next.startsWith('-')) {
+        htmlPath = next
+        i++
+      }
+      continue
+    }
+    if (arg.startsWith('--html=')) {
+      htmlRequested = true
+      const val = arg.slice('--html='.length).trim()
+      if (val) htmlPath = val
+      continue
+    }
+    cleaned.push(arg)
+  }
+  return { htmlRequested, htmlPath, cleaned }
+}
+
+async function main() {
   const rawArgs = process.argv.slice(2)
   if (!rawArgs.length || rawArgs.includes('--help') || rawArgs.includes('-h')) {
     console.log([
-      'eval-flow.mjs (--project NAME|ID | --worktree PATH | --run RUN_ID) [options]',
+      'eval-flow.mjs (--project NAME|ID | --projects a,b|all | --worktree PATH | --run RUN_ID) [options]',
+      '  --projects LIST        多项目逗号分隔或 all（Fork 保留独立仓库身份）',
+      '  --scope-kind KIND      筛选粒度：flow|worktree|session|pr',
+      '  --select IDS           多选工作标识（逗号分隔或重复传入）',
+      '  --list-scope           轻量清单模式：输出活跃工作及去重预览汇总',
+      '  --snapshot-at TS       固定快照时间（ISO 或 ms）',
+      '  --annotations PATH     语义裁决补充包 JSON（与事实集合并后复算）',
       '  --range PRESET         today|24h|yesterday|7d|30d|all (默认 7d，与 --since-hours 互斥)',
-      '  --since-hours H        精确滑动窗起点：距今 H 小时（含，如 24 或 48）',
-      '  --until-hours H        精确滑动窗终点：距今 H 小时（不含，默认 0，须小于 --since-hours）',
-      '  --max-runs N           范围模式最多深拉 Run 数 (默认 15)',
-      '  --extra-repo PATH      透传外部仓路径给 orca-insighter (可重复)',
+      '  --since-hours H        滑动窗起点：距快照 H 小时（含）',
+      '  --until-hours H        滑动窗终点：距快照 H 小时（不含，默认 0）',
+      '  --gap-ms MS            代理工时相邻间隔上限毫秒数（默认 120000）',
+      '  --alert-threshold N    显式启用 v2 分数告警阈值（0-100；默认不启用旧 75/60/-8）',
+      '  --timeline-mode MODE   默认时间轴模式：window|full（默认 window）',
+      '  --timezone TZ          展示时区标签',
+      '  --max-runs N           范围模式最多深拉 Run 数（默认 15）',
+      '  --extra-repo PATH      透传外部仓路径（可重复）',
       '  --insighter-bin PATH   显式指定 orca-insighter CLI',
-      '  --bundle PATH          离线 JSON 文件或目录（MCP 导出回退）',
+      '  --bundle PATH          离线 JSON 文件或目录',
       '  --out DIR              产物目录（默认 ~/.agent-kit/eval/<project>）',
-      '  --no-ledger            不追加 ledger.jsonl',
+      '  --ledger-dir DIR       账本目录（默认同 --out）',
+      '  --no-ledger            不写入 ledger.jsonl',
       '  --no-gh                跳过只读 gh pr list 增强',
-      '  --report               强制写 Markdown 报告',
-      '  --always-report        同 --report（定时周报别名）',
+      '  --report / --always-report  写 Markdown 报告',
+      '  --html [PATH]          调用 ./render-html.mjs 生成单文件离线 HTML 报告',
       '  --json                 输出结构化 JSON（退出码仍按 0/2/1）'
     ].join('\n'))
     return
   }
 
+  const { htmlRequested, htmlPath: explicitHtmlPath, cleaned } = preprocessHtmlFlag(rawArgs)
   const { values } = parseArgs({
-    args: rawArgs,
+    args: cleaned,
     allowPositionals: false,
     options: {
       project: { type: 'string' },
-      worktree: { type: 'string' },
-      run: { type: 'string' },
+      projects: { type: 'string', multiple: true },
+      'scope-kind': { type: 'string' },
+      select: { type: 'string', multiple: true },
+      'list-scope': { type: 'boolean' },
+      'snapshot-at': { type: 'string' },
+      annotations: { type: 'string' },
       range: { type: 'string' },
       'since-hours': { type: 'string' },
       'until-hours': { type: 'string' },
+      'gap-ms': { type: 'string' },
+      'alert-threshold': { type: 'string' },
+      'timeline-mode': { type: 'string' },
+      timezone: { type: 'string' },
+      worktree: { type: 'string' },
+      run: { type: 'string' },
       'max-runs': { type: 'string' },
       'extra-repo': { type: 'string', multiple: true },
       'insighter-bin': { type: 'string' },
       bundle: { type: 'string' },
       out: { type: 'string' },
+      'ledger-dir': { type: 'string' },
       'no-ledger': { type: 'boolean' },
       'no-gh': { type: 'boolean' },
       report: { type: 'boolean' },
@@ -1521,10 +3799,53 @@ function main() {
     }
   })
 
-  if (!values.project && !values.worktree && !values.run) {
-    throw new Error('请至少指定 --project、--worktree 或 --run 之一')
+  const projectFilters = splitCsvValues([
+    ...(values.project ? [values.project] : []),
+    ...(values.projects || [])
+  ])
+  if (!projectFilters.length && !values.worktree && !values.run && !values['list-scope']) {
+    throw new Error('请至少指定 --project、--projects、--worktree 或 --run 之一')
   }
-  const nowMs = Date.now()
+  if (values['scope-kind'] && !VALID_SCOPE_KINDS.has(values['scope-kind'])) {
+    throw new Error(`无效 --scope-kind: ${values['scope-kind']}（可选 flow|worktree|session|pr）`)
+  }
+  if (values['timeline-mode'] && !VALID_TIMELINE_MODES.has(values['timeline-mode'])) {
+    throw new Error(`无效 --timeline-mode: ${values['timeline-mode']}（可选 window|full）`)
+  }
+
+  let nowMs = Date.now()
+  if (values['snapshot-at'] !== undefined) {
+    const parsedSnap = parseTimestampMs(values['snapshot-at'])
+    if (parsedSnap === null) throw new Error(`无效 --snapshot-at: ${values['snapshot-at']}`)
+    nowMs = parsedSnap
+  }
+  const snapshotAt = new Date(nowMs).toISOString()
+
+  let gapMs = DEFAULT_PROXY_GAP_MS
+  if (values['gap-ms'] !== undefined) {
+    gapMs = Number(values['gap-ms'])
+    if (!Number.isFinite(gapMs) || gapMs <= 0) throw new Error(`无效 --gap-ms: ${values['gap-ms']}`)
+  }
+
+  let alertPolicy = null
+  if (values['alert-threshold'] !== undefined) {
+    const thr = Number(values['alert-threshold'])
+    if (!Number.isFinite(thr) || thr < 0 || thr > 100) {
+      throw new Error(`无效 --alert-threshold: ${values['alert-threshold']}（须在 0..100）`)
+    }
+    alertPolicy = { scoreThreshold: thr }
+  }
+
+  let cliAnnotations = null
+  if (values.annotations) {
+    const annPath = resolve(values.annotations)
+    if (!existsSync(annPath)) throw new Error(`annotations 文件不存在: ${annPath}`)
+    cliAnnotations = readJsonSafe(annPath)
+    if (!cliAnnotations || typeof cliAnnotations !== 'object') {
+      throw new Error(`annotations JSON 解析失败: ${annPath}`)
+    }
+  }
+
   const windowSpec = resolveTimeWindow({
     rangeArg: values.range,
     sinceHoursArg: values['since-hours'],
@@ -1538,11 +3859,16 @@ function main() {
   }
   const maxRuns = maxRunsRaw
 
+  const hasSelectFlag = values.select !== undefined
+  const selectedIds = hasSelectFlag ? splitCsvValues(values.select) : null
   const extraRepos = (values['extra-repo'] || []).map(p => resolve(p))
+
   let worktreeDeleted = false
   let bundle = null
   let projectMeta = null
+  let projectMetas = []
   let repoRoot = null
+  let repoRoots = []
   let runsTotal = null
   let runsSelected = null
   let runsTruncated = false
@@ -1552,6 +3878,7 @@ function main() {
   let sessionsTruncated = false
   let sessionsSampled = null
   let sessionsTotal = null
+  const sourceErrors = []
 
   const isWeakCodeOutput = co =>
     !co ||
@@ -1587,9 +3914,19 @@ function main() {
       }
     }
 
-    projectMeta = resolveProjectMeta(bundle.catalog, { projectArg: values.project, worktreeArg: values.worktree })
-    if (values.worktree && !existsSync(values.worktree)) worktreeDeleted = true
-    repoRoot = projectMeta?.path || (values.worktree && existsSync(values.worktree) ? resolve(values.worktree) : null)
+    if (projectFilters.length > 1 || projectFilters.includes('all')) {
+      projectMetas = resolveProjectsFromCatalog(bundle.catalog, projectFilters)
+      projectMeta = projectMetas[0] || null
+      repoRoots = projectMetas.map(p => p.path).filter(Boolean).map(p => resolve(p))
+      repoRoot = repoRoots[0] || null
+    } else {
+      projectMeta = resolveProjectMeta(bundle.catalog, { projectArg: projectFilters[0], worktreeArg: values.worktree })
+      if (projectMeta) projectMetas = [projectMeta]
+      if (values.worktree && !existsSync(values.worktree)) worktreeDeleted = true
+      repoRoot = projectMeta?.path || (values.worktree && existsSync(values.worktree) ? resolve(values.worktree) : null)
+      if (repoRoot) repoRoots = [resolve(repoRoot)]
+    }
+
     if (values.run) {
       const targetReport = bundle.runRetros[values.run]
       const targetRunMeta = (bundle.runs?.runs || []).find(r => r?.runId === values.run) || null
@@ -1600,10 +3937,14 @@ function main() {
       if (!projectMeta || !repoRoot) {
         const inferred = inferProjectFromWorkspacePaths(bundle.catalog, wsPaths)
         if (!projectMeta && inferred.projectMeta) projectMeta = inferred.projectMeta
-        if (!repoRoot && inferred.repoRoot) repoRoot = inferred.repoRoot
+        if (!repoRoot && inferred.repoRoot) {
+          repoRoot = inferred.repoRoot
+          repoRoots = [resolve(repoRoot)]
+        }
       }
       if (wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
     }
+
     const runRetrosObj = bundle.runRetros || {}
     const runsIndex = new Map((bundle.runs?.runs || []).map(r => [r.runId, r]))
     if (windowSpec.strictFilter) {
@@ -1638,9 +3979,21 @@ function main() {
 
     const catRes = callInsighter(runner, ['catalog', '--json'], { timeout: 20_000 })
     const catalog = catRes.ok ? catRes.data : null
-    projectMeta = resolveProjectMeta(catalog, { projectArg: values.project, worktreeArg: values.worktree })
-    if (values.worktree && !existsSync(values.worktree)) worktreeDeleted = true
-    repoRoot = projectMeta?.path || (values.worktree && existsSync(values.worktree) ? resolve(values.worktree) : null)
+    if (!catRes.ok) sourceErrors.push(`insighter_catalog:${catRes.error}`)
+
+    if (projectFilters.length > 1 || projectFilters.includes('all')) {
+      projectMetas = resolveProjectsFromCatalog(catalog, projectFilters)
+      if (!projectMetas.length) throw new Error('未在 catalog 中匹配到目标项目')
+      projectMeta = projectMetas[0]
+      repoRoots = projectMetas.map(p => p.path).filter(Boolean).map(p => resolve(p))
+      repoRoot = repoRoots[0] || null
+    } else {
+      projectMeta = resolveProjectMeta(catalog, { projectArg: projectFilters[0], worktreeArg: values.worktree })
+      if (projectMeta) projectMetas = [projectMeta]
+      if (values.worktree && !existsSync(values.worktree)) worktreeDeleted = true
+      repoRoot = projectMeta?.path || (values.worktree && existsSync(values.worktree) ? resolve(values.worktree) : null)
+      if (repoRoot) repoRoots = [resolve(repoRoot)]
+    }
 
     const effectiveExtraRepos = [...new Set([
       ...extraRepos,
@@ -1659,11 +4012,13 @@ function main() {
       if (!projectMeta || !repoRoot) {
         const inferred = inferProjectFromWorkspacePaths(catalog, wsPaths)
         if (!projectMeta && inferred.projectMeta) projectMeta = inferred.projectMeta
-        if (!repoRoot && inferred.repoRoot) repoRoot = inferred.repoRoot
+        if (!repoRoot && inferred.repoRoot) {
+          repoRoot = inferred.repoRoot
+          repoRoots = [resolve(repoRoot)]
+        }
       }
       const hasMissingWs = worktreeDeleted || (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p)))
       if (wsPaths.length > 0 && wsPaths.every(p => !existsSync(p))) worktreeDeleted = true
-      // Deleted-worktree fallback: retry once merging inferred main repo + all --extra-repo (deduplicated) before degrading
       const normRepoRoot = repoRoot ? resolve(repoRoot) : null
       const normEffectiveExtras = new Set(effectiveExtraRepos.map(p => resolve(p)))
       if (
@@ -1690,59 +4045,73 @@ function main() {
       runsSelected = 1
       runsTruncated = false
     } else {
-      const scopeFlags = values.worktree
-        ? ['--scope', 'workspace', '--workspace', resolve(values.worktree)]
-        : ['--scope', 'project', '--project', projectMeta?.id || values.project]
+      const targetScopes = projectMetas.length > 1
+        ? projectMetas.map(pm => ['--scope', 'project', '--project', pm.id || pm.name])
+        : [values.worktree
+          ? ['--scope', 'workspace', '--workspace', resolve(values.worktree)]
+          : ['--scope', 'project', '--project', projectMeta?.id || projectFilters[0]]]
       const upstreamRange = windowSpec.upstreamRange
-
-      const runsRes = callInsighter(runner, ['runs', ...scopeFlags, '--range', upstreamRange, '--limit', '200', '--json'], { timeout: 25_000 })
-      const sessRes = callInsighter(runner, ['sessions', ...scopeFlags, '--range', upstreamRange, '--limit', '100', '--json'], { timeout: 25_000 })
-      const scopeRes = windowSpec.mode === 'sliding'
-        ? { ok: false, data: null, error: 'skipped_for_sliding_window' }
-        : callInsighter(runner, ['retro', '--type', 'scope', ...scopeFlags, '--range', upstreamRange, '--detail', 'compact', '--format', 'json', '--lang', 'zh', ...extraArgs], { timeout: 30_000 })
-
-      if (!runsRes.ok && !sessRes.ok && !scopeRes.ok) {
-        throw new Error(`orca-insighter 采集全部失败: runs=${runsRes.error}; sessions=${sessRes.error}; scope=${scopeRes.error}`)
-      }
-      if (!runsRes.ok || !sessRes.ok) orcaSourcePartial = true
-
-      // Merge yesterday sessions when sliding window looks back >12h and upstream 7d sessions hit 100-item cap
+      const runMap = new Map()
       const mergedSessMap = new Map()
-      for (const item of (sessRes.ok && Array.isArray(sessRes.data?.items) ? sessRes.data.items : [])) {
-        if (item?.sessionId) mergedSessMap.set(item.sessionId, item)
-      }
-      const upstreamTotalMatched = Number(sessRes.data?.totalMatched || mergedSessMap.size)
-      if (
-        windowSpec.mode === 'sliding' &&
-        windowSpec.untilHours >= 12 &&
-        windowSpec.sinceHours <= 72 &&
-        upstreamTotalMatched > mergedSessMap.size
-      ) {
-        const yRes = callInsighter(runner, ['sessions', ...scopeFlags, '--range', 'yesterday', '--limit', '100', '--json'], { timeout: 25_000 })
-        if (yRes.ok && Array.isArray(yRes.data?.items)) {
-          for (const item of yRes.data.items) {
-            if (item?.sessionId && !mergedSessMap.has(item.sessionId)) mergedSessMap.set(item.sessionId, item)
+      let anyScopeOk = false
+      let lastRunsErr = null
+      let lastSessErr = null
+      let lastScopeErr = null
+      let scopeRetroData = null
+
+      for (const scopeFlags of targetScopes) {
+        const runsRes = callInsighter(runner, ['runs', ...scopeFlags, '--range', upstreamRange, '--limit', '200', '--json'], { timeout: 25_000 })
+        const sessRes = callInsighter(runner, ['sessions', ...scopeFlags, '--range', upstreamRange, '--limit', '100', '--json'], { timeout: 25_000 })
+        const scopeRes = windowSpec.mode === 'sliding'
+          ? { ok: false, data: null, error: 'skipped_for_sliding_window' }
+          : callInsighter(runner, ['retro', '--type', 'scope', ...scopeFlags, '--range', upstreamRange, '--detail', 'compact', '--format', 'json', '--lang', 'zh', ...extraArgs], { timeout: 30_000 })
+
+        if (!runsRes.ok) lastRunsErr = runsRes.error
+        if (!sessRes.ok) lastSessErr = sessRes.error
+        if (!scopeRes.ok) lastScopeErr = scopeRes.error
+        if (runsRes.ok || sessRes.ok || scopeRes.ok) anyScopeOk = true
+        if (!runsRes.ok || !sessRes.ok) orcaSourcePartial = true
+        if (scopeRes.ok && !scopeRetroData) scopeRetroData = scopeRes.data
+
+        for (const r of (runsRes.ok && Array.isArray(runsRes.data?.runs) ? runsRes.data.runs : [])) {
+          if (r?.runId) runMap.set(r.runId, r)
+        }
+        const beforeSessCount = mergedSessMap.size
+        for (const item of (sessRes.ok && Array.isArray(sessRes.data?.items) ? sessRes.data.items : [])) {
+          if (item?.sessionId) mergedSessMap.set(item.sessionId, item)
+        }
+        const upstreamTotalMatched = Number(sessRes.data?.totalMatched || 0)
+        if (
+          windowSpec.mode === 'sliding' &&
+          windowSpec.untilHours >= 12 &&
+          windowSpec.sinceHours <= 72 &&
+          upstreamTotalMatched > (mergedSessMap.size - beforeSessCount)
+        ) {
+          const yRes = callInsighter(runner, ['sessions', ...scopeFlags, '--range', 'yesterday', '--limit', '100', '--json'], { timeout: 25_000 })
+          if (yRes.ok && Array.isArray(yRes.data?.items)) {
+            for (const item of yRes.data.items) {
+              if (item?.sessionId && !mergedSessMap.has(item.sessionId)) mergedSessMap.set(item.sessionId, item)
+            }
+          }
+        }
+        if (upstreamTotalMatched > (mergedSessMap.size - beforeSessCount)) {
+          const oldestTs = [...mergedSessMap.values()].reduce((min, s) => {
+            const t = parseTimestampMs(s.endedAt) ?? parseTimestampMs(s.startedAt)
+            return t !== null && t < min ? t : min
+          }, Infinity)
+          if (!windowSpec.strictFilter || windowSpec.startMs === null || oldestTs > windowSpec.startMs) {
+            sessionsTruncated = true
+            sessionsSampled = mergedSessMap.size
+            sessionsTotal = (sessionsTotal || 0) + upstreamTotalMatched
           }
         }
       }
-      const mergedSessions = [...mergedSessMap.values()]
-      if (upstreamTotalMatched > mergedSessions.length) {
-        const oldestTs = mergedSessions.reduce((min, s) => {
-          const t = parseTimestampMs(s.endedAt) ?? parseTimestampMs(s.startedAt)
-          return t !== null && t < min ? t : min
-        }, Infinity)
-        if (!windowSpec.strictFilter || windowSpec.startMs === null || oldestTs > windowSpec.startMs) {
-          sessionsTruncated = true
-          sessionsSampled = mergedSessions.length
-          sessionsTotal = upstreamTotalMatched
-        }
+
+      if (!anyScopeOk) {
+        throw new Error(`orca-insighter 采集全部失败: runs=${lastRunsErr}; sessions=${lastSessErr}; scope=${lastScopeErr}`)
       }
 
-      // Recover Orca runs dropped from `runs --scope project` when deleted worktrees left workspacePaths empty
-      const runMap = new Map()
-      for (const r of (runsRes.ok && Array.isArray(runsRes.data?.runs) ? runsRes.data.runs : [])) {
-        if (r?.runId) runMap.set(r.runId, r)
-      }
+      const mergedSessions = [...mergedSessMap.values()]
       const recoveredByRunId = new Map()
       for (const s of mergedSessions) {
         const rids = [s.runId, ...(Array.isArray(s.linkRunIds) ? s.linkRunIds : [])].filter(Boolean)
@@ -1865,29 +4234,38 @@ function main() {
 
       bundle = {
         catalog,
-        runs: { ...(runsRes.ok ? runsRes.data : {}), runs: candidateRuns },
-        sessions: { ...(sessRes.ok ? sessRes.data : {}), items: mergedSessions },
-        scopeRetro: scopeRes.ok ? scopeRes.data : null,
+        runs: { runs: candidateRuns },
+        sessions: { items: mergedSessions },
+        scopeRetro: scopeRetroData,
         runRetros
       }
     }
   }
 
-  const projectLabel = projectMeta?.name || values.project || (values.worktree ? basename(resolve(values.worktree)) : (values.run || 'unknown'))
+  const allEvalRoots = [...new Set([...repoRoots, ...extraRepos].filter(Boolean).map(p => resolve(p)))]
+  const projectLabelsList = projectMetas.length > 1
+    ? projectMetas.map(p => p.name || p.id || basename(p.path || 'unknown'))
+    : [projectMeta?.name || projectFilters[0] || (values.worktree ? basename(resolve(values.worktree)) : (values.run || 'all'))]
+  const projectLabel = projectLabelsList.length > 1 ? `multi-${projectLabelsList.length}` : projectLabelsList[0]
+
   const evSinceMs = windowSpec.startMs
   const evUntilMs = windowSpec.mode === 'sliding' || windowSpec.label === 'yesterday' ? windowSpec.endMs : null
-  const localEvidence = loadLocalJskEvidence(repoRoot, { sinceMs: evSinceMs, untilMs: evUntilMs })
-  const skillsLock = loadSkillsLock(repoRoot)
-  const gitSummary = fetchGitWindowSummary([repoRoot, ...extraRepos], { sinceMs: evSinceMs, untilMs: evUntilMs })
-  const ghSummary = fetchGhPrSummary(repoRoot, { noGh: Boolean(values['no-gh']), sinceMs: evSinceMs, untilMs: evUntilMs })
+  const localEvidence = loadLocalJskEvidence(allEvalRoots, { sinceMs: evSinceMs, untilMs: evUntilMs })
+  const reportTimeLocks = allEvalRoots.map(loadSkillsLock).filter(Boolean)
+  const skillsLock = reportTimeLocks[0] || loadSkillsLock(repoRoot)
+  const gitSummary = fetchGitWindowSummary(allEvalRoots, { sinceMs: evSinceMs, untilMs: evUntilMs })
+  const gitDeliveries = discoverGitDeliveries(allEvalRoots, { sinceMs: evSinceMs, untilMs: evUntilMs })
+  const ghSummary = fetchGhPrSummaryMulti(allEvalRoots, { noGh: Boolean(values['no-gh']), sinceMs: evSinceMs, untilMs: evUntilMs })
 
   const outDir = values.out ? resolve(values.out) : defaultOutDir(projectLabel)
-  const ledgerPath = join(outDir, 'ledger.jsonl')
+  const ledgerDir = values['ledger-dir'] ? resolve(values['ledger-dir']) : outDir
+  const ledgerPath = join(ledgerDir, 'ledger.jsonl')
   const priorLedgerEntries = readJsonlLines(ledgerPath)
 
   const target = {
     scope: values.run ? 'run' : values.worktree ? 'worktree' : 'project',
     project: projectLabel,
+    projects: projectLabelsList,
     projectId: projectMeta?.id || null,
     worktree: values.worktree ? resolve(values.worktree) : null,
     runId: values.run || null,
@@ -1904,9 +4282,12 @@ function main() {
     bundle,
     target,
     repoRoot,
+    repoRoots: allEvalRoots,
     localEvidence,
     skillsLock,
+    reportTimeLocks,
     gitSummary,
+    gitDeliveries,
     ghSummary,
     priorLedgerEntries,
     worktreeDeleted,
@@ -1919,40 +4300,75 @@ function main() {
     sessionsTruncated,
     sessionsSampled,
     sessionsTotal,
-    windowBounds: windowSpec
+    sourceErrors,
+    windowBounds: windowSpec,
+    annotations: cliAnnotations,
+    snapshotAt,
+    timezone: values.timezone || null,
+    scopeKind: values['scope-kind'] || null,
+    selectedIds,
+    gapMs,
+    timelineMode: values['timeline-mode'] || 'window',
+    alertPolicy,
+    nowIso: snapshotAt
   })
 
-  let writtenLedger = null
-  let writtenReport = null
-  if (!values['no-ledger']) {
-    mkdirSync(outDir, { recursive: true })
-    appendFileSync(ledgerPath, JSON.stringify(buildLedgerEntry(evaluation)) + '\n', 'utf8')
-    writtenLedger = ledgerPath
+  if (values['list-scope']) {
+    const scopeList = buildScopeListOutput(evaluation)
+    if (values.json) {
+      console.log(JSON.stringify(scopeList, null, 2))
+    } else {
+      console.log(`[jsk-retro v2] scope=${scopeList.scopeKind} items=${scopeList.items.length} snapshot=${scopeList.snapshotAt}`)
+      for (const it of scopeList.items) {
+        console.log(`- ${it.shortLabel} (${it.repo || '—'}) ${it.name} | sessions=${it.sessionCount} req=${it.requestCount} cost=${it.estimatedCostUsd === null ? '未知' : `$${it.estimatedCostUsd.toFixed(2)}`}`)
+      }
+      console.log(`preview: sessions=${scopeList.previewSummary.sessionCount} req=${scopeList.previewSummary.requestCount} deliveries=${scopeList.previewSummary.deliveryCount} addedTokens=${scopeList.previewSummary.addedTokens} cost=${scopeList.previewSummary.estimatedCostUsd === null ? '未知' : `$${scopeList.previewSummary.estimatedCostUsd.toFixed(2)}`}`)
+    }
+    process.exitCode = 0
+    return
   }
 
+  const paths = { ledger: null, report: null, html: null }
+  if (!values['no-ledger']) {
+    upsertLedgerV2(ledgerPath, buildLedgerEntry(evaluation))
+    paths.ledger = ledgerPath
+  }
+
+  const reportsDir = join(outDir, 'reports')
+  const dateTag = evaluation.generatedAt.slice(0, 10)
+  const scopeSlug = slugify(values.run || (values.worktree ? `${basename(resolve(values.worktree))}-${windowSpec.label || 'wt'}` : (windowSpec.label || 'scope')))
   const wantReport = Boolean(values.report || values['always-report'] || (!values['no-ledger'] && evaluation.alert.triggered))
   if (wantReport) {
-    const reportsDir = join(outDir, 'reports')
-    mkdirSync(reportsDir, { recursive: true })
-    const dateTag = evaluation.generatedAt.slice(0, 10)
-    const scopeSlug = slugify(values.run || (values.worktree ? `${basename(resolve(values.worktree))}-${windowSpec.label || 'wt'}` : (windowSpec.label || 'scope')))
-    writtenReport = join(reportsDir, `${dateTag}-${scopeSlug}.md`)
-    writeFileSync(writtenReport, renderMarkdownReport(evaluation), 'utf8')
+    paths.report = join(reportsDir, `${dateTag}-${scopeSlug}-${evaluation.scopeHash}.md`)
+    writeFileAtomic(paths.report, renderEvaluationMarkdown(evaluation))
+  }
+
+  if (htmlRequested) {
+    const rendererPath = join(dirname(fileURLToPath(import.meta.url)), 'render-html.mjs')
+    if (!existsSync(rendererPath)) {
+      throw new Error(`未找到 HTML 渲染器 (${rendererPath})，Stage 3 render-html.mjs 尚未安装`)
+    }
+    const mod = await import(pathToFileURL(rendererPath).href)
+    if (typeof mod.renderHtmlReport !== 'function') {
+      throw new Error('render-html.mjs 缺少 renderHtmlReport(reportPayload) 导出')
+    }
+    const fullPayload = { ...evaluation, paths }
+    const html = await mod.renderHtmlReport(fullPayload)
+    paths.html = explicitHtmlPath ? resolve(explicitHtmlPath) : join(reportsDir, `${dateTag}-${scopeSlug}-${evaluation.scopeHash}.html`)
+    writeFileAtomic(paths.html, html)
   }
 
   if (values.json) {
-    console.log(JSON.stringify({ ...evaluation, paths: { ledger: writtenLedger, report: writtenReport } }, null, 2))
+    console.log(JSON.stringify({ ...evaluation, paths }, null, 2))
   } else {
-    console.log(formatCompactSummary(evaluation, writtenReport, writtenLedger))
+    console.log(formatCompactSummary(evaluation, paths))
   }
   process.exitCode = evaluation.alert.exitCode
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  try {
-    main()
-  } catch (err) {
+  main().catch(err => {
     console.error(err.message || String(err))
     process.exitCode = 1
-  }
+  })
 }

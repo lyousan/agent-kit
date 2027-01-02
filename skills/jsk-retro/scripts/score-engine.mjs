@@ -1273,7 +1273,8 @@ function v2RequestDedupeKey(req, tsMs) {
   const model = String(req?.model || '')
   const inTok = v2FiniteNum(req?.inputTokens) ?? 0
   const outTok = v2FiniteNum(req?.outputTokens) ?? 0
-  return `fb:${sid}|${tsMs}|${model}|${inTok}|${outTok}`
+  const cwTok = v2FiniteNum(req?.cacheWriteTokens) ?? 0
+  return `fb:${sid}|${tsMs}|${model}|${inTok}|${outTok}|${cwTok}`
 }
 
 function v2RequestAddedTokens(req) {
