@@ -3716,3 +3716,164 @@ test('R15: --no-ledger tolerates corrupt ledger.jsonl with blind spot while writ
   assert.equal(rwRes.status, 1)
   assert.equal(readFileSync(ledgerPath, 'utf8'), raw)
 })
+
+test('R9-r3: canonical worktree mapping covers subdir cwd, detached delivery bindings, path-only P0 majorEvents/events, run-only events, and sessionless requests', t => {
+  const dirBeta = mkdtempSync(join(tmpdir(), 'jsk-r9r3-beta-'))
+  t.after(() => rmSync(dirBeta, { recursive: true, force: true }))
+  const waPath = join(dirBeta, 'wt-alpha')
+  const wbPath = join(dirBeta, 'wt-beta')
+  const waSrc = join(waPath, 'src')
+  const wbSrc = join(wbPath, 'src')
+
+  const runCase = ({ label, sessions, requests, deliveries = [], events = [], majorEvents = [], runs = [], runRetros = {}, extraArgs }) => {
+    const b = makeReviewerBench(t, {
+      extraProjects: [{ id: 'p2', name: 'beta', repo: 'org/beta', path: dirBeta }],
+      extraOpts: {
+        workspaces: [
+          { id: 'wa', projectId: 'p1', path: waPath },
+          { id: 'wb', projectId: 'p2', path: wbPath }
+        ],
+        ...(majorEvents.length ? { majorEvents } : {})
+      },
+      sessions,
+      requests,
+      deliveries,
+      events,
+      runs,
+      runRetros
+    })
+    const res = spawnSync(process.execPath, [
+      script, ...extraArgs, '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--html', '--json'
+    ], { encoding: 'utf8' })
+    const j = JSON.parse(res.stdout)
+    assert.ok(j && typeof j === 'object', `${label}: ${res.stderr}`)
+    return { status: res.status, json: j, html: readFileSync(j.paths.html, 'utf8') }
+  }
+
+  const baseSessions = (cwdA = waPath) => [
+    { sessionId: 'sa', repo: 'org/alpha', cwd: cwdA, endedAt: '2026-12-31T21:00:00Z' },
+    { sessionId: 'sb', repo: 'org/beta', cwd: wbPath, endedAt: '2026-12-31T21:00:00Z' }
+  ]
+  const baseRequests = (cwdA = waPath) => [
+    { requestId: 'ra', sessionId: 'sa', repo: 'org/alpha', cwd: cwdA, timestampMs: 1798750800000, inputTokens: 1, outputTokens: 0 },
+    { requestId: 'rb', sessionId: 'sb', repo: 'org/beta', cwd: wbPath, timestampMs: 1798750800000, inputTokens: 1000, outputTokens: 0 }
+  ]
+  const baseDeliveries = (sessionIdsA = ['sa']) => [
+    makeBenchDelivery({ repo: 'org/alpha', prNumber: 1, mergeCommitSha: C40, worktree: waPath, sessionIds: sessionIdsA }),
+    makeBenchDelivery({ repo: 'org/beta', prNumber: 1, mergeCommitSha: D40, worktree: wbPath, sessionIds: ['sb'] })
+  ]
+
+  // 1. Original dual-project dual-tree with deliveries
+  const c1Wt = runCase({ label: 'dual-wt', sessions: baseSessions(), requests: baseRequests(), deliveries: baseDeliveries(), extraArgs: ['--worktree', waPath] })
+  assert.equal(c1Wt.status, 0)
+  assert.equal(c1Wt.json.totalMerged, 1)
+  assert.equal(c1Wt.json.windowResources.tokens.addedTokens, 1)
+  assert.deepEqual(c1Wt.json.initialSelection.selectedIds, [`org/alpha::${waPath}`])
+
+  const c1All = runCase({ label: 'dual-all', sessions: baseSessions(), requests: baseRequests(), deliveries: baseDeliveries(), extraArgs: ['--projects', 'all'] })
+  assert.equal(c1All.status, 0)
+  assert.equal(c1All.json.totalMerged, 2)
+  assert.equal(c1All.json.windowResources.tokens.addedTokens, 1001)
+
+  // 2. No-delivery root control
+  const c2 = runCase({ label: 'nodeliv-root', sessions: baseSessions(waPath), requests: baseRequests(waPath), extraArgs: ['--worktree', waPath] })
+  assert.equal(c2.status, 0)
+  assert.equal(c2.json.windowResources.tokens.addedTokens, 1)
+  assert.equal(c2.json.windowResources.tokens.sessionCount, 1)
+  assert.deepEqual(c2.json.initialSelection.selectedIds, [`org/alpha::${waPath}`])
+
+  // 3. No-delivery subdir counterexample (cwd = wa/src)
+  const c3 = runCase({ label: 'nodeliv-subdir', sessions: baseSessions(waSrc), requests: baseRequests(waSrc), extraArgs: ['--worktree', waPath] })
+  assert.equal(c3.status, 0)
+  assert.equal(c3.json.windowResources.tokens.addedTokens, 1)
+  assert.equal(c3.json.windowResources.tokens.sessionCount, 1)
+  assert.deepEqual(c3.json.scopeCatalog.worktrees.map(w => w.id), [`org/alpha::${waPath}`])
+  assert.deepEqual(c3.json.initialSelection.selectedIds, [`org/alpha::${waPath}`])
+
+  // 4. Delivery present with direct sessionId binding removed + cwd = wa/src
+  const c4 = runCase({ label: 'detached-subdir', sessions: baseSessions(waSrc), requests: baseRequests(waSrc), deliveries: baseDeliveries([]), extraArgs: ['--worktree', waPath] })
+  assert.equal(c4.status, 0)
+  assert.equal(c4.json.totalMerged, 1)
+  assert.equal(c4.json.windowResources.tokens.addedTokens, 1)
+  assert.equal(c4.json.windowResources.tokens.sessionCount, 1)
+  assert.deepEqual(c4.json.scopeCatalog.worktrees.map(w => w.id), [`org/alpha::${waPath}`])
+
+  // 5. Path-only P0 majorEvent on wa (no sessionId/runId/PR)
+  const p0Wa = { eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: waPath }
+  const c5 = runCase({ label: 'p0-path-wa', sessions: baseSessions(), requests: baseRequests(), majorEvents: [p0Wa], extraArgs: ['--worktree', waPath] })
+  assert.equal(c5.status, 2)
+  assert.equal(c5.json.alert.triggered, true)
+  assert.equal(c5.json.majorEvents.length, 1)
+  assert.equal(c5.json.majorEvents[0].worktree, waPath)
+  assert.equal(c5.json.majorEvents[0].worktreeKey, `org/alpha::${waPath}`)
+
+  const c5Sess = runCase({ label: 'p0-sess-wa', sessions: baseSessions(), requests: baseRequests(), majorEvents: [{ ...p0Wa, sessionId: 'sa' }], extraArgs: ['--worktree', waPath] })
+  assert.equal(c5Sess.status, 2)
+  assert.equal(c5Sess.json.alert.triggered, true)
+
+  const p0Wb = { eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: wbPath }
+  const c5Other = runCase({ label: 'p0-path-wb-under-wa', sessions: baseSessions(), requests: baseRequests(), majorEvents: [p0Wb], extraArgs: ['--worktree', waPath] })
+  assert.equal(c5Other.status, 0)
+  assert.equal(c5Other.json.alert.triggered, false)
+  assert.equal(c5Other.json.majorEvents.length, 0)
+
+  const c5All = runCase({ label: 'p0-path-wb-all', sessions: baseSessions(), requests: baseRequests(), majorEvents: [p0Wb], extraArgs: ['--projects', 'all'] })
+  assert.equal(c5All.status, 2)
+  assert.equal(c5All.json.alert.triggered, true)
+
+  // 6. Subdir path-only P0 majorEvent on wa/src
+  const p0WaSub = { eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: waSrc }
+  const c6 = runCase({ label: 'p0-path-wa-sub', sessions: baseSessions(), requests: baseRequests(), majorEvents: [p0WaSub], extraArgs: ['--worktree', waPath] })
+  assert.equal(c6.status, 2)
+  assert.equal(c6.json.alert.triggered, true)
+  assert.equal(c6.json.majorEvents[0].worktree, waPath)
+  assert.equal(c6.json.majorEvents[0].worktreeKey, `org/alpha::${waPath}`)
+
+  // Sibling sweep: path-only agentKitEvent (P0 + repo_lock) + sessionless path-only request + explicit --scope-kind worktree --select
+  const cSib = runCase({
+    label: 'siblings',
+    sessions: [],
+    requests: [
+      { requestId: 'r_wa', sessionId: null, repo: 'org/alpha', cwd: waSrc, timestampMs: 1798750800000, inputTokens: 9, outputTokens: 0 },
+      { requestId: 'r_wb', sessionId: null, repo: 'org/beta', cwd: wbSrc, timestampMs: 1798750800000, inputTokens: 900, outputTokens: 0 }
+    ],
+    events: [
+      { eventId: 'ev_p0_path', ts: '2026-12-31T21:00:00Z', kind: 'wrong_env', severity: 'P0', worktree: waSrc },
+      { eventId: 'ev_lock_path', ts: '2026-12-31T20:30:00Z', kind: 'bind', skillHash: 'abcd', skillVersionSource: 'repo_lock', worktree: waSrc }
+    ],
+    extraArgs: ['--worktree', waPath]
+  })
+  assert.equal(cSib.status, 2)
+  assert.equal(cSib.json.windowResources.tokens.addedTokens, 9)
+  assert.equal(cSib.json.agentKitEvents.length, 2)
+  assert.equal(cSib.json.versionEvidence.repoTimeLock.primaryHash, 'abcd')
+
+  // Sibling sweep: run-only P0 majorEvent on a worktree-scoped run
+  const cRun = runCase({
+    label: 'run-only-p0',
+    sessions: baseSessions(waSrc),
+    requests: baseRequests(waSrc),
+    runs: [{ runId: 'run_a', source: 'orca', repo: 'org/alpha', workspacePaths: [waPath], startedAt: '2026-12-31T19:00:00Z', endedAt: '2026-12-31T22:00:00Z' }],
+    runRetros: {
+      run_a: { subject: { id: 'run_a', repo: 'org/alpha', workspacePaths: [waPath], startedAt: '2026-12-31T19:00:00Z', endedAt: '2026-12-31T22:00:00Z' }, facts: {}, breakdowns: {}, eventGraphSummary: {} }
+    },
+    majorEvents: [{ eventId: 'e_run', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', runId: 'run_a' }],
+    extraArgs: ['--worktree', waPath]
+  })
+  assert.equal(cRun.status, 2)
+  assert.equal(cRun.json.alert.triggered, true)
+  assert.equal(cRun.json.majorEvents.length, 1)
+
+  // Sibling sweep: explicit --scope-kind worktree --select <wa> (without --worktree)
+  const cExp = runCase({
+    label: 'explicit-wt-select',
+    sessions: baseSessions(waSrc),
+    requests: baseRequests(waSrc),
+    majorEvents: [p0WaSub],
+    extraArgs: ['--projects', 'all', '--scope-kind', 'worktree', '--select', waPath]
+  })
+  assert.equal(cExp.status, 2)
+  assert.equal(cExp.json.windowResources.tokens.addedTokens, 1)
+  assert.equal(cExp.json.majorEvents.length, 1)
+})

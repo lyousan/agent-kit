@@ -1041,6 +1041,98 @@ function canonRepoClient(r) {
   return REPO_CANON_MAP.get(t.toLowerCase()) || t;
 }
 
+function normPathClient(p) {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  const s = p.trim().replace(/\\\\/g, '/');
+  const isAbs = s.startsWith('/');
+  const parts = s.split('/');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length && out[out.length - 1] !== '..') out.pop();
+      else if (!isAbs) out.push('..');
+      continue;
+    }
+    out.push(seg);
+  }
+  return ((isAbs ? '/' : '') + out.join('/')) || (isAbs ? '/' : '.');
+}
+
+function parseWorktreeKeyClient(id, roots) {
+  if (typeof id !== 'string') return null;
+  const cut = id.indexOf('::');
+  if (cut < 0) return null;
+  return {
+    repo: canonRepoClient(id.slice(0, cut)),
+    path: roots ? canonWorktreePathClient(id.slice(cut + 2), roots) : normPathClient(id.slice(cut + 2))
+  };
+}
+
+function getKnownWorktreeRootsClient(selectedSet) {
+  const roots = new Set();
+  ((FACTS && FACTS.worktrees) || []).forEach(function(w) {
+    const np = normPathClient(w && w.worktreePath);
+    if (np) roots.add(np);
+  });
+  if (selectedSet) {
+    selectedSet.forEach(function(selId) {
+      const pk = parseWorktreeKeyClient(selId, null);
+      if (pk && pk.path) roots.add(pk.path);
+    });
+  }
+  return Array.from(roots).sort(function(a, b) { return b.length - a.length; });
+}
+
+function canonWorktreePathClient(p, roots) {
+  const np = normPathClient(p);
+  if (!np) return null;
+  const list = roots || getKnownWorktreeRootsClient(null);
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (r === '/' ? np.startsWith('/') : (np === r || np.startsWith(r + '/'))) return r;
+  }
+  return np;
+}
+
+function itemMatchesWorktreeClient(item, scopedWorktrees, selectedSet, mode, wtRoots) {
+  if (mode !== 'worktree' || !item) return false;
+  const roots = wtRoots || getKnownWorktreeRootsClient(selectedSet);
+  const normWt = item.worktree ? canonWorktreePathClient(item.worktree, roots) : null;
+  let itemRepo = item.repo ? canonRepoClient(item.repo) : null;
+  let itemKey = null;
+  if (item.worktreeKey) {
+    const pk = parseWorktreeKeyClient(item.worktreeKey, roots);
+    if (pk && pk.repo && pk.repo !== 'unknown' && !itemRepo) itemRepo = pk.repo;
+    itemKey = pk && pk.path ? (pk.repo + '::' + pk.path) : item.worktreeKey;
+  } else if (normWt && itemRepo) {
+    itemKey = itemRepo + '::' + normWt;
+  }
+  if (itemKey && selectedSet && selectedSet.has(itemKey)) return true;
+  if (itemKey && scopedWorktrees.some(function(w) {
+    return w.id === itemKey || (canonRepoClient(w.repo) + '::' + normPathClient(w.worktreePath)) === itemKey;
+  })) return true;
+  if (!normWt) return false;
+  const matchesTarget = function(tRepo, tPath) {
+    if (!tPath || normPathClient(tPath) !== normWt) return false;
+    const ct = tRepo ? canonRepoClient(tRepo) : '';
+    if (!itemRepo || !ct || ct === 'unknown') return true;
+    return ct === itemRepo;
+  };
+  if (scopedWorktrees.some(function(w) { return matchesTarget(w.repo, w.worktreePath); })) return true;
+  if (selectedSet) {
+    let hit = false;
+    selectedSet.forEach(function(selId) {
+      if (hit) return;
+      const pk = parseWorktreeKeyClient(selId, roots);
+      if (pk && matchesTarget(pk.repo, pk.path)) hit = true;
+    });
+    if (hit) return true;
+  }
+  return false;
+}
+
 function getAvailableProjects() {
   if (!HAS_FACTS) {
     const p = (PAYLOAD.scopeCatalog && PAYLOAD.scopeCatalog.projects) || (PAYLOAD.target && PAYLOAD.target.projects) || [];
@@ -1146,6 +1238,7 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
   const selectedSet = Array.isArray(scopeObj.ids) ? new Set(scopeObj.ids) : null;
   const mode = scopeObj.mode || 'flow';
 
+  const wtRoots = getKnownWorktreeRootsClient(mode === 'worktree' ? selectedSet : null);
   let scopedSessionIds = new Set(base.sessionIds);
   let scopedDeliveries = base.deliveries.slice();
   let scopedFlows = base.flows.slice();
@@ -1179,8 +1272,9 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
       scopedSessionIds = new Set();
       scopedWorktrees.forEach(function(w) { (w.sessionIds || []).forEach(function(sid) { scopedSessionIds.add(sid); }); });
       scopedDeliveries = base.deliveries.filter(function(d) {
-        return (d.worktrees || []).some(function(wt) {
-          return scopedWorktrees.some(function(w) { return w.repo === d.repo && w.worktreePath === wt; });
+        const dWts = Array.isArray(d.worktrees) && d.worktrees.length ? d.worktrees : (d.worktree ? [d.worktree] : []);
+        return dWts.some(function(wt) {
+          return itemMatchesWorktreeClient({ repo: d.repo, worktree: wt }, scopedWorktrees, selectedSet, 'worktree', wtRoots);
         });
       });
       scopedFlows = base.flows.filter(function(f) { return (f.sessionIds || []).some(function(sid) { return scopedSessionIds.has(sid); }); });
@@ -1197,15 +1291,32 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
     }
   }
 
+  const matchProjectWhole = function(item) {
+    if (scopeObj.project === 'all' || selectedSet !== null || !item) return false;
+    const targetProj = canonRepoClient(scopeObj.project);
+    if (item.repo) return canonRepoClient(item.repo) === targetProj;
+    if (item.worktreeKey) {
+      const pk = parseWorktreeKeyClient(item.worktreeKey, wtRoots);
+      if (pk && pk.repo && pk.repo !== 'unknown') return pk.repo === targetProj;
+    }
+    return itemMatchesWorktreeClient(item, scopedWorktrees, null, 'worktree', wtRoots);
+  };
   const scopedSessions = base.sessions.filter(function(s) { return scopedSessionIds.has(s.id); });
   const scopedAllRequests = FACTS.hasRequestLevel
     ? (FACTS.requests || []).filter(function(r) {
         if (selectedSet !== null) {
-          return Boolean(r.sessionId && scopedSessionIds.has(r.sessionId));
+          return Boolean(
+            (r.sessionId && scopedSessionIds.has(r.sessionId)) ||
+            (mode === 'flow' && r.runId && scopedFlows.some(function(f) { return f.id === r.runId; })) ||
+            (mode === 'worktree' && (
+              (r.runId && scopedFlows.some(function(f) { return f.id === r.runId; })) ||
+              itemMatchesWorktreeClient(r, scopedWorktrees, selectedSet, mode, wtRoots)
+            ))
+          );
         }
         if (scopeObj.project !== 'all') {
           if (r.repo) return canonRepoClient(r.repo) === canonRepoClient(scopeObj.project);
-          return Boolean(r.sessionId && scopedSessionIds.has(r.sessionId));
+          return Boolean((r.sessionId && scopedSessionIds.has(r.sessionId)) || matchProjectWhole(r));
         }
         return true;
       })
@@ -1221,14 +1332,17 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
     return (e.sessionId && scopedSessionIds.has(e.sessionId)) ||
       (e.runId && scopedFlows.some(function(f) { return f.id === e.runId; })) ||
       (e.deliveryKey && scopedDeliveries.some(function(d) { return d.key === e.deliveryKey; })) ||
-      (scopeObj.project !== 'all' && selectedSet === null && canonRepoClient(e.repo) === canonRepoClient(scopeObj.project));
+      itemMatchesWorktreeClient(e, scopedWorktrees, selectedSet, mode, wtRoots) ||
+      matchProjectWhole(e);
   });
 
   const scopedMajorEvents = (FACTS.majorEvents || []).filter(function(m) {
     if (selectedSet === null && scopeObj.project === 'all') return true;
     return (m.sessionId && scopedSessionIds.has(m.sessionId)) ||
       (m.runId && scopedFlows.some(function(f) { return f.id === m.runId; })) ||
-      (m.deliveryKey && scopedDeliveries.some(function(d) { return d.key === m.deliveryKey; }));
+      (m.deliveryKey && scopedDeliveries.some(function(d) { return d.key === m.deliveryKey; })) ||
+      itemMatchesWorktreeClient(m, scopedWorktrees, selectedSet, mode, wtRoots) ||
+      matchProjectWhole(m);
   });
 
   const p0Events = scopedMajorEvents.filter(function(m) { return m.severity === 'P0' && m.triggersAlert !== false; }).map(function(m) {
@@ -1688,8 +1802,9 @@ function renderWork(v) {
       return { kind: 'flow', id: f.id, shortLabel: f.shortLabel || f.id, name: f.name || f.id, repo: f.repo || '—', issues: f.linkedIssues || [], prs: f.linkedPrs || [], sessionCount: f.sessionCount || 0, requestCount: f.requestCount || 0, addedTokens: f.addedTokens || 0, proxyMs: f.proxyMs, estimatedCostUsd: f.estimatedCostUsd, status: f.hasMajorRisk ? '高风险' : '已采集', eventCount: v.agentKitEvents.filter(function(e) { return e.runId === f.id; }).length };
     });
   } else if (state.workMode === 'worktree') {
+    const wtRootsView = getKnownWorktreeRootsClient(null);
     items = v.worktrees.map(function(w) {
-      return { kind: 'worktree', id: w.id, shortLabel: w.shortLabel || w.name || w.id, name: w.name || w.id, repo: w.repo || '—', worktreePath: w.worktreePath, issues: w.linkedIssues || [], prs: w.linkedPrs || [], sessionCount: w.sessionCount || 0, requestCount: w.requestCount || 0, addedTokens: w.addedTokens || 0, proxyMs: w.proxyMs, estimatedCostUsd: w.estimatedCostUsd, status: w.hasMajorRisk ? '高风险' : '已采集', eventCount: v.agentKitEvents.filter(function(e) { return e.worktree && e.worktree === w.worktreePath; }).length };
+      return { kind: 'worktree', id: w.id, repo: w.repo || '—', shortLabel: w.shortLabel || w.name || w.id, name: w.name || w.id, worktreePath: w.worktreePath, issues: w.linkedIssues || [], prs: w.linkedPrs || [], sessionCount: w.sessionCount || 0, requestCount: w.requestCount || 0, addedTokens: w.addedTokens || 0, proxyMs: w.proxyMs, estimatedCostUsd: w.estimatedCostUsd, status: w.hasMajorRisk ? '高风险' : '已采集', eventCount: v.agentKitEvents.filter(function(e) { return itemMatchesWorktreeClient(e, [w], null, 'worktree', wtRootsView); }).length };
     });
   } else if (state.workMode === 'session') {
     items = v.sessions.map(function(s) {
@@ -2358,7 +2473,7 @@ function showWorkDetail(idx) {
     return (it.kind === 'flow' && e.runId === it.id) ||
       (it.kind === 'session' && e.sessionId === it.id) ||
       (it.kind === 'pr' && e.deliveryKey === it.id) ||
-      (it.kind === 'worktree' && it.worktreePath && e.worktree === it.worktreePath);
+      (it.kind === 'worktree' && itemMatchesWorktreeClient(e, [{ id: it.id, repo: it.repo === '—' ? null : it.repo, worktreePath: it.worktreePath }], null, 'worktree'));
   });
   const deliveryObj = it.kind === 'pr'
     ? currentView.deliveries.find(function(d) { return d.key === it.id; })

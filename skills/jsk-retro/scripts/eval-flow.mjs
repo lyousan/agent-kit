@@ -2739,13 +2739,17 @@ function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupe
   }
 }
 
-function compactRequestRow(r, tsMs, { canonRepo = v => v, canonDeliveryKey = v => v } = {}) {
+function compactRequestRow(r, tsMs, { canonRepo = v => v, canonDeliveryKey = v => v, canonicalizeWorktreePath = p => p, resolveCanonicalWorktreeKey = () => null } = {}) {
   const rawRepo = r.repo || null
   const repo = rawRepo ? canonRepo(rawRepo) : null
   const rawKey = r.deliveryKey || (rawRepo && r.prNumber ? `${rawRepo}#${r.prNumber}` : null)
+  const rawWt = r.worktree || r.cwd || null
+  const wt = rawWt ? canonicalizeWorktreePath(rawWt) : null
+  const wtKey = wt ? resolveCanonicalWorktreeKey(wt, repo) : null
   return {
     requestId: r.requestId ?? null,
     sessionId: r.sessionId || null,
+    ...(r.runId ? { runId: r.runId } : {}),
     timestampMs: tsMs ?? parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts),
     model: r.model || null,
     role: r.role || r.taskRole || null,
@@ -2759,7 +2763,8 @@ function compactRequestRow(r, tsMs, { canonRepo = v => v, canonDeliveryKey = v =
     deliveryKey: rawKey ? canonDeliveryKey(rawKey) : null,
     effortPhase: typeof r.effortPhase === 'string' ? r.effortPhase.trim().toLowerCase() : null,
     repo,
-    worktree: r.worktree || r.cwd || null
+    worktree: wt,
+    ...(wtKey ? { worktreeKey: wtKey } : {})
   }
 }
 
@@ -2812,9 +2817,11 @@ function buildFactSetForHtml({
   canonicalSelectedIds = effectiveSelectedIds,
   target,
   canonRepo = v => v,
-  canonDeliveryKey = v => v
+  canonDeliveryKey = v => v,
+  canonicalizeWorktreePath = p => p,
+  resolveCanonicalWorktreeKey = () => null
 }) {
-  const repoNorm = { canonRepo, canonDeliveryKey }
+  const repoNorm = { canonRepo, canonDeliveryKey, canonicalizeWorktreePath, resolveCanonicalWorktreeKey }
   const reqIdxByKey = new Map()
   const requests = []
   if (hasRequestLevel) {
@@ -3053,9 +3060,62 @@ export function evaluateFromBundle({
   const catalogWorkspaces = Array.isArray(bundle?.catalog?.workspaces) ? bundle.catalog.workspaces : []
   const targetWorktree = target?.worktree ? resolve(String(target.worktree)) : null
   const worktreeScopeActive = Boolean(targetWorktree && !targetRunId)
-  const worktreeCatalogWs = worktreeScopeActive
-    ? catalogWorkspaces.find(w => w?.path && resolve(w.path) === targetWorktree) || null
-    : null
+  const knownWorktreeRoots = [...new Set([
+    ...catalogWorkspaces.map(w => w?.path).filter(Boolean).map(p => resolve(String(p))),
+    ...(worktreeScopeActive ? [targetWorktree] : [])
+  ])].sort((a, b) => b.length - a.length)
+  const canonicalizeWorktreePath = p => {
+    if (!p) return null
+    const rp = resolve(String(p))
+    for (const root of knownWorktreeRoots) {
+      if (root === '/' ? rp.startsWith('/') : (rp === root || rp.startsWith(root + '/'))) return root
+    }
+    return rp
+  }
+  const findCatalogWorkspaceForPath = p => {
+    if (!p) return null
+    const rp = resolve(String(p))
+    let best = null
+    let bestLen = -1
+    for (const ws of catalogWorkspaces) {
+      if (!ws?.path) continue
+      const wp = resolve(String(ws.path))
+      const matches = wp === '/' ? rp.startsWith('/') : (rp === wp || rp.startsWith(wp + '/'))
+      if (matches && wp.length > bestLen) {
+        best = ws
+        bestLen = wp.length
+      }
+    }
+    return best
+  }
+  const resolveWorktreeRepo = (wtPath, explicitRepo = null) => {
+    if (explicitRepo && String(explicitRepo).trim() && String(explicitRepo).trim().toLowerCase() !== 'unknown') {
+      return canonRepo(explicitRepo)
+    }
+    const ws = findCatalogWorkspaceForPath(wtPath)
+    if (ws) {
+      const proj = catalogProjects.find(p => p.id === ws.projectId)
+      if (proj?.repo || proj?.name || proj?.id) return canonRepo(proj.repo || proj.name || proj.id)
+    }
+    return null
+  }
+  const resolveCanonicalWorktreeKey = (wtPath, explicitRepo = null) => {
+    if (!wtPath) return null
+    const canonWt = canonicalizeWorktreePath(wtPath)
+    const repo = resolveWorktreeRepo(canonWt, explicitRepo)
+    return repo ? `${repo}::${canonWt}` : null
+  }
+  const parseWorktreeKey = id => {
+    if (typeof id !== 'string') return null
+    const cut = id.indexOf('::')
+    if (cut < 0) return null
+    const rawRepo = id.slice(0, cut)
+    return {
+      repo: canonRepo(rawRepo) || rawRepo,
+      path: canonicalizeWorktreePath(id.slice(cut + 2))
+    }
+  }
+  const worktreeCatalogWs = worktreeScopeActive ? findCatalogWorkspaceForPath(targetWorktree) : null
   const rawTargetProjects = Array.isArray(target?.projects) ? target.projects.filter(Boolean).map(String) : []
   const hasAllProjectFlag = target?.projectScopeAll === true || target?.project === 'all' || rawTargetProjects.includes('all')
   const requestedProjectSpecs = rawTargetProjects.length > 0
@@ -3749,11 +3809,11 @@ export function evaluateFromBundle({
     const reqRepo = windowAllRequests.find(r => r.sessionId === sid && r.repo)?.repo
     if (reqRepo) return canonRepo(reqRepo)
     const cwd = item?.cwd
-    if (cwd && Array.isArray(bundle?.catalog?.workspaces)) {
-      const ws = bundle.catalog.workspaces.find(w => w.path && resolve(w.path) === resolve(cwd))
+    if (cwd) {
+      const ws = findCatalogWorkspaceForPath(cwd)
       if (ws) {
-        const proj = (bundle.catalog.projects || []).find(p => p.id === ws.projectId)
-        if (proj?.repo || proj?.name) return canonRepo(proj.repo || proj.name)
+        const proj = catalogProjects.find(p => p.id === ws.projectId)
+        if (proj?.repo || proj?.name || proj?.id) return canonRepo(proj.repo || proj.name || proj.id)
       }
     }
     return canonRepo(target?.project || 'unknown')
@@ -3793,11 +3853,18 @@ export function evaluateFromBundle({
   const rawAgentKitEvents = buildSharedAgentKitEvents(rawCombinedEvents, {
     sessionKeyToId,
     defaultRepo: defaultEventRepo
-  }).map(ev => ({
-    ...ev,
-    repo: ev.repo ? canonRepo(ev.repo) : null,
-    deliveryKey: ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : null
-  }))
+  }).map(ev => {
+    const repo = ev.repo ? canonRepo(ev.repo) : null
+    const wt = ev.worktree ? canonicalizeWorktreePath(ev.worktree) : null
+    const wtKey = wt ? resolveCanonicalWorktreeKey(wt, repo) : null
+    return {
+      ...ev,
+      repo,
+      deliveryKey: ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : null,
+      ...(wt ? { worktree: wt } : {}),
+      ...(wtKey ? { worktreeKey: wtKey } : {})
+    }
+  })
 
   // --- 5. Assemble deliveries (canonicalRepo#prNumber ONLY; never merge across repos by SHA!) ---
   const deliveryMap = new Map()
@@ -4143,7 +4210,8 @@ export function evaluateFromBundle({
       const runId = boundRunBySessionId.get(sid)
       if (runId && !d.runIds.includes(runId)) d.runIds.push(runId)
       const sItem = sessById.get(sid)
-      if (sItem?.cwd && !d.worktrees.includes(sItem.cwd)) d.worktrees.push(sItem.cwd)
+      const sWt = sItem?.cwd ? canonicalizeWorktreePath(sItem.cwd) : null
+      if (sWt && !d.worktrees.some(w => canonicalizeWorktreePath(w) === sWt)) d.worktrees.push(sWt)
     }
   }
 
@@ -4204,15 +4272,17 @@ export function evaluateFromBundle({
   const worktreeCatalogMap = new Map()
   const ensureWorktreeItem = (repo, wtPath) => {
     if (!wtPath) return null
-    const key = `${repo || 'unknown'}::${wtPath}`
+    const canonWt = canonicalizeWorktreePath(wtPath)
+    const resolvedRepo = resolveWorktreeRepo(canonWt, repo) || 'unknown'
+    const key = `${resolvedRepo}::${canonWt}`
     let item = worktreeCatalogMap.get(key)
     if (!item) {
       item = {
         id: key,
-        shortLabel: `${repo || 'unknown'}::${basename(wtPath)}`,
-        name: basename(wtPath),
-        repo: repo || null,
-        worktreePath: wtPath,
+        shortLabel: `${resolvedRepo}::${basename(canonWt)}`,
+        name: basename(canonWt),
+        repo: resolvedRepo === 'unknown' ? null : resolvedRepo,
+        worktreePath: canonWt,
         kind: 'worktree',
         linkedIssues: new Set(),
         linkedPrs: new Set(),
@@ -4265,6 +4335,28 @@ export function evaluateFromBundle({
       }
     }
   }
+  const sessionlessReqByWtKey = new Map()
+  const sessionlessReqByWtPath = new Map()
+  for (const req of allUniqueRequests) {
+    if (req.sessionId) continue
+    const rawWt = req.worktree || req.cwd
+    if (!rawWt) continue
+    const canonWt = canonicalizeWorktreePath(rawWt)
+    const wtRepo = resolveWorktreeRepo(canonWt, req.repo) ||
+      (target?.project && target.project !== 'all' ? canonRepo(target.project) : null)
+    const wi = ensureWorktreeItem(wtRepo, canonWt)
+    const inWin = (winStartMs === null && winEndMs === null) ? true : isInTimeWindow(req.timestampMs, winStartMs, winEndMs)
+    if (inWin && wi) {
+      let arr = sessionlessReqByWtKey.get(wi.id)
+      if (!arr) sessionlessReqByWtKey.set(wi.id, arr = [])
+      arr.push(req)
+      if (!wi.repo) {
+        let pArr = sessionlessReqByWtPath.get(canonWt)
+        if (!pArr) sessionlessReqByWtPath.set(canonWt, pArr = [])
+        pArr.push(req)
+      }
+    }
+  }
 
   const reqsBySessionId = new Map()
   for (const req of windowAllRequests) {
@@ -4307,7 +4399,22 @@ export function evaluateFromBundle({
     }
   })
   const scopeWorktrees = [...worktreeCatalogMap.values()].map(wi => {
-    const sum = summarizeSessionSet(wi.sessionIds)
+    const reqs = []
+    for (const sid of wi.sessionIds) for (const r of reqsBySessionId.get(sid) || []) reqs.push(r)
+    for (const r of sessionlessReqByWtKey.get(wi.id) || []) reqs.push(r)
+    if (!wi.repo) for (const r of sessionlessReqByWtPath.get(wi.worktreePath) || []) if (!reqs.includes(r)) reqs.push(r)
+    const tok = summarizeRequestList(reqs, { sessRoleById })
+    const ph = hasRequestLevel ? computeProxyHours(allUniqueRequests.filter(r => (r.sessionId && wi.sessionIds.has(r.sessionId)) || (!r.sessionId && (r.worktree || r.cwd) && canonicalizeWorktreePath(r.worktree || r.cwd) === wi.worktreePath && (!r.repo || !wi.repo || canonRepo(r.repo) === wi.repo))), { startMs: winStartMs, endMs: winEndMs, gapMs: effectiveGap }) : null
+    const sum = {
+      sessionCount: wi.sessionIds.size,
+      requestCount: tok.requestCount,
+      addedTokens: tok.addedTokens,
+      cacheReadTokens: tok.cacheReadTokens,
+      estimatedCostUsd: tok.estimatedCostUsd,
+      costStatus: tok.costStatus,
+      costCoveragePct: tok.costCoveragePct,
+      proxyMs: ph ? ph.totalMs : null
+    }
     return {
       id: wi.id,
       shortLabel: wi.shortLabel,
@@ -4386,10 +4493,19 @@ export function evaluateFromBundle({
       const resolvedIds = []
       for (const sel of effectiveSelectedIds) {
         if (sel.includes('::')) {
-          resolvedIds.push(sel)
+          const cut = sel.indexOf('::')
+          const selRepo = sel.slice(0, cut)
+          const selWt = sel.slice(cut + 2)
+          resolvedIds.push(`${canonRepo(selRepo) || selRepo}::${canonicalizeWorktreePath(selWt)}`)
           continue
         }
-        const matches = scopeWorktrees.filter(w => resolve(w.worktreePath) === resolve(sel) || w.worktreePath === sel || basename(w.worktreePath) === sel).map(w => w.id)
+        const canonSel = canonicalizeWorktreePath(sel)
+        const matches = scopeWorktrees.filter(w =>
+          canonicalizeWorktreePath(w.worktreePath) === canonSel ||
+          resolve(w.worktreePath) === resolve(sel) ||
+          w.worktreePath === sel ||
+          basename(w.worktreePath) === sel
+        ).map(w => w.id)
         if (matches.length > 1) {
           throw new Error(`Worktree 选择项 "${sel}" 存在重名，请使用完整主键: ${matches.join(', ')}`)
         }
@@ -4402,7 +4518,7 @@ export function evaluateFromBundle({
   } else if (targetRunId) {
     selectedSet = new Set([targetRunId])
   } else if (worktreeScopeActive && effectiveScopeKind === 'worktree') {
-    const matched = scopeWorktrees.filter(w => resolve(w.worktreePath) === targetWorktree)
+    const matched = scopeWorktrees.filter(w => canonicalizeWorktreePath(w.worktreePath) === targetWorktree)
     const wtRepo = worktreeCatalogWs
       ? (() => {
         const proj = catalogProjects.find(p => p.id === worktreeCatalogWs.projectId)
@@ -4431,7 +4547,37 @@ export function evaluateFromBundle({
   let scopedSessionIds = new Set(allSessionIds)
   let scopedDeliveries = allDeliveries
   let scopedUnits = allUnits
+  let matchedWorktrees = []
   let excludedFromSelection = { unboundSessions: 0, conflictSessions: 0 }
+
+  const matchesWorktreeSelection = ({ repo = null, worktree = null, worktreeKey = null } = {}, targetSet = selectedSet, wts = matchedWorktrees) => {
+    if (!targetSet || effectiveScopeKind !== 'worktree') return false
+    const canonWt = worktree ? canonicalizeWorktreePath(worktree) : null
+    let cRepo = repo ? canonRepo(repo) : null
+    let effKey = null
+    if (worktreeKey) {
+      const pk = parseWorktreeKey(worktreeKey)
+      if (pk && pk.repo && pk.repo !== 'unknown' && !cRepo) cRepo = pk.repo
+      effKey = pk && pk.path ? `${pk.repo}::${pk.path}` : worktreeKey
+    } else if (canonWt) {
+      effKey = resolveCanonicalWorktreeKey(canonWt, cRepo)
+    }
+    if (effKey && targetSet.has(effKey)) return true
+    if (effKey && wts.some(w => w.id === effKey)) return true
+    if (!canonWt) return false
+    const matchesTarget = (tRepo, tPath) => {
+      if (!tPath || canonicalizeWorktreePath(tPath) !== canonWt) return false
+      const ct = tRepo ? canonRepo(tRepo) : null
+      if (!cRepo || !ct || ct === 'unknown') return true
+      return ct === cRepo
+    }
+    if (wts.some(w => matchesTarget(w.repo, w.worktreePath))) return true
+    for (const selId of targetSet) {
+      const pk = parseWorktreeKey(selId)
+      if (pk && matchesTarget(pk.repo, pk.path)) return true
+    }
+    return false
+  }
 
   if (selectedSet !== null && !(worktreeScopeActive && !explicitSelection && !hasCompetingWorktreeScope)) {
     if (isEmptyExplicitSelection) {
@@ -4458,11 +4604,14 @@ export function evaluateFromBundle({
       scopedDeliveries = allDeliveries.filter(d => d.sessionIds.some(sid => scopedSessionIds.has(sid)))
       scopedUnits = allUnits.filter(u => u.sessionIds?.some(sid => scopedSessionIds.has(sid)))
     } else if (effectiveScopeKind === 'worktree') {
-      const matchedWts = scopeWorktrees.filter(w => selectedSet.has(w.id))
-      scopedSessionIds = new Set(matchedWts.flatMap(w => w.sessionIds))
-      scopedDeliveries = allDeliveries.filter(d => d.worktrees.some(wt => matchedWts.some(w => w.repo === d.repo && resolve(w.worktreePath) === resolve(wt))))
+      matchedWorktrees = scopeWorktrees.filter(w => selectedSet.has(w.id))
+      scopedSessionIds = new Set(matchedWorktrees.flatMap(w => w.sessionIds))
+      scopedDeliveries = allDeliveries.filter(d => {
+        const dWts = Array.isArray(d.worktrees) && d.worktrees.length ? d.worktrees : (d.worktree ? [d.worktree] : [])
+        return dWts.some(wt => matchesWorktreeSelection({ repo: d.repo, worktree: wt }))
+      })
       scopedUnits = allUnits.filter(u =>
-        u.workspacePaths?.some(wt => matchedWts.some(w => resolve(w.worktreePath) === resolve(wt))) ||
+        u.workspacePaths?.some(wt => matchesWorktreeSelection({ worktree: wt })) ||
         u.sessionIds?.some(sid => scopedSessionIds.has(sid))
       )
     } else if (effectiveScopeKind === 'pr') {
@@ -4471,6 +4620,14 @@ export function evaluateFromBundle({
       const runIds = new Set(scopedDeliveries.flatMap(d => d.runIds))
       scopedUnits = allUnits.filter(u => runIds.has(u.id) || u.sessionIds?.some(sid => scopedSessionIds.has(sid)))
     }
+  }
+  const scopedRunIds = new Set(
+    selectedSet === null
+      ? allUnits.filter(u => u.kind === 'run').map(u => u.id)
+      : scopedUnits.filter(u => u.kind === 'run').map(u => u.id)
+  )
+  if (effectiveScopeKind === 'flow' && selectedSet !== null) {
+    for (const rid of selectedSet) scopedRunIds.add(rid)
   }
 
   // Attribution summary over all sessions in the snapshot
@@ -4486,7 +4643,14 @@ export function evaluateFromBundle({
   const scopedAllRequests = hasRequestLevel
     ? (selectedSet === null
       ? allUniqueRequests
-      : allUniqueRequests.filter(r => r.sessionId && scopedSessionIds.has(r.sessionId)))
+      : allUniqueRequests.filter(r =>
+        (r.sessionId && scopedSessionIds.has(r.sessionId)) ||
+        (effectiveScopeKind === 'flow' && r.runId && scopedRunIds.has(r.runId)) ||
+        (effectiveScopeKind === 'worktree' && (
+          (r.runId && scopedRunIds.has(r.runId)) ||
+          matchesWorktreeSelection({ repo: r.repo, worktree: r.worktree || r.cwd })
+        ))
+      ))
     : []
   const scopedWindowRequests = hasRequestLevel
     ? scopedAllRequests.filter(r => (winStartMs === null && winEndMs === null) ? true : isInTimeWindow(r.timestampMs, winStartMs, winEndMs))
@@ -4518,11 +4682,14 @@ export function evaluateFromBundle({
     ? agentKitEvents
     : agentKitEvents.filter(e =>
       (e.sessionId && scopedSessionIds.has(e.sessionId)) ||
-      (e.runId && selectedSet.has(e.runId)) ||
-      (e.deliveryKey && scopedDeliveries.some(d => d.key === e.deliveryKey))
+      (e.runId && (scopedRunIds.has(e.runId) || selectedSet.has(e.runId))) ||
+      (e.deliveryKey && scopedDeliveries.some(d => d.key === e.deliveryKey)) ||
+      matchesWorktreeSelection({ repo: e.repo, worktree: e.worktree, worktreeKey: e.worktreeKey })
     )
+  const scopedEventIds = new Set(scopedAgentKitEvents.map(e => e.eventId))
   const scopedMergeGateRecords = mergeGateRecords.filter(r =>
     selectedSet === null ||
+    (r.eventId && scopedEventIds.has(r.eventId)) ||
     (r.deliveryKey && scopedDeliveries.some(d => d.key === r.deliveryKey)) ||
     (r.sessionKey && scopedSessionIds.has(sessionKeyToId.get(r.sessionKey)))
   )
@@ -4532,22 +4699,34 @@ export function evaluateFromBundle({
     const add = item => {
       if (!item) return
       const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
+      const wt = item.worktree ? canonicalizeWorktreePath(item.worktree) : null
+      const repo = item.repo ? canonRepo(item.repo) : null
+      const wtKey = item.worktreeKey || (wt ? resolveCanonicalWorktreeKey(wt, repo) : null)
       const normalized = {
         eventId: key,
         ...item,
+        ...(repo ? { repo } : {}),
+        ...(wt ? { worktree: wt } : {}),
+        ...(wtKey ? { worktreeKey: wtKey } : {}),
         ...(item.deliveryKey ? { deliveryKey: canonDeliveryKey(item.deliveryKey) } : {})
       }
       const prev = map.get(key)
       if (!prev) {
         map.set(key, normalized)
-      } else if (prev.triggersAlert === true && normalized.triggersAlert === false) {
+      } else {
+        const downgrade = prev.triggersAlert === true && normalized.triggersAlert === false
         // Never allow a duplicate record to promote a non-alerting/pre-window/undated event to alerting;
         // if the duplicate proves non-alerting time attribution, downgrade cleanly.
         map.set(key, {
           ...prev,
-          triggersAlert: false,
-          windowRelation: normalized.windowRelation || prev.windowRelation,
-          ...(normalized.timestampMissing ? { timestampMissing: true } : {})
+          ...(prev.repo || normalized.repo ? { repo: prev.repo || normalized.repo } : {}),
+          ...(prev.worktree || normalized.worktree ? { worktree: prev.worktree || normalized.worktree } : {}),
+          ...(prev.worktreeKey || normalized.worktreeKey ? { worktreeKey: prev.worktreeKey || normalized.worktreeKey } : {}),
+          ...(downgrade ? {
+            triggersAlert: false,
+            windowRelation: normalized.windowRelation || prev.windowRelation,
+            ...(normalized.timestampMissing ? { timestampMissing: true } : {})
+          } : {})
         })
       }
     }
@@ -4559,9 +4738,12 @@ export function evaluateFromBundle({
           severity: e.severity === 'P0' ? 'P0' : 'P1',
           kind: e.kind,
           source: 'event',
+          repo: e.repo || null,
           deliveryKey: e.deliveryKey,
           runId: e.runId,
           sessionId: e.sessionId,
+          worktree: e.worktree || null,
+          worktreeKey: e.worktreeKey || null,
           detail: e.detail || e.outcome || e.kind,
           verdict: e.verdict,
           bucket: e.bucket,
@@ -4573,6 +4755,7 @@ export function evaluateFromBundle({
       }
     }
     for (const d of delivList) {
+      const dWt = d.worktree || d.worktrees?.[0] || null
       for (const issue of d.chain?.issues || []) {
         const k = String(issue?.kind || '').toLowerCase()
         if (MAJOR_RISK_KINDS.has(k) || issue?.severity === 'P0' || issue?.major === true) {
@@ -4587,9 +4770,11 @@ export function evaluateFromBundle({
             severity: issue.severity || (k === 'wrong_env' ? 'P0' : 'P1'),
             kind: k || 'chain_risk',
             source: 'delivery_chain',
+            repo: d.repo || null,
             deliveryKey: d.key,
             runId: issue.runId || d.runIds[0] || null,
             sessionId: issue.sessionId || null,
+            worktree: issue.worktree || dWt,
             detail: issue.detail || issue.summary || k,
             refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || []),
             windowRelation,
@@ -4602,8 +4787,11 @@ export function evaluateFromBundle({
     for (const me of [...(Array.isArray(bundle?.majorEvents) ? bundle.majorEvents : []), ...(mergedAnnotations.majorEvents || [])]) {
       if (!me || typeof me !== 'object') continue
       const meKey = me.deliveryKey ? canonDeliveryKey(me.deliveryKey) : null
+      const meRepo = me.repo ? canonRepo(me.repo) : null
+      const meWt = me.worktree ? canonicalizeWorktreePath(me.worktree) : null
+      const meWtKey = meWt ? resolveCanonicalWorktreeKey(meWt, meRepo) : null
       if (projectScopeActive) {
-        const direct = classifyProjectSignal({ projectId: me.projectId, repo: me.repo, deliveryKey: meKey, worktree: me.worktree })
+        const direct = classifyProjectSignal({ projectId: me.projectId, repo: meRepo, deliveryKey: meKey, worktree: me.worktree })
         let pv = direct
         if (pv === 'unknown' && me.runId && rawRunVerdictById.has(me.runId)) pv = rawRunVerdictById.get(me.runId)
         if (pv === 'unknown' && me.sessionId && rawSessionVerdictsById.has(me.sessionId)) pv = mergeVerdictSet(rawSessionVerdictsById.get(me.sessionId))
@@ -4618,8 +4806,9 @@ export function evaluateFromBundle({
       }
       if (filterSet !== null) {
         const matches = (meKey && delivList.some(d => d.key === meKey)) ||
-          (me.runId && filterSet.has(me.runId)) ||
-          (me.sessionId && scopedSessionIds.has(me.sessionId))
+          (me.runId && (scopedRunIds.has(me.runId) || filterSet.has(me.runId))) ||
+          (me.sessionId && scopedSessionIds.has(me.sessionId)) ||
+          matchesWorktreeSelection({ repo: meRepo, worktree: meWt, worktreeKey: meWtKey }, filterSet)
         if (!matches) continue
       }
       const linkedToWindow = Boolean(meKey && inWindowDeliveryKeys.has(meKey))
@@ -4632,9 +4821,12 @@ export function evaluateFromBundle({
         severity: me.severity || 'P0',
         kind: me.kind || 'major_event',
         source: 'major_event',
+        repo: meRepo || null,
         deliveryKey: meKey || null,
         runId: me.runId || null,
         sessionId: me.sessionId || null,
+        worktree: meWt || null,
+        worktreeKey: meWtKey || null,
         detail: me.detail || me.summary || me.kind || 'major event',
         refs: Array.isArray(me.refs) ? me.refs : [],
         windowRelation: rel.windowRelation,
@@ -4643,6 +4835,10 @@ export function evaluateFromBundle({
       })
     }
     for (const u of unitList) {
+      const uRepo = u.kind === 'session'
+        ? resolveSessionRepo(u.sessionId)
+        : canonRepo(runsIndex.get(u.id)?.repo || (u.sessionIds?.length ? resolveSessionRepo(u.sessionIds[0]) : null) || null)
+      const uWt = u.workspacePaths?.[0] || null
       for (const a of u.anomalies || []) {
         if (a.severity === 'P0') {
           const uTsRaw = a.ts ?? u.endedAt ?? u.startedAt ?? null
@@ -4654,9 +4850,11 @@ export function evaluateFromBundle({
             severity: 'P0',
             kind: a.code,
             source: 'diagnostic_unit',
+            repo: uRepo || null,
             deliveryKey: null,
             runId: u.kind === 'run' ? u.id : null,
             sessionId: u.kind === 'session' ? u.sessionId : null,
+            worktree: uWt,
             detail: a.detail,
             refs: a.evidence || [],
             windowRelation: rel.windowRelation,
@@ -5157,7 +5355,9 @@ export function evaluateFromBundle({
         canonicalSelectedIds,
         target,
         canonRepo,
-        canonDeliveryKey
+        canonDeliveryKey,
+        canonicalizeWorktreePath,
+        resolveCanonicalWorktreeKey
       })
     } : {})
   }

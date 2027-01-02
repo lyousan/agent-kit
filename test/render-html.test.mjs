@@ -867,3 +867,134 @@ test('R10/R11/R13 HTML drill-down: canonical initialSelection, repo_lock vs runt
   assert.match(ph.elements.get('content').innerHTML, /<b>1 \/ 0<\/b>/)
   assert.match(ph.elements.get('content').innerHTML, /ef01/)
 })
+
+test('R9-r3 HTML parity: subdir cwd, detached delivery, path-only P0 majorEvents/events, sessionless requests, cancel & reset', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r9r3-html-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const waPath = join(dir, 'wt-alpha')
+  const wbPath = join(dir, 'wt-beta')
+  const waSrc = join(waPath, 'src')
+  const wbSrc = join(wbPath, 'src')
+  const snap = '2027-01-01T00:00:00Z'
+
+  const runHtmlCase = ({ sessions, requests, deliveries = [], events = [], majorEvents = [], extraArgs }) => {
+    const bundleFile = join(dir, `b-${Math.random().toString(36).slice(2)}.json`)
+    writeFileSync(bundleFile, JSON.stringify({
+      catalog: {
+        projects: [
+          { id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir },
+          { id: 'p2', name: 'beta', repo: 'org/beta', path: dir }
+        ],
+        workspaces: [
+          { id: 'wa', projectId: 'p1', path: waPath },
+          { id: 'wb', projectId: 'p2', path: wbPath }
+        ]
+      },
+      runs: { runs: [] },
+      sessions: { items: sessions, linkCoverage: { orcaSourceStatus: 'available' } },
+      requests,
+      deliveries,
+      events,
+      majorEvents,
+      runRetros: {}
+    }))
+    const res = spawnSync(process.execPath, [
+      evalScript, ...extraArgs, '--bundle', bundleFile, '--snapshot-at', snap,
+      '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--no-ledger', '--html', '--json'
+    ], { encoding: 'utf8' })
+    const json = JSON.parse(res.stdout)
+    const html = readFileSync(json.paths.html, 'utf8')
+    return { status: res.status, json, html, h: createDomHarness(html) }
+  }
+
+  const baseSessions = (cwdA = waPath) => [
+    { sessionId: 'sa', repo: 'org/alpha', cwd: cwdA, endedAt: '2026-12-31T21:00:00Z' },
+    { sessionId: 'sb', repo: 'org/beta', cwd: wbPath, endedAt: '2026-12-31T21:00:00Z' }
+  ]
+  const baseRequests = (cwdA = waPath) => [
+    { requestId: 'ra', sessionId: 'sa', repo: 'org/alpha', cwd: cwdA, timestampMs: 1798750800000, inputTokens: 1, outputTokens: 0 },
+    { requestId: 'rb', sessionId: 'sb', repo: 'org/beta', cwd: wbPath, timestampMs: 1798750800000, inputTokens: 1000, outputTokens: 0 }
+  ]
+
+  // No-delivery subdir cwd = wa/src -> HTML keeps 1 token & 1 session on initial open, cancel, and reset
+  const sub = runHtmlCase({ sessions: baseSessions(waSrc), requests: baseRequests(waSrc), extraArgs: ['--worktree', waPath] })
+  assert.equal(sub.status, 0)
+  assert.match(sub.h.elements.get('content').innerHTML, /<small>Flow \/ 会话<\/small><strong>0 \/ 1<\/strong>/)
+  assert.match(sub.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1<\/strong>/)
+  sub.h.clickAction('openScope')
+  sub.h.clickAction('draftClear')
+  assert.equal(sub.h.elements.get('draftApplyBtn').disabled, true)
+  sub.h.clickAction('closeModal')
+  assert.match(sub.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1<\/strong>/)
+  sub.h.clickAction('resetScope')
+  assert.match(sub.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1<\/strong>/)
+
+  // Path-only P0 majorEvent on wa (and wa/src) -> ALERT on initial open, cancel, and reset; wb -> HEALTHY
+  for (const wt of [waPath, waSrc]) {
+    const p0 = runHtmlCase({
+      sessions: baseSessions(),
+      requests: baseRequests(),
+      majorEvents: [{ eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: wt }],
+      extraArgs: ['--worktree', waPath]
+    })
+    assert.equal(p0.status, 2)
+    assert.match(p0.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+    p0.h.clickAction('openScope')
+    p0.h.clickAction('closeModal')
+    assert.match(p0.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+    p0.h.clickAction('resetScope')
+    assert.match(p0.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+  }
+
+  const other = runHtmlCase({
+    sessions: baseSessions(),
+    requests: baseRequests(),
+    majorEvents: [{ eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: wbPath }],
+    extraArgs: ['--worktree', waPath]
+  })
+  assert.equal(other.status, 0)
+  assert.match(other.h.elements.get('content').innerHTML, /HEALTHY \(exit 0\)/)
+
+  // Explicit --projects all + --scope-kind worktree --select wa -> HTML initial = ALERT & 1 token; resetScope -> 1001 tokens
+  const allSel = runHtmlCase({
+    sessions: baseSessions(waSrc),
+    requests: baseRequests(waSrc),
+    majorEvents: [{ eventId: 'e', kind: 'wrong_env', severity: 'P0', ts: '2026-12-31T21:00:00Z', worktree: waSrc }],
+    events: [{ eventId: 'ev_w', ts: '2026-12-31T20:30:00Z', kind: 'bind', skillHash: 'abcd', skillVersionSource: 'repo_lock', worktree: waSrc }],
+    extraArgs: ['--projects', 'all', '--scope-kind', 'worktree', '--select', waPath]
+  })
+  assert.equal(allSel.status, 2)
+  assert.match(allSel.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+  assert.match(allSel.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1<\/strong>/)
+  // Work tab counts canonicalized subdir event onto wa
+  allSel.h.clickAction('tab', 1)
+  allSel.h.clickAction('workMode', 'worktree')
+  assert.match(allSel.h.elements.get('content').innerHTML, /org\/alpha::wt-alpha[\s\S]*<td>1<\/td>/)
+  // AgentKit tab retains repo_lock evidence from path-only event
+  allSel.h.clickAction('tab', 3)
+  assert.match(allSel.h.elements.get('content').innerHTML, /abcd/)
+  // Reset restores full snapshot (1001 tokens exact in Cost/Money tab, 1.0k compact in Overview)
+  allSel.h.clickAction('tab', 0)
+  allSel.h.clickAction('resetScope')
+  assert.match(allSel.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1\.0k<\/strong>/)
+  assert.match(allSel.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+  allSel.h.clickAction('tab', 2)
+  allSel.h.clickAction('costMode', 'money')
+  assert.match(allSel.h.elements.get('content').innerHTML, /<small>新增 token（不含缓存读）<\/small><b>1,001<\/b>/)
+  allSel.h.clickAction('tab', 0)
+  // Project dropdown switch to org/alpha retains path-only P0 on wa/src
+  allSel.h.changeEl('projectSelect', 'org/alpha')
+  assert.match(allSel.h.elements.get('content').innerHTML, /ALERT \(exit 2\)/)
+
+  // Sessionless path-only request (cwd = wa/src) renders 1 token in HTML under --worktree wa
+  const sessless = runHtmlCase({
+    sessions: [],
+    requests: [
+      { requestId: 'r_wa', sessionId: null, repo: 'org/alpha', cwd: waSrc, timestampMs: 1798750800000, inputTokens: 1, outputTokens: 0 },
+      { requestId: 'r_wb', sessionId: null, repo: 'org/beta', cwd: wbSrc, timestampMs: 1798750800000, inputTokens: 1000, outputTokens: 0 }
+    ],
+    extraArgs: ['--worktree', waPath]
+  })
+  assert.equal(sessless.status, 0)
+  assert.match(sessless.h.elements.get('content').innerHTML, /<small>新增 token<\/small><strong>1<\/strong>/)
+})
