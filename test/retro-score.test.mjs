@@ -609,4 +609,39 @@ test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping r
   assert.equal(legacy.rawMetrics.excludedErrorLoopCount, 0)
   assert.equal(legacy.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 24)
   assert.equal(legacy.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+
+  // 6. W2 R1 #4a: 5 loops (4 err + 1 rework) with topIssues capped at 3 errors & no loops array -> proven lower bound 1 (P1, NOT false P0 5-3=2)
+  const fallback5 = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 5,
+      topIssues: [
+        { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: '3x' },
+        { nodeId: 'e1', loopId: 'loop_err_1', kind: 'error', label: '3x' },
+        { nodeId: 'e2', loopId: 'loop_err_2', kind: 'error', label: '3x' }
+      ]
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }]
+  }))
+  assert.equal(fallback5.rawMetrics.loopCount, 1)
+  assert.equal(fallback5.rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(fallback5.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 12)
+  assert.equal(fallback5.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+
+  // 7. W2 R1 #4b: truncated eventGraph.loops returning only 3 error loops + ping_pong_loop finding -> proven lower bound 1 (NOT 0)
+  const truncatedLoops = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 5,
+      coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: true },
+      loops: [
+        { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_2', kind: 'internal_error_streak', rounds: 3 }
+      ]
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }]
+  }))
+  assert.equal(truncatedLoops.rawMetrics.loopCount, 1)
+  assert.equal(truncatedLoops.rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(truncatedLoops.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 12)
+  assert.equal(truncatedLoops.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
 })

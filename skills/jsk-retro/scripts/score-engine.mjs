@@ -185,6 +185,7 @@ function isErrorStreakLoop(loop) {
 export function resolveReworkLoopCounts(eg, findings = []) {
   const pingPongHit = hasFinding(findings, 'ping_pong_loop')
   if (Array.isArray(eg?.loops)) {
+    const isTruncated = Boolean(eg.truncated || eg.coverage?.truncated)
     const reworkKeys = new Set()
     const errorKeys = new Set()
     eg.loops.forEach((loop, idx) => {
@@ -198,7 +199,7 @@ export function resolveReworkLoopCounts(eg, findings = []) {
     })
     const reworkLoopCount = reworkKeys.size > 0
       ? reworkKeys.size
-      : (errorKeys.size === 0 && pingPongHit ? 1 : 0)
+      : ((errorKeys.size === 0 || isTruncated) && pingPongHit ? 1 : 0)
     return { reworkLoopCount, excludedErrorLoopCount: errorKeys.size }
   }
 
@@ -222,8 +223,9 @@ export function resolveReworkLoopCounts(eg, findings = []) {
         return { reworkLoopCount: 0, excludedErrorLoopCount: rawLoopCount }
       }
       const excluded = Math.min(rawLoopCount, errorIds.size)
+      // Use proven lower bound only: never assume truncated/unseen remaining loops are rework loops
       return {
-        reworkLoopCount: Math.max(reworkIds.size, rawLoopCount - excluded),
+        reworkLoopCount: Math.max(reworkIds.size, pingPongHit ? 1 : 0),
         excludedErrorLoopCount: excluded
       }
     }

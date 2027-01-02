@@ -1299,13 +1299,16 @@ test('v1.1 Gain 2b: deduplicates child worker session:* runs and nested parentSe
   assert.ok(!data.anomalies.some(a => a.code === 'high_spend_low_yield'))
 })
 
-test('v1.1 Gain 1 & 2 live enrichment: fetches run detail for truncated topIssues loops and hidden dispatches in scope & --run modes', t => {
+test('v1.1 Gain 1 & 2 live enrichment: strictly verifies --detail full --include-event-graph, distinguishes full vs fallback/truncated loops, and dedupes hidden dispatches', t => {
   const { root, outDir } = makeFixtureRepo(t)
   const now = Date.now()
+  const runCallsLog = join(outDir, 'v11-run-calls.jsonl')
   const fakeBin = join(outDir, 'fake-insighter-v11.mjs')
   writeFileSync(fakeBin, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
 const args = process.argv.slice(2)
 const now = ${now}
+const mode = process.env.V11_ENRICH_MODE || 'full_2rw'
 if (args[0] === 'catalog') {
   console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
   process.exit(0)
@@ -1325,15 +1328,45 @@ if (args[0] === 'sessions') {
   process.exit(0)
 }
 if (args[0] === 'run' && args[1] === 'run_live_v11') {
+  appendFileSync(${JSON.stringify(runCallsLog)}, JSON.stringify(args) + '\\n')
+  if (mode === 'fail') {
+    console.error('run detail unavailable')
+    process.exit(1)
+  }
+  const hasFull = args.includes('--detail') && args[args.indexOf('--detail') + 1] === 'full'
+  const hasEg = args.includes('--include-event-graph')
+  if (!hasFull || !hasEg) {
+    console.error('missing required --detail full --include-event-graph flags: ' + JSON.stringify(args))
+    process.exit(1)
+  }
+  if (mode === 'truncated_3err') {
+    console.log(JSON.stringify({
+      run: { id: 'run_live_v11', coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact' } },
+      dispatches: [{ dispatchId: 'd11', sessionId: 'worker-hidden-11' }],
+      eventGraph: {
+        truncated: true,
+        coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: true },
+        loops: [
+          { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
+          { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 },
+          { id: 'loop_err_2', kind: 'internal_error_streak', rounds: 3 }
+        ]
+      }
+    }))
+    process.exit(0)
+  }
+  // full_2rw: 5 total loops = 3 error streaks + 2 real rework loops (strictly differs from fallback lower bound 1!)
   console.log(JSON.stringify({
     run: { id: 'run_live_v11', coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact' } },
     dispatches: [{ dispatchId: 'd11', sessionId: 'worker-hidden-11' }],
     eventGraph: {
+      coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false },
       loops: [
         { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
         { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 },
         { id: 'loop_err_2', kind: 'internal_error_streak', rounds: 3 },
-        { id: 'loop_rw_3', kind: 'cross_agent_rework', rounds: 2 }
+        { id: 'loop_rw_3', kind: 'cross_agent_rework', rounds: 2 },
+        { id: 'loop_rw_4', kind: 'cross_agent_rework', rounds: 2 }
       ]
     }
   }))
@@ -1358,7 +1391,7 @@ if (args[0] === 'retro' && args.includes('--run')) {
     facts: { totalTokens: 200_000, estimatedCostUsd: 1.0, costCoveragePct: 100, wallMs: 200_000, llmMs: 120_000, toolMs: 60_000, waitMs: 20_000, sessionCount: 12, requestCount: 20, taskCount: 4, dispatchCount: 12, reworkTotal: 2, followUpCount: 2, maxChainDepth: 2, toolErrorCount: 4, consecutiveToolErrorMax: 3, cacheHitRate: 0.9, parallelismRatio: 1.8 },
     breakdowns: { byRole: [{ key: 'implementer', dispatches: 12 }], bottlenecks: [], topSessions: [{ sessionId: 'coord-1', sharePct: 50 }] },
     eventGraphSummary: {
-      loopCount: 4,
+      loopCount: 5,
       topIssues: [
         { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: '3x' },
         { nodeId: 'e1', loopId: 'loop_err_1', kind: 'error', label: '3x' },
@@ -1375,24 +1408,256 @@ if (args[0] === 'retro' && args.includes('--run')) {
 console.log('{}')
 `, { mode: 0o755 })
 
-  // Scope mode: hidden worker deduped + loops resolved to 1 rework (P1, exit 0)
+  // 1. Scope mode with full enrichment: 5 loops = 3 err + 2 rework -> loopCount=2 (P0, exit 2), hidden worker deduped
   const scopeRes = spawnSync(process.execPath, [
     script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
     '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
-  ], { encoding: 'utf8' })
-  assert.equal(scopeRes.status, 0, scopeRes.stderr)
+  ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'full_2rw' } })
+  assert.equal(scopeRes.status, 2, scopeRes.stderr)
   const scopeData = JSON.parse(scopeRes.stdout)
   assert.deepEqual(scopeData.units.map(u => u.id), ['run_live_v11'])
-  assert.equal(scopeData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(scopeData.units[0].rawMetrics.loopCount, 2)
   assert.equal(scopeData.units[0].rawMetrics.excludedErrorLoopCount, 3)
-  assert.equal(scopeData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  assert.equal(scopeData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
 
-  // Single --run mode also resolves loops accurately
+  // 2. Single --run mode with full enrichment also produces loopCount=2 (P0, exit 2)
   const runRes = spawnSync(process.execPath, [
     script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
-  ], { encoding: 'utf8' })
-  assert.equal(runRes.status, 0, runRes.stderr)
+  ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'full_2rw' } })
+  assert.equal(runRes.status, 2, runRes.stderr)
   const runData = JSON.parse(runRes.stdout)
-  assert.equal(runData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(runData.units[0].rawMetrics.loopCount, 2)
   assert.equal(runData.units[0].rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(runData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+
+  // Verify mock CLI actually received --detail full --include-event-graph in BOTH scope and --run modes
+  const loggedCalls = readFileSync(runCallsLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(loggedCalls.length, 2)
+  for (const callArgs of loggedCalls) {
+    assert.ok(callArgs.includes('--detail') && callArgs[callArgs.indexOf('--detail') + 1] === 'full', JSON.stringify(callArgs))
+    assert.ok(callArgs.includes('--include-event-graph'), JSON.stringify(callArgs))
+  }
+
+  // 3. Fallback when run detail fetch fails: stays at proven lower bound loopCount=1 (P1, exit 0), never false P0 (5-3=2)
+  const failRes = spawnSync(process.execPath, [
+    script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'fail' } })
+  assert.equal(failRes.status, 0, failRes.stderr)
+  const failData = JSON.parse(failRes.stdout)
+  assert.equal(failData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(failData.units[0].rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(failData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+
+  // 4. Truncated eventGraph.loops returning only 3 errors + ping_pong_loop finding: keeps proven lower bound 1 (P1, not 0) + event_graph_truncated blindSpot
+  const truncRes = spawnSync(process.execPath, [
+    script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8', env: { ...process.env, V11_ENRICH_MODE: 'truncated_3err' } })
+  assert.equal(truncRes.status, 0, truncRes.stderr)
+  const truncData = JSON.parse(truncRes.stdout)
+  assert.equal(truncData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(truncData.units[0].rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(truncData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  assert.ok(truncData.confidence.blindSpots.includes('event_graph_truncated'), JSON.stringify(truncData.confidence.blindSpots))
+})
+
+test('W2 R1 #1: coordinator twin codeOutput NEVER overwrites existing-worktree exact_worktree/worktree_window zero-commit result', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+
+  for (const attr of ['exact_worktree', 'worktree_window']) {
+    const parentRun = structuredClone(base.runRetros.run_test_1)
+    parentRun.subject.id = `run_zero_${attr}`
+    parentRun.subject.workspacePaths = [root]
+    parentRun.subject.coordinatorLink = { sessionId: 'coord-zero-1', status: 'bound_exact', compactionCount: 0 }
+    parentRun.facts.totalTokens = 260_000
+    parentRun.codeOutput = { attribution: attr, commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 }
+
+    const coordTwin = structuredClone(base.runRetros.run_test_1)
+    coordTwin.subject.id = 'session:coord-zero-1'
+    coordTwin.subject.workspacePaths = [root]
+    delete coordTwin.subject.coordinatorLink
+    coordTwin.codeOutput = {
+      attribution: 'worktree_window',
+      commitsCount: 2,
+      filesChanged: 10,
+      insertions: 500,
+      deletions: 100,
+      committed: { commitsCount: 2, filesChanged: 10, insertions: 500, deletions: 100 },
+      costPer100LinesUsd: 0.5
+    }
+
+    const bundle = {
+      catalog: base.catalog,
+      runs: {
+        totalRunsCount: 2,
+        runs: [
+          { ...base.runs.runs[0], runId: parentRun.subject.id, workspacePaths: [root] },
+          { ...base.runs.runs[0], runId: 'session:coord-zero-1', source: 'session', workspacePaths: [root] }
+        ]
+      },
+      sessions: {
+        items: [{ sessionId: 'coord-zero-1', runId: parentRun.subject.id, totalTokens: 100_000 }],
+        linkCoverage: { orcaSourceStatus: 'available' }
+      },
+      scopeRetro: null,
+      runRetros: { [parentRun.subject.id]: parentRun, 'session:coord-zero-1': coordTwin }
+    }
+    const bundleFile = join(outDir, `w2r1-1-${attr}.json`)
+    writeFileSync(bundleFile, JSON.stringify(bundle))
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const data = JSON.parse(res.stdout)
+    assert.deepEqual(data.units.map(u => u.id), [parentRun.subject.id])
+    assert.equal(data.units[0].dimensions.roi, 75, `${attr} real zero-change must keep ROI=75`)
+    assert.equal(data.units[0].rawMetrics.filesChanged, 0)
+    assert.ok(data.anomalies.some(a => a.code === 'high_spend_low_yield'), `${attr} must still report high_spend_low_yield`)
+  }
+})
+
+test('W2 R1 #2: shared coordinator twin disambiguates by explicit runId and time overlap (order-independent) and skips promotion when ambiguous', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const t0 = Date.now() - 8 * 3600_000
+  const mkParent = (id, startMs, endMs) => {
+    const r = structuredClone(base.runRetros.run_test_1)
+    r.subject.id = id
+    r.subject.workspacePaths = [root]
+    r.subject.startedAt = startMs
+    r.subject.endedAt = endMs
+    r.subject.coordinatorLink = { sessionId: 'coord-shared', status: 'bound_exact', compactionCount: 0 }
+    r.facts.estimatedCostUsd = 10.0
+    r.codeOutput = { attribution: 'uncommitted_only', commitsCount: 0, filesChanged: 2, insertions: 50, deletions: 0, costPer100LinesUsd: 20.0 }
+    return r
+  }
+  const mkTwin = (startMs, endMs) => {
+    const r = structuredClone(base.runRetros.run_test_1)
+    r.subject.id = 'session:coord-shared'
+    r.subject.workspacePaths = [root]
+    r.subject.startedAt = startMs
+    r.subject.endedAt = endMs
+    delete r.subject.coordinatorLink
+    r.codeOutput = {
+      attribution: 'worktree_window',
+      commitsCount: 1,
+      filesChanged: 20,
+      insertions: 1000,
+      deletions: 0,
+      committed: { commitsCount: 1, filesChanged: 20, insertions: 1000, deletions: 0 },
+      costPer100LinesUsd: 0.5
+    }
+    return r
+  }
+
+  // 2a. Explicit runId=run_B & disjoint time windows: order [A, B] AND [B, A] must BOTH promote to run_B only
+  for (const order of [['run_A', 'run_B'], ['run_B', 'run_A']]) {
+    const runA = mkParent('run_A', t0, t0 + 3600_000)
+    const runB = mkParent('run_B', t0 + 4 * 3600_000, t0 + 5 * 3600_000)
+    const twin = mkTwin(t0 + 4 * 3600_000, t0 + 5 * 3600_000 + 30_000)
+    const map = { run_A: runA, run_B: runB }
+    const runRetros = {}
+    for (const id of order) runRetros[id] = map[id]
+    runRetros['session:coord-shared'] = twin
+    const bundle = {
+      catalog: base.catalog,
+      runs: { totalRunsCount: 3, runs: order.map(id => ({ ...base.runs.runs[0], runId: id, workspacePaths: [root] })) },
+      sessions: {
+        items: [{ sessionId: 'coord-shared', runId: 'run_B', startedAt: twin.subject.startedAt, endedAt: twin.subject.endedAt }],
+        linkCoverage: { orcaSourceStatus: 'available' }
+      },
+      scopeRetro: null,
+      runRetros
+    }
+    const f = join(outDir, `w2r1-2a-${order.join('-')}.json`)
+    writeFileSync(f, JSON.stringify(bundle))
+    const res = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', f, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const data = JSON.parse(res.stdout)
+    assert.deepEqual(data.units.map(u => u.id).sort(), ['run_A', 'run_B'])
+    const uA = data.units.find(u => u.id === 'run_A')
+    const uB = data.units.find(u => u.id === 'run_B')
+    assert.equal(uA.rawMetrics.codeAttribution, 'uncommitted_only', `order=${order}: run_A must NOT steal run_B twin`)
+    assert.equal(uB.rawMetrics.codeAttribution, 'worktree_window', `order=${order}: run_B must receive promoted twin`)
+    assert.equal(uB.rawMetrics.totalChangedLines, 1000)
+  }
+
+  // 2b. Ambiguous shared coordinator (both overlap & no unique explicit runId): still deduped, NEITHER promoted
+  const runA2 = mkParent('run_A', t0, t0 + 3600_000)
+  const runB2 = mkParent('run_B', t0 + 1800_000, t0 + 4200_000)
+  const twinAmb = mkTwin(t0 + 1800_000, t0 + 3600_000)
+  const ambBundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 3,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_A', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'run_B', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:coord-shared', source: 'session', workspacePaths: [root] }
+      ]
+    },
+    sessions: { items: [], linkCoverage: { orcaSourceStatus: 'available' } },
+    scopeRetro: null,
+    runRetros: { run_A: runA2, run_B: runB2, 'session:coord-shared': twinAmb }
+  }
+  const fAmb = join(outDir, 'w2r1-2b-ambiguous.json')
+  writeFileSync(fAmb, JSON.stringify(ambBundle))
+  const resAmb = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', fAmb, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+  assert.equal(resAmb.status, 0, resAmb.stderr)
+  const dataAmb = JSON.parse(resAmb.stdout)
+  assert.deepEqual(dataAmb.units.map(u => u.id).sort(), ['run_A', 'run_B'])
+  for (const u of dataAmb.units) {
+    assert.equal(u.rawMetrics.codeAttribution, 'uncommitted_only', `${u.id} must NOT receive ambiguous twin codeOutput`)
+  }
+})
+
+test('W2 R1 #3: promoted twin codeOutput sets costPer100LinesUsd to null when parent cost is null/non-finite', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const parentRun = structuredClone(base.runRetros.run_test_1)
+  parentRun.subject.id = 'run_null_cost'
+  parentRun.subject.workspacePaths = [root]
+  parentRun.subject.coordinatorLink = { sessionId: 'coord-null-cost', status: 'bound_exact', compactionCount: 0 }
+  parentRun.facts.estimatedCostUsd = null
+  parentRun.codeOutput = { attribution: 'uncommitted_only', commitsCount: 0, filesChanged: 1, insertions: 10, deletions: 0, costPer100LinesUsd: null }
+
+  const coordTwin = structuredClone(base.runRetros.run_test_1)
+  coordTwin.subject.id = 'session:coord-null-cost'
+  coordTwin.subject.workspacePaths = [root]
+  delete coordTwin.subject.coordinatorLink
+  coordTwin.codeOutput = {
+    attribution: 'worktree_window',
+    commitsCount: 1,
+    filesChanged: 5,
+    insertions: 100,
+    deletions: 0,
+    committed: { commitsCount: 1, filesChanged: 5, insertions: 100, deletions: 0 },
+    costPer100LinesUsd: 20.0
+  }
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 2,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_null_cost', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:coord-null-cost', source: 'session', workspacePaths: [root] }
+      ]
+    },
+    sessions: {
+      items: [{ sessionId: 'coord-null-cost', runId: 'run_null_cost' }],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: { run_null_cost: parentRun, 'session:coord-null-cost': coordTwin }
+  }
+  const f = join(outDir, 'w2r1-3-null-cost.json')
+  writeFileSync(f, JSON.stringify(bundle))
+  const res = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', f, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.units[0].rawMetrics.codeAttribution, 'worktree_window')
+  assert.equal(data.units[0].rawMetrics.costPer100LinesUsd, null)
+  assert.equal(data.units[0].dimensions.roi, 100)
+  assert.ok(!data.units[0].deductions.some(d => d.id === 'roi.cost_per_100_lines'))
 })

@@ -652,13 +652,11 @@ function isStrongerCommittedCodeOutput(parentCode, twinCode) {
   const twinCommits = Number(twinCode.committed?.commitsCount ?? twinCode.commitsCount ?? 0)
   const twinLines = Number(twinCode.insertions || 0) + Number(twinCode.deletions || 0)
   if (twinCommits <= 0 || twinLines <= 0) return false
-  const parentCommits = Number(parentCode?.committed?.commitsCount ?? parentCode?.commitsCount ?? 0)
-  const parentIsWeak = !parentCode ||
+  // Only promote when parent output is unavailable or uncommitted_only; never overwrite a real exact_worktree/worktree_window zero-commit result
+  return !parentCode ||
     !parentCode.attribution ||
     parentCode.attribution === 'unavailable' ||
-    parentCode.attribution === 'uncommitted_only' ||
-    (parentCommits === 0 && Number(parentCode.filesChanged || 0) === 0)
-  return parentIsWeak
+    parentCode.attribution === 'uncommitted_only'
 }
 
 function mergeTwinCodeOutput(parentReport, twinReports) {
@@ -676,17 +674,35 @@ function mergeTwinCodeOutput(parentReport, twinReports) {
     }
   }
   if (!mergedFrom || !best) return parentReport.codeOutput || null
-  const parentCost = typeof parentReport.facts?.estimatedCostUsd === 'number'
+  const parentCost = typeof parentReport.facts?.estimatedCostUsd === 'number' && Number.isFinite(parentReport.facts.estimatedCostUsd)
     ? parentReport.facts.estimatedCostUsd
     : null
   const costPer100LinesUsd = parentCost !== null && bestLines > 0
     ? Math.round((parentCost / (bestLines / 100)) * 100) / 100
-    : (typeof best.costPer100LinesUsd === 'number' ? best.costPer100LinesUsd : null)
+    : null
   return {
     ...best,
     costPer100LinesUsd,
     mergedFromSessionId: mergedFrom
   }
+}
+
+function getReportTimeSpan(report, runMeta = null, sessItem = null) {
+  const start = parseTimestampMs(report?.subject?.startedAt) ??
+    parseTimestampMs(runMeta?.startedAt) ??
+    parseTimestampMs(sessItem?.startedAt)
+  const end = parseTimestampMs(report?.subject?.endedAt) ??
+    parseTimestampMs(runMeta?.endedAt) ??
+    parseTimestampMs(sessItem?.endedAt)
+  if (start === null && end === null) return null
+  const lo = start ?? end
+  const hi = end ?? start
+  return lo <= hi ? { start: lo, end: hi } : { start: hi, end: lo }
+}
+
+function timeSpansOverlap(a, b) {
+  if (!a || !b) return false
+  return Math.min(a.end, b.end) >= Math.max(a.start, b.start)
 }
 
 function enrichRunReportFromDetail(runner, runId, report, { needLoops = false, needDispatches = false } = {}) {
@@ -696,9 +712,21 @@ function enrichRunReportFromDetail(runner, runId, report, { needLoops = false, n
   if (!res.ok || !res.data || typeof res.data !== 'object') return
   const detail = res.data
   if (Array.isArray(detail.eventGraph?.loops)) {
+    const egTruncated = Boolean(
+      detail.eventGraph?.truncated ||
+      detail.eventGraph?.coverage?.truncated ||
+      report.eventGraphSummary?.truncated ||
+      report.eventGraphSummary?.coverage?.truncated
+    )
     report.eventGraphSummary = {
       ...(report.eventGraphSummary || {}),
-      loops: detail.eventGraph.loops
+      loops: detail.eventGraph.loops,
+      ...(egTruncated ? { truncated: true } : {}),
+      coverage: {
+        ...(report.eventGraphSummary?.coverage || {}),
+        ...(detail.eventGraph?.coverage || {}),
+        ...(egTruncated ? { truncated: true } : {})
+      }
     }
   }
   if (Array.isArray(detail.dispatches) && detail.dispatches.length > 0) {
@@ -948,7 +976,16 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     linkCounts,
     coordinatorLink: sub.coordinatorLink || null,
     eventGraphSummary: Array.isArray(report.eventGraph?.loops) && !Array.isArray(report.eventGraphSummary?.loops)
-      ? { ...(report.eventGraphSummary || {}), loops: report.eventGraph.loops }
+      ? {
+        ...(report.eventGraphSummary || {}),
+        loops: report.eventGraph.loops,
+        ...((report.eventGraph?.truncated || report.eventGraph?.coverage?.truncated) ? { truncated: true } : {}),
+        coverage: {
+          ...(report.eventGraphSummary?.coverage || {}),
+          ...(report.eventGraph?.coverage || {}),
+          ...((report.eventGraph?.truncated || report.eventGraph?.coverage?.truncated) ? { truncated: true } : {})
+        }
+      }
       : (report.eventGraphSummary || null),
     findings: report.findings || [],
     codeOutput: normalizedCodeOutput,
@@ -1081,17 +1118,21 @@ export function evaluateFromBundle({
   const orcaRunRetros = runRetroList.filter(r => !String(r.subject?.id || '').startsWith('session:'))
   const sessionRunRetros = runRetroList.filter(r => String(r.subject?.id || '').startsWith('session:'))
   const orcaRunIds = new Set(orcaRunRetros.map(r => r.subject.id))
+  const orcaReportById = new Map(orcaRunRetros.map(r => [r.subject.id, r]))
   const orcaOwnedByRunId = new Map()
   const orcaCoordByRunId = new Map()
-  const orcaOwnerBySessionId = new Map()
+  const orcaOwnersBySessionId = new Map()
   const registerOrcaSession = (runId, sid) => {
     if (!runId || !sid) return false
-    let set = orcaOwnedByRunId.get(runId)
-    if (!set) orcaOwnedByRunId.set(runId, set = new Set())
-    const added = !set.has(sid)
-    set.add(sid)
-    if (!orcaOwnerBySessionId.has(sid)) orcaOwnerBySessionId.set(sid, runId)
-    return added
+    let owned = orcaOwnedByRunId.get(runId)
+    if (!owned) orcaOwnedByRunId.set(runId, owned = new Set())
+    const addedOwned = !owned.has(sid)
+    owned.add(sid)
+    let owners = orcaOwnersBySessionId.get(sid)
+    if (!owners) orcaOwnersBySessionId.set(sid, owners = new Set())
+    const addedOwner = !owners.has(runId)
+    owners.add(runId)
+    return addedOwned || addedOwner
   }
 
   for (const report of orcaRunRetros) {
@@ -1110,44 +1151,67 @@ export function evaluateFromBundle({
     closureChanged = false
     for (const item of rawSessItems) {
       if (!item?.sessionId) continue
-      const parentOwner = item.parentSessionId ? orcaOwnerBySessionId.get(item.parentSessionId) : null
-      if (parentOwner && registerOrcaSession(parentOwner, item.sessionId)) closureChanged = true
-      const selfOwner = orcaOwnerBySessionId.get(item.sessionId)
-      if (selfOwner && Array.isArray(item.childSessionIds)) {
-        for (const cid of item.childSessionIds) {
-          if (registerOrcaSession(selfOwner, cid)) closureChanged = true
+      const parentOwners = item.parentSessionId ? orcaOwnersBySessionId.get(item.parentSessionId) : null
+      if (parentOwners) {
+        for (const ownerRid of parentOwners) {
+          if (registerOrcaSession(ownerRid, item.sessionId)) closureChanged = true
+        }
+      }
+      const selfOwners = orcaOwnersBySessionId.get(item.sessionId)
+      if (selfOwners && Array.isArray(item.childSessionIds)) {
+        for (const ownerRid of selfOwners) {
+          for (const cid of item.childSessionIds) {
+            if (registerOrcaSession(ownerRid, cid)) closureChanged = true
+          }
         }
       }
     }
   }
 
   const coordTwinsByRunId = new Map()
+  const subsumedSessionIds = new Set()
   const keptSessionRunRetros = []
   for (const sReport of sessionRunRetros) {
     const rootSid = String(sReport.subject.id).slice('session:'.length)
-    let ownerRunId = orcaOwnerBySessionId.get(rootSid) || null
-    if (!ownerRunId) {
-      const sItem = sessById.get(rootSid)
-      const directRids = [
-        sReport.subject?.runId,
-        sItem?.runId,
-        sItem?.worker?.runId,
-        ...(Array.isArray(sItem?.linkRunIds) ? sItem.linkRunIds : [])
-      ].filter(Boolean)
-      ownerRunId = directRids.find(rid => orcaRunIds.has(rid)) || null
-      if (!ownerRunId && sReport.subject?.parentSessionId) {
-        ownerRunId = orcaOwnerBySessionId.get(sReport.subject.parentSessionId) || null
+    const sItem = sessById.get(rootSid) || null
+    const directRids = [...new Set([
+      sReport.subject?.runId,
+      sItem?.runId,
+      sItem?.worker?.runId,
+      ...(Array.isArray(sItem?.linkRunIds) ? sItem.linkRunIds : [])
+    ].filter(rid => rid && orcaRunIds.has(rid)))]
+    const graphRids = [...new Set([
+      ...(orcaOwnersBySessionId.get(rootSid) || []),
+      ...(sReport.subject?.parentSessionId ? (orcaOwnersBySessionId.get(sReport.subject.parentSessionId) || []) : [])
+    ].filter(rid => orcaRunIds.has(rid)))]
+    const allCandidates = [...new Set([...directRids, ...graphRids])]
+
+    if (allCandidates.length > 0 && !targetRunId) {
+      // Disambiguate parent Run by explicit linkage first, then time-window overlap; skip codeOutput promotion if still ambiguous
+      let pool = directRids.length > 0 ? directRids : graphRids
+      if (pool.length > 1) {
+        const sSpan = getReportTimeSpan(sReport, runsIndex.get(sReport.subject.id) || null, sItem)
+        if (sSpan) {
+          const overlapping = pool.filter(rid => {
+            const pSpan = getReportTimeSpan(orcaReportById.get(rid), runsIndex.get(rid) || null, null)
+            return timeSpansOverlap(sSpan, pSpan)
+          })
+          if (overlapping.length === 1) pool = overlapping
+        }
       }
-    }
-    if (ownerRunId && !targetRunId) {
-      registerOrcaSession(ownerRunId, rootSid)
-      for (const sid of collectRunSessionIds(sReport, linkedSessionIdsByRunId.get(sReport.subject.id) || null, runsIndex.get(sReport.subject.id) || null)) {
-        registerOrcaSession(ownerRunId, sid)
-      }
-      if (orcaCoordByRunId.get(ownerRunId)?.has(rootSid)) {
-        let arr = coordTwinsByRunId.get(ownerRunId)
-        if (!arr) coordTwinsByRunId.set(ownerRunId, arr = [])
-        arr.push(sReport)
+      const uniqueOwnerRunId = pool.length === 1 ? pool[0] : null
+      const childSids = collectRunSessionIds(sReport, linkedSessionIdsByRunId.get(sReport.subject.id) || null, runsIndex.get(sReport.subject.id) || null)
+      subsumedSessionIds.add(rootSid)
+      for (const sid of childSids) subsumedSessionIds.add(sid)
+
+      if (uniqueOwnerRunId) {
+        registerOrcaSession(uniqueOwnerRunId, rootSid)
+        for (const sid of childSids) registerOrcaSession(uniqueOwnerRunId, sid)
+        if (orcaCoordByRunId.get(uniqueOwnerRunId)?.has(rootSid)) {
+          let arr = coordTwinsByRunId.get(uniqueOwnerRunId)
+          if (!arr) coordTwinsByRunId.set(uniqueOwnerRunId, arr = [])
+          arr.push(sReport)
+        }
       }
     } else {
       keptSessionRunRetros.push(sReport)
@@ -1155,7 +1219,7 @@ export function evaluateFromBundle({
   }
 
   const activeRunRetros = [...orcaRunRetros, ...keptSessionRunRetros]
-  const runSessionIds = new Set()
+  const runSessionIds = new Set(subsumedSessionIds)
   const units = []
 
   for (const report of orcaRunRetros) {
