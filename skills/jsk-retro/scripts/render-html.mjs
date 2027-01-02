@@ -1961,13 +1961,20 @@ function renderRubric(v) {
     const pTree = d.passTreeSha ? d.passTreeSha.slice(0, 12) : '?';
     const mTree = d.mergeTreeSha ? d.mergeTreeSha.slice(0, 12) : '?';
     const sameReview = d.m04 && d.m04.status === 'pass';
-    const sameGate = d.m05 && d.m05.status === 'pass';
+    const m05Status = (d.m05 && d.m05.status) || 'pending';
+    const m05GateStatus = (d.m05 && d.m05.gateStatus) || d.gateStatus || null;
+    const m05Label = m05Status === 'pass'
+      ? '同树'
+      : m05Status === 'fail'
+        ? '异树'
+        : (m05GateStatus && !['pass', 'pending', 'missing'].includes(m05GateStatus) ? ('待核（' + m05GateStatus + '）') : '待核');
+    const m05Tone = m05Status === 'pass' ? 'good' : m05Status === 'fail' ? 'bad' : 'dim';
     return '<tr><td>' + btn('<b>' + esc(d.key) + '</b>', 'deliveryDetail', d.key) + '</td>' +
       '<td>' + esc((d.m01 && d.m01.status) || '—') + '</td>' +
       '<td>' + (d.m02 && d.m02.status === 'scored' ? (d.m02.closed + '/' + d.m02.total) : esc((d.m02 && d.m02.status) || '—')) + '</td>' +
       '<td>' + esc((d.m03 && d.m03.status) || '—') + '</td>' +
       '<td><code class="id">' + esc(rTree) + '</code> ' + chip(sameReview ? '同树' : (d.m04 && d.m04.status === 'fail' ? '异树' : '待核'), sameReview ? 'good' : (d.m04 && d.m04.status === 'fail' ? 'bad' : 'dim')) + '</td>' +
-      '<td><code class="id">' + esc(pTree) + '</code> ' + chip(sameGate ? '同树' : (d.m05 && d.m05.status === 'fail' ? '异树' : '待核'), sameGate ? 'good' : (d.m05 && d.m05.status === 'fail' ? 'bad' : 'dim')) + '</td>' +
+      '<td><code class="id">' + esc(pTree) + '</code> ' + chip(m05Label, m05Tone) + '</td>' +
       '<td><code class="id">' + esc(mTree) + '</code></td></tr>';
   }).join('');
 

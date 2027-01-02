@@ -1878,6 +1878,7 @@ function normalizeDeliveryAnnotation(raw) {
   if (raw.secondVerdict && !review.secondVerdict) review.secondVerdict = raw.secondVerdict
   if (raw.reviewTreeSha !== undefined) review.reviewTreeSha = raw.reviewTreeSha
   if (raw.reviewKind !== undefined) review.reviewKind = raw.reviewKind
+  if (Array.isArray(raw.reviewRounds) && !review.reviewRounds) review.reviewRounds = raw.reviewRounds
   if (raw.postReviewDelta !== undefined) review.postReviewDelta = raw.postReviewDelta
   if (raw.lastRoundKind !== undefined) review.lastRoundKind = raw.lastRoundKind
   if (raw.lastReviewReceipt !== undefined) review.lastReviewReceipt = raw.lastReviewReceipt
@@ -1901,6 +1902,7 @@ function normalizeDeliveryAnnotation(raw) {
       chain: raw.chain,
       owner: raw.owner,
       effort: raw.effort,
+      reworkChains: Array.isArray(raw.reworkChains) ? raw.reworkChains : undefined,
       taskRoleBySession: raw.taskRoleBySession,
       phases: raw.phases,
       startMs: raw.startMs ?? raw.startedAt,
@@ -2411,6 +2413,7 @@ function buildFactSetForHtml({
       chain: d.chain || null,
       owner: d.owner || null,
       effort,
+      reworkChains: Array.isArray(d.reworkChains) ? d.reworkChains : undefined,
       taskRoleBySession: d.taskRoleBySession || {},
       phases: d.phases || null,
       startMs: d.startMs ?? null,
@@ -2974,6 +2977,7 @@ export function evaluateFromBundle({
         chain: raw.chain || null,
         owner: raw.owner || null,
         effort: raw.effort ? { ...raw.effort } : null,
+      reworkChains: Array.isArray(raw.reworkChains) ? raw.reworkChains : undefined,
         taskRoleBySession: raw.taskRoleBySession ? { ...raw.taskRoleBySession } : {},
         phases: Array.isArray(raw.phases) ? raw.phases : null,
         startMs: raw.startMs ?? raw.startedAt ?? null,
@@ -3012,6 +3016,7 @@ export function evaluateFromBundle({
       chain: raw.chain || prev.chain,
       owner: raw.owner || prev.owner,
       effort: raw.effort ? { ...(prev.effort || {}), ...raw.effort } : prev.effort,
+      reworkChains: Array.isArray(raw.reworkChains) ? raw.reworkChains : prev.reworkChains,
       taskRoleBySession: { ...(prev.taskRoleBySession || {}), ...(raw.taskRoleBySession || {}) },
       phases: Array.isArray(raw.phases) ? raw.phases : prev.phases,
       startMs: raw.startMs ?? raw.startedAt ?? prev.startMs,
@@ -3107,15 +3112,6 @@ export function evaluateFromBundle({
         }
       }
     }
-    // Default M09 lastRoundKind='no_rework' only when explicitly first-pass approved and no post-review delta exists
-    if (!d.review.lastReviewReceipt && !d.review.lastRoundKind && !d.review.postReviewDelta) {
-      const firstVerdicts = Array.isArray(d.review.firstTaskVerdicts) && d.review.firstTaskVerdicts.length
-        ? d.review.firstTaskVerdicts
-        : (d.review.firstVerdict ? [d.review.firstVerdict] : [])
-      if (firstVerdicts.length > 0 && firstVerdicts.every(v => ['APPROVE', 'APPROVE_WITH_NOTES'].includes(String(v).toUpperCase()))) {
-        d.review.lastRoundKind = 'no_rework'
-      }
-    }
     // Attach direct effort requests from full deduped pool (cross-window, single-owner)
     allDeliveries.push(d)
   }
@@ -3147,13 +3143,24 @@ export function evaluateFromBundle({
 
   for (const d of allDeliveries) {
     const assigned = requestsByDeliveryAndPhase.get(d.key)
+    const deltaKind = typeof d.review?.postReviewDelta?.kind === 'string'
+      ? d.review.postReviewDelta.kind.trim().toLowerCase()
+      : null
+    const hasRevisionSignal = Boolean(
+      d.effort?.hasRework === true ||
+      d.effort?.rework ||
+      (Array.isArray(d.review?.reviewRounds) && d.review.reviewRounds.length > 1) ||
+      (Array.isArray(d.reworkChains) && d.reworkChains.length > 0) ||
+      (Array.isArray(d.review?.reworkChains) && d.review.reworkChains.length > 0) ||
+      deltaKind === 'substantive'
+    )
     if (assigned && (assigned.initial.length || assigned.rework.length)) {
       const nextEffort = { ...(d.effort || {}) }
       if (!nextEffort.initial && assigned.initial.length) nextEffort.initial = { requests: assigned.initial }
       if (!nextEffort.rework && assigned.rework.length) {
         nextEffort.rework = { requests: assigned.rework }
         nextEffort.hasRework = true
-      } else if (nextEffort.hasRework === undefined && assigned.rework.length === 0) {
+      } else if (nextEffort.hasRework === undefined && assigned.rework.length === 0 && !hasRevisionSignal) {
         const fv = Array.isArray(d.review?.firstTaskVerdicts) && d.review.firstTaskVerdicts.length
           ? d.review.firstTaskVerdicts
           : (d.review?.firstVerdict ? [d.review.firstVerdict] : [])
@@ -3162,6 +3169,16 @@ export function evaluateFromBundle({
         }
       }
       d.effort = nextEffort
+    }
+    // Default M09 lastRoundKind='no_rework' only after request assignment and only when confirmed free of rework & substantive post-review delta
+    const hasAssignedRework = Boolean(assigned && assigned.rework.length > 0)
+    if (!d.review.lastReviewReceipt && !d.review.lastRoundKind && !d.review.postReviewDelta && !hasRevisionSignal && !hasAssignedRework) {
+      const firstVerdicts = Array.isArray(d.review.firstTaskVerdicts) && d.review.firstTaskVerdicts.length
+        ? d.review.firstTaskVerdicts
+        : (d.review.firstVerdict ? [d.review.firstVerdict] : [])
+      if (firstVerdicts.length > 0 && firstVerdicts.every(v => ['APPROVE', 'APPROVE_WITH_NOTES'].includes(String(v).toUpperCase()))) {
+        d.review.lastRoundKind = 'no_rework'
+      }
     }
     const initReqs = Array.isArray(d.effort?.initial?.requests) ? d.effort.initial.requests : []
     const rwReqs = Array.isArray(d.effort?.rework?.requests) ? d.effort.rework.requests : []

@@ -55,6 +55,7 @@ function appendJskEvent(cwd, entry) {
       ts: new Date().toISOString(),
       ...entry,
       skillHash: ver.skillHash,
+      sessionLoadedHash: ver.sessionLoadedHash ?? null,
       skillsLockPath: ver.skillsLockPath,
       skillVersionSource: ver.skillVersionSource
     }) + '\n', { mode: 0o600 })
@@ -78,7 +79,7 @@ function envSessionId(env = process.env, { doctor = false } = {}) {
     env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null
 }
 
-export function bindTarget(cwd, target, sessionId = envSessionId(), { role, skillHash: explicitSkillHash } = {}) {
+export function bindTarget(cwd, target, sessionId = envSessionId(), { role, skillHash: explicitSkillHash, sessionLoadedHash } = {}) {
   if (!sessionId) return { bound: false, reason: '缺少会话环境变量，压缩后可手动恢复' }
   const clean = String(target || '').trim()
   if (!clean || /[\r\n]/.test(clean)) throw new Error('绑定目标必须为非空单行标识（如 #1238）')
@@ -86,12 +87,13 @@ export function bindTarget(cwd, target, sessionId = envSessionId(), { role, skil
   writeAtomic(file, clean + '\n')
   const cleanRole = role ? String(role).trim().toLowerCase() : null
   if (cleanRole && !/^[a-z][a-z0-9_-]*$/.test(cleanRole)) throw new Error(`无效角色标识：${role}`)
-  const ver = resolveSkillVersion(cwd, { skillHash: explicitSkillHash })
+  const ver = resolveSkillVersion(cwd, { skillHash: explicitSkillHash, sessionLoadedHash })
   const meta = readMeta(cwd, sessionId)
   writeMeta(cwd, sessionId, {
     ...meta,
     ...(cleanRole ? { role: cleanRole } : {}),
     skillHash: ver.skillHash,
+    sessionLoadedHash: ver.sessionLoadedHash,
     skillsLockPath: ver.skillsLockPath,
     skillVersionSource: ver.skillVersionSource
   })
@@ -201,25 +203,41 @@ function readSkillLockEntry(root) {
   } catch {}
 }
 
-export function resolveSkillVersion(cwd, entry = {}) {
+export function resolveSkillVersion(cwd, entry = {}, env = process.env) {
+  const normLoaded = val => (typeof val === 'string' && val.trim() ? val.trim() : null)
   if (
     entry.skillHash !== undefined &&
     entry.skillsLockPath !== undefined &&
     entry.skillVersionSource !== undefined
   ) {
+    const src = entry.skillVersionSource || 'unknown'
+    const explicitLoaded = entry.sessionLoadedHash !== undefined
+      ? normLoaded(entry.sessionLoadedHash)
+      : (src === 'runtime_loaded' ? normLoaded(entry.skillHash) : null)
     return {
       skillHash: entry.skillHash ?? null,
+      sessionLoadedHash: src === 'runtime_loaded' ? explicitLoaded : null,
       skillsLockPath: entry.skillsLockPath ?? null,
-      skillVersionSource: entry.skillVersionSource || 'unknown'
+      skillVersionSource: src
     }
   }
   const baseDir = resolve(cwd || process.cwd())
   const root = git(baseDir, 'rev-parse', '--show-toplevel') || baseDir
   const lockFile = join(root, 'skills-lock.json')
   const lockHash = readSkillLockEntry(root)
+  const runtimeLoadedHash = normLoaded(entry.sessionLoadedHash) || normLoaded(env?.JSK_LOADED_SKILL_HASH)
+  if (runtimeLoadedHash) {
+    return {
+      skillHash: runtimeLoadedHash,
+      sessionLoadedHash: runtimeLoadedHash,
+      skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : (lockHash ? lockFile : null),
+      skillVersionSource: entry.skillVersionSource !== undefined ? entry.skillVersionSource : 'runtime_loaded'
+    }
+  }
   if (entry.skillHash !== undefined) {
     return {
       skillHash: entry.skillHash ?? null,
+      sessionLoadedHash: null,
       skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : (lockHash ? lockFile : null),
       skillVersionSource: entry.skillVersionSource !== undefined
         ? entry.skillVersionSource
@@ -229,12 +247,14 @@ export function resolveSkillVersion(cwd, entry = {}) {
   if (lockHash) {
     return {
       skillHash: lockHash,
+      sessionLoadedHash: null,
       skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : lockFile,
       skillVersionSource: entry.skillVersionSource !== undefined ? entry.skillVersionSource : 'repo_lock'
     }
   }
   return {
     skillHash: null,
+    sessionLoadedHash: null,
     skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : null,
     skillVersionSource: entry.skillVersionSource !== undefined ? entry.skillVersionSource : 'unknown'
   }

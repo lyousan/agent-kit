@@ -6,6 +6,7 @@
  * and concise Markdown reports.
  */
 export const FORMULA_VERSION = '2.0.0'
+export const LEGACY_FORMULA_VERSION = '1.0.0'
 
 export const DIMENSION_WEIGHTS = Object.freeze({
   rework: 0.25,
@@ -100,7 +101,7 @@ function filterComparablePriorEntries(target = {}, priorLedgerEntries = []) {
   let clusters = []
 
   for (const e of priorLedgerEntries || []) {
-    if (!e || e.formulaVersion !== FORMULA_VERSION) continue
+    if (!e || e.formulaVersion !== LEGACY_FORMULA_VERSION) continue
     const et = e.target || null
     if (et) {
       const priorScope = getTargetScope(et)
@@ -578,7 +579,6 @@ export function scoreUnit(unit) {
     const coordStatus = unit?.coordinatorLink?.status || null
 
     if (guardDeniedCount > 0) {
-      addEndorsement('guard_saved', '护栏成功拦截越界操作', `Coordinator PreToolUse 硬护栏拦截 ${guardDeniedCount} 次`)
       deduct(flowAcc, 'flow.guard_friction', 'flow', 'guardDeniedCount', guardDeniedCount, 0, Math.min(8, guardDeniedCount * 2))
     }
 
@@ -733,16 +733,20 @@ export function scoreUnit(unit) {
   if (cohort === 'run' && parallelismRatio !== null && parallelismRatio >= 1.8) {
     addEndorsement('strong_parallelism', '多 Agent 并行加速明显', `实测并行倍率 ${round2(parallelismRatio)}×`)
   }
-  if (cohort === 'run' && reworkTotal === 0 && errorSessionCount === 0 && totalTokens >= 50_000) {
-    addEndorsement('zero_rework_run', '零返工一次收敛', `${dispatchCount || sessionCount} 节点无续派/重试/报错`)
-  }
+
+  const hasFlowEvidence = Boolean(
+    jsk.hasBinding || jsk.eventCount > 0 || jsk.skillsLockDrift ||
+    num(jsk.handoffOkCount) > 0 || num(jsk.handoffFailedCount) > 0 ||
+    num(jsk.coordinatorCompactionCount) > 0 || optNum(jsk.metaTaggedRatio) !== null
+  )
+  const isEvidenceMissing = cohort === 'run' && !codeAvailable && !hasFlowEvidence
 
   const dimensions = {
-    rework: reworkScore,
-    context: contextScore,
-    efficiency: efficiencyScore,
-    flow: flowScore,
-    roi: roiScore
+    rework: isEvidenceMissing ? null : reworkScore,
+    context: isEvidenceMissing ? null : contextScore,
+    efficiency: isEvidenceMissing ? null : efficiencyScore,
+    flow: isEvidenceMissing ? null : flowScore,
+    roi: isEvidenceMissing ? null : roiScore
   }
 
   let wSum = 0
@@ -753,7 +757,8 @@ export function scoreUnit(unit) {
       vSum += dimensions[k] * w
     }
   }
-  const score = wSum > 0 ? clampScore(vSum / wSum) : 0
+  const score = isEvidenceMissing ? null : (wSum > 0 ? clampScore(vSum / wSum) : 0)
+  const unitEndorsements = isEvidenceMissing ? [] : positiveEndorsements
 
   return {
     id: unit?.id || 'unknown',
@@ -762,11 +767,14 @@ export function scoreUnit(unit) {
     source: unit?.source || cohort,
     cohort,
     isTrivial,
+    formulaVersion: LEGACY_FORMULA_VERSION,
+    isLegacy: true,
+    status: isEvidenceMissing ? 'needs_evidence' : 'scored',
     score,
     dimensions,
     deductions,
     anomalies,
-    positiveEndorsements,
+    positiveEndorsements: unitEndorsements,
     blindSpots,
     rawMetrics: {
       totalTokens,
@@ -1060,11 +1068,18 @@ export function aggregateEvaluation({
   const recurring = anomalies.filter(a => a.recurrence >= 2)
   if (recurring.length) reasons.push(`recurring_anomalies:${recurring.map(a => `${a.code}(${a.recurrence}x)`).join(',')}`)
 
-  const alert = { triggered: reasons.length > 0, exitCode: reasons.length > 0 ? 2 : 0, reasons }
+  const alert = {
+    triggered: reasons.length > 0,
+    exitCode: reasons.length > 0 ? 2 : 0,
+    reasons,
+    legacyCompatibilityOnly: true,
+    note: 'Legacy v1 compatibility alert (75/60/-8); never applies to v2.0.0 scores.'
+  }
 
   return {
     generatedAt: nowIso,
-    formulaVersion: FORMULA_VERSION,
+    formulaVersion: LEGACY_FORMULA_VERSION,
+    isLegacy: true,
     target,
     skillsLock,
     primaryScore,
@@ -1103,9 +1118,9 @@ export function renderMarkdownReport(ev) {
     : `${ev.trend.deltaVsBaseline >= 0 ? '+' : ''}${ev.trend.deltaVsBaseline}（对比前 ${Math.min(5, ev.trend.priorEntryCount)} 期均值 ${ev.trend.rollingBaseline}）`
 
   const lines = [
-    `# /jsk-retro Flow 健康度复盘 · ${scopeDesc}`,
+    `# /jsk-retro Flow 健康度复盘 · ${scopeDesc}（Legacy v1 兼容口径）`,
     '',
-    `- 生成时间：${ev.generatedAt} · 公式版本：\`v${ev.formulaVersion}\` · \`skills-lock\`：\`${lockHash}\``,
+    `- 生成时间：${ev.generatedAt} · 公式版本：\`v${ev.formulaVersion}\`（历史兼容，非 v2.0.0） · \`skills-lock\`：\`${lockHash}\``,
     ...(t.windowStart || t.windowEnd ? [`- 评估时间窗：\`${winLabel}\`（\`${t.windowStart || '—'}\` ~ \`${t.windowEnd || '—'}\`）`] : []),
     `- 告警状态：${ev.alert.triggered ? `**ALERT (exit 2)** — ${ev.alert.reasons.join('；')}` : 'HEALTHY (exit 0)'}`,
     `- 证据置信度：**${ev.confidence.level} (${ev.confidence.score}/100)**（独立指标，不计入健康分）`,
@@ -1706,9 +1721,123 @@ export function computeWaitConcurrency(timelines) {
   return { unionMs, peakCount, peaks, trajectory }
 }
 
+function v2HasAnyReworkSignal(bucket) {
+  if (!bucket || typeof bucket !== 'object') return false
+  if (Array.isArray(bucket.requests) && bucket.requests.length > 0) return true
+  for (const field of ['addedTokens', 'inputTokens', 'outputTokens', 'cacheWriteTokens', 'proxyMs']) {
+    const n = v2FiniteNum(bucket[field])
+    if (n !== null && n > 0) return true
+  }
+  if (bucket.proxyMsByGap && typeof bucket.proxyMsByGap === 'object') {
+    for (const v of Object.values(bucket.proxyMsByGap)) {
+      const n = v2FiniteNum(v)
+      if (n !== null && n > 0) return true
+    }
+  }
+  return false
+}
+
+function v2NormalizeOriginalBlocker(b) {
+  if (!b || typeof b !== 'object') return null
+  const stRaw = typeof b.status === 'string' ? b.status.trim().toLowerCase() : ''
+  const status = stRaw || (b.partial === true ? 'partial' : b.closed === true ? 'closed' : b.closed === false ? 'open' : 'pending')
+  return {
+    id: b.id ?? null,
+    ...(b.counterexampleId !== undefined ? { counterexampleId: b.counterexampleId } : {}),
+    ...(b.taskId !== undefined ? { taskId: b.taskId } : {}),
+    entry: b.entry ?? b.file ?? b.location ?? null,
+    condition: b.condition ?? b.repro ?? b.counterexample ?? b.summary ?? null,
+    status,
+    firstCandidate: b.firstCandidate ?? b.candidateSha ?? b.firstCandidateSha ?? null,
+    resolution: b.resolution ?? b.fix ?? null,
+    verificationReceipt: b.verificationReceipt ?? b.receipt ?? b.verifiedBy ?? null
+  }
+}
+
+function v2NormalizeRegression(r, defaultStatus = 'new_regression') {
+  if (!r || typeof r !== 'object') {
+    return { id: r ?? null, entry: null, condition: null, status: defaultStatus, firstCandidate: null, resolution: null, verificationReceipt: null }
+  }
+  return {
+    id: r.id ?? null,
+    ...(r.counterexampleId !== undefined ? { counterexampleId: r.counterexampleId } : {}),
+    entry: r.entry ?? r.file ?? r.location ?? null,
+    condition: r.condition ?? r.repro ?? r.summary ?? null,
+    status: typeof r.status === 'string' && r.status.trim() ? r.status.trim().toLowerCase() : defaultStatus,
+    firstCandidate: r.firstCandidate ?? r.candidateSha ?? null,
+    resolution: r.resolution ?? r.fix ?? null,
+    verificationReceipt: r.verificationReceipt ?? r.receipt ?? r.verifiedBy ?? null
+  }
+}
+
+function v2NormalizeReviewRound(r, idx) {
+  if (!r || typeof r !== 'object') return null
+  return {
+    round: r.round ?? idx + 1,
+    verdict: typeof r.verdict === 'string' ? r.verdict.trim().toUpperCase() : (r.verdict ?? null),
+    candidateSha: v2NormSha(r.candidateSha) ?? r.candidateSha ?? null,
+    candidateTreeSha: v2NormSha(r.candidateTreeSha ?? r.treeSha) ?? r.candidateTreeSha ?? r.treeSha ?? null,
+    receipt: r.receipt ?? r.verificationReceipt ?? null,
+    closedBlockerIds: Array.isArray(r.closedBlockerIds) ? [...r.closedBlockerIds] : [],
+    newRegressionIds: Array.isArray(r.newRegressionIds) ? [...r.newRegressionIds] : []
+  }
+}
+
+function v2NormalizePostReviewDelta(delta) {
+  if (!delta || typeof delta !== 'object') return null
+  return {
+    kind: typeof delta.kind === 'string' && delta.kind.trim() ? delta.kind.trim().toLowerCase() : null,
+    filesChanged: v2FiniteNum(delta.filesChanged),
+    insertions: v2FiniteNum(delta.insertions),
+    deletions: v2FiniteNum(delta.deletions),
+    summary: delta.summary ?? null,
+    verifier: delta.verifier ?? null,
+    receipt: delta.receipt ?? delta.verificationReceipt ?? null,
+    exception: delta.exception ?? null
+  }
+}
+
+function v2NormalizeReworkChain(c) {
+  if (!c || typeof c !== 'object') return null
+  return {
+    kind: typeof c.kind === 'string' && c.kind.trim() ? c.kind.trim().toLowerCase() : null,
+    role: c.role ?? null,
+    sessionId: c.sessionId ?? null,
+    dispatchId: c.dispatchId ?? null,
+    status: typeof c.status === 'string' && c.status.trim() ? c.status.trim().toLowerCase() : null,
+    receipt: c.receipt ?? c.verificationReceipt ?? null,
+    successor: c.successor ?? null
+  }
+}
+
+function v2GetRawReworkChains(delivery) {
+  if (Array.isArray(delivery?.reworkChains)) return delivery.reworkChains
+  if (Array.isArray(delivery?.review?.reworkChains)) return delivery.review.reworkChains
+  if (Array.isArray(delivery?.chain?.reworkChains)) return delivery.chain.reworkChains
+  return []
+}
+
+function v2DetectSubstantiveRevision(delivery, m01Status) {
+  const review = delivery?.review || {}
+  const effort = delivery?.effort || {}
+  const postReviewDelta = v2NormalizePostReviewDelta(review.postReviewDelta)
+  const postReviewDeltaKind = postReviewDelta?.kind || null
+  const reviewRounds = Array.isArray(review.reviewRounds) ? review.reviewRounds.filter(r => r && typeof r === 'object') : []
+  const reworkChains = v2GetRawReworkChains(delivery).filter(c => c && typeof c === 'object')
+  return Boolean(
+    effort.hasRework === true ||
+    effort.unquantifiableRework ||
+    m01Status === 'fail' ||
+    reviewRounds.length > 1 ||
+    v2HasAnyReworkSignal(effort.rework) ||
+    postReviewDeltaKind === 'substantive' ||
+    reworkChains.length > 0
+  )
+}
+
 function v2ResolveEffortBucket(bucket, gapMs) {
   if (!bucket || typeof bucket !== 'object') {
-    return { addedTokens: null, cacheReadTokens: null, reasoningTokens: null, proxyMs: null, hasRequests: false, costSummary: null }
+    return { addedTokens: null, cacheReadTokens: null, reasoningTokens: null, proxyMs: null, hasRequests: false, proxyUnobservable: false, costSummary: null }
   }
   const hasReqs = Array.isArray(bucket.requests)
   let addedTokens = null
@@ -1735,15 +1864,22 @@ function v2ResolveEffortBucket(bucket, gapMs) {
   }
 
   let proxyMs = null
+  let proxyUnobservable = false
   if (hasReqs && bucket.requests.length > 0) {
-    proxyMs = computeProxyHours(bucket.requests, { gapMs }).totalMs
+    const ph = computeProxyHours(bucket.requests, { gapMs })
+    if (ph.includedCount > 0 && ph.totalMs > 0) {
+      proxyMs = ph.totalMs
+    } else {
+      proxyMs = null
+      proxyUnobservable = true
+    }
   } else if (bucket.proxyMsByGap && v2FiniteNum(bucket.proxyMsByGap[gapMs]) !== null) {
     proxyMs = v2FiniteNum(bucket.proxyMsByGap[gapMs])
   } else if (v2FiniteNum(bucket.proxyMs) !== null) {
     proxyMs = v2FiniteNum(bucket.proxyMs)
   }
 
-  return { addedTokens, cacheReadTokens, reasoningTokens, proxyMs, hasRequests: hasReqs, costSummary }
+  return { addedTokens, cacheReadTokens, reasoningTokens, proxyMs, hasRequests: hasReqs, proxyUnobservable, costSummary }
 }
 
 function v2EvaluateDelivery(delivery, gapMs) {
@@ -1781,44 +1917,62 @@ function v2EvaluateDelivery(delivery, gapMs) {
   let m02Closed = 0
   let m02Total = 0
   const m02Breakdown = { closed: 0, open: 0, partial: 0, reopened: 0, newRegressions: 0, preExisting: 0, sameTreeReruns: 0 }
-  const newRegressions = Array.isArray(review.newRegressions) ? [...review.newRegressions] : []
-  const preExisting = Array.isArray(review.preExisting) ? [...review.preExisting] : []
+  const originalBlockers = []
+  const newRegressions = Array.isArray(review.newRegressions) ? review.newRegressions.map(r => v2NormalizeRegression(r, 'new_regression')) : []
+  const preExisting = Array.isArray(review.preExisting) ? review.preExisting.map(r => v2NormalizeRegression(r, 'pre_existing')) : []
   const sameTreeReruns = Array.isArray(review.sameTreeReruns) ? [...review.sameTreeReruns] : []
+  const reviewRounds = Array.isArray(review.reviewRounds) ? review.reviewRounds.map((r, i) => v2NormalizeReviewRound(r, i)).filter(Boolean) : []
+  const postReviewDelta = v2NormalizePostReviewDelta(review.postReviewDelta)
+  const postReviewDeltaKind = postReviewDelta?.kind || null
+  const hasUnknownPostReviewDelta = Boolean(
+    review.postReviewDelta &&
+    typeof review.postReviewDelta === 'object' &&
+    (!postReviewDeltaKind || postReviewDeltaKind === 'unknown' || postReviewDeltaKind === 'pending')
+  )
+  const reworkChains = v2GetRawReworkChains(delivery).map(v2NormalizeReworkChain).filter(Boolean)
   m02Breakdown.sameTreeReruns = sameTreeReruns.length
+
+  if (Array.isArray(review.originalBlockers)) {
+    const seen = new Set()
+    for (const b of review.originalBlockers) {
+      if (!b || typeof b !== 'object') continue
+      const st = String(b.status || '').trim().toLowerCase()
+      if (st === 'new_regression') {
+        newRegressions.push(v2NormalizeRegression(b, 'new_regression'))
+        continue
+      }
+      if (st === 'pre_existing') {
+        preExisting.push(v2NormalizeRegression(b, 'pre_existing'))
+        continue
+      }
+      const norm = v2NormalizeOriginalBlocker(b)
+      const dedupeId = norm.counterexampleId
+        ? `ce:${String(norm.counterexampleId).trim()}`
+        : `${norm.taskId || ''}:${String(norm.id || '').trim()}`
+      if (dedupeId && dedupeId !== ':' && seen.has(dedupeId)) continue
+      if (dedupeId && dedupeId !== ':') seen.add(dedupeId)
+      originalBlockers.push(norm)
+    }
+  }
 
   if (m01Status === 'pass') {
     m02Status = 'not_applicable'
   } else if (m01Status === 'fail') {
     if (Array.isArray(review.originalBlockers)) {
-      const seen = new Set()
-      let hasPending = false
-      for (const b of review.originalBlockers) {
-        if (!b || typeof b !== 'object') continue
-        const st = String(b.status || '').trim().toLowerCase()
-        if (st === 'new_regression') {
-          newRegressions.push(b)
-          continue
-        }
-        if (st === 'pre_existing') {
-          preExisting.push(b)
-          continue
-        }
-        const dedupeId = b.counterexampleId
-          ? `ce:${String(b.counterexampleId).trim()}`
-          : `${b.taskId || ''}:${String(b.id || '').trim()}`
-        if (dedupeId && dedupeId !== ':' && seen.has(dedupeId)) continue
-        if (dedupeId && dedupeId !== ':') seen.add(dedupeId)
-        if (st === 'closed' || (b.closed === true && !b.partial && st !== 'partial' && st !== 'open' && st !== 'reopened')) {
+      let hasPending = review.originalBlockers.some(b => !b || typeof b !== 'object')
+      for (const norm of originalBlockers) {
+        const st = norm.status
+        if (st === 'closed') {
           m02Closed++
           m02Total++
           m02Breakdown.closed++
-        } else if (st === 'partial' || b.partial === true) {
+        } else if (st === 'partial') {
           m02Total++
           m02Breakdown.partial++
         } else if (st === 'reopened') {
           m02Total++
           m02Breakdown.reopened++
-        } else if (st === 'open' || b.closed === false) {
+        } else if (st === 'open') {
           m02Total++
           m02Breakdown.open++
         } else {
@@ -1859,24 +2013,23 @@ function v2EvaluateDelivery(delivery, gapMs) {
   }
   if (m04Status === 'pending') exclusionReasons.push('missing_m04_tree')
 
-  // M05: Merge Gate PASS tree === merge tree
-  const passTreeSha = v2NormSha(gate.passTreeSha ?? gate.treeSha)
+  // M05: Merge Gate PASS tree === merge tree (only verifiable final PASS tree may score pass/fail)
   const gateStatus = typeof gate.status === 'string' ? gate.status.trim().toLowerCase() : null
   const gateOnlyCiOrText = Boolean(gate.onlyCiGreen || gate.onlyPassText || gateStatus === 'ci_only')
+  const rawPassTree = Object.prototype.hasOwnProperty.call(gate, 'passTreeSha') ? gate.passTreeSha : gate.treeSha
+  const passTreeSha = gateStatus === 'pass' && !gateOnlyCiOrText ? v2NormSha(rawPassTree) : null
   let m05Status = 'pending'
-  if (gateOnlyCiOrText || !gateStatus || gateStatus === 'pending' || gateStatus === 'missing') {
-    m05Status = 'pending'
-  } else if (gateStatus === 'pass') {
-    m05Status = passTreeSha && mergeTreeSha ? (passTreeSha === mergeTreeSha ? 'pass' : 'fail') : 'pending'
-  } else if (gateStatus === 'fail' || gateStatus === 'drift' || gateStatus === 'timeout') {
-    m05Status = 'fail'
+  if (!gateOnlyCiOrText && gateStatus === 'pass' && passTreeSha && mergeTreeSha) {
+    m05Status = passTreeSha === mergeTreeSha ? 'pass' : 'fail'
   }
   if (m05Status === 'pending') exclusionReasons.push('missing_m05_gate_tree')
 
-  // M06 & M07: Direct effort (initial + rework)
+  // M06 & M07: Direct effort (initial + rework); aggregate ALL revision signals before allowing zero rework
+  const hasSubstantiveRevision = v2DetectSubstantiveRevision(delivery, m01Status)
   const initialEffort = v2ResolveEffortBucket(effort.initial, gapMs)
-  const hasRework = effort.hasRework !== undefined ? Boolean(effort.hasRework) : (m01Status === 'fail')
-  const reworkEffort = effort.rework ? v2ResolveEffortBucket(effort.rework, gapMs) : (hasRework ? null : { addedTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, proxyMs: 0 })
+  const reworkEffort = effort.rework
+    ? v2ResolveEffortBucket(effort.rework, gapMs)
+    : (hasSubstantiveRevision ? null : { addedTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, proxyMs: 0, hasRequests: false, proxyUnobservable: false })
 
   const m06InitTok = initialEffort.addedTokens
   const m06ReworkTok = reworkEffort ? reworkEffort.addedTokens : null
@@ -1898,6 +2051,7 @@ function v2EvaluateDelivery(delivery, gapMs) {
     m07Status = 'scored'
   } else {
     exclusionReasons.push('missing_m07_proxy_hours')
+    if (reworkEffort?.proxyUnobservable) exclusionReasons.push('unobservable_rework_proxy_hours')
   }
 
   // M08: Orchestration continuity
@@ -1915,7 +2069,7 @@ function v2EvaluateDelivery(delivery, gapMs) {
   const receipt = typeof review.lastReviewReceipt === 'string' ? review.lastReviewReceipt.trim().toLowerCase() : null
   const lastRoundKind = typeof review.lastRoundKind === 'string'
     ? review.lastRoundKind.trim().toLowerCase()
-    : (typeof review.postReviewDelta?.kind === 'string' ? review.postReviewDelta.kind.trim().toLowerCase() : null)
+    : postReviewDeltaKind
   let m09Status = 'pending'
   let m09Exception = null
   if (receipt === 'verified') {
@@ -1926,21 +2080,31 @@ function v2EvaluateDelivery(delivery, gapMs) {
   } else if (receipt === 'pending_receipt') {
     m09Status = 'pending_receipt'
     m09Exception = 'pending_receipt'
-  } else if (lastRoundKind === 'no_rework' && m01Status === 'pass') {
+  } else if (lastRoundKind === 'no_rework' && m01Status === 'pass' && !hasSubstantiveRevision && !hasUnknownPostReviewDelta) {
     m09Status = 'pass'
-  } else if (lastRoundKind === 'mechanical_sync') {
+  } else if (lastRoundKind === 'mechanical_sync' && postReviewDeltaKind !== 'substantive') {
     m09Status = m04Status === 'pending' ? 'pending' : 'pass'
     m09Exception = 'mechanical_sync'
   }
   if (m09Status === 'pending') exclusionReasons.push('missing_m09_receipt')
 
-  // M10: Owner additional intervention rounds
+  // M10: Owner additional intervention rounds (must explicitly confirm reviewed === true and array rounds)
   let m10Status = 'pending'
   const countedOwnerRounds = []
   const excludedOwnerRounds = []
-  if (owner && owner.status !== 'pending' && owner.reviewed !== false) {
+  const ownerStatus = typeof owner?.status === 'string' ? owner.status.trim().toLowerCase() : null
+  const ownerVerified = Boolean(
+    owner &&
+    typeof owner === 'object' &&
+    owner.reviewed === true &&
+    ownerStatus !== 'pending' &&
+    ownerStatus !== 'missing' &&
+    ownerStatus !== 'unknown' &&
+    Array.isArray(owner.rounds)
+  )
+  if (ownerVerified) {
     m10Status = 'scored'
-    const rounds = Array.isArray(owner.rounds) ? owner.rounds : []
+    const rounds = owner.rounds
     for (let i = 0; i < rounds.length; i++) {
       const r = rounds[i]
       if (!r || typeof r !== 'object') continue
@@ -1974,15 +2138,19 @@ function v2EvaluateDelivery(delivery, gapMs) {
     m02: { status: m02Status, closed: m02Closed, total: m02Total, breakdown: m02Breakdown },
     m03: { status: m03Status },
     m04: { status: m04Status, reviewKind, matched: m04Status === 'pass', reviewTreeSha, mergeTreeSha },
-    m05: { status: m05Status, matched: m05Status === 'pass', passTreeSha, mergeTreeSha, onlyCiOrText: gateOnlyCiOrText },
+    m05: { status: m05Status, matched: m05Status === 'pass', passTreeSha, mergeTreeSha, gateStatus, onlyCiOrText: gateOnlyCiOrText },
     m06: { status: m06Status, initialTokens: m06InitTok, reworkTokens: m06ReworkTok, totalTokens: m06Status === 'scored' ? m06InitTok + m06ReworkTok : null },
     m07: { status: m07Status, initialMs: m07InitMs, reworkMs: m07ReworkMs, totalMs: m07Status === 'scored' ? m07InitMs + m07ReworkMs : null },
     m08: { status: m08Status, issues: chainIssues },
     m09: { status: m09Status, exception: m09Exception, lastRoundKind },
     m10: { status: m10Status, countedRounds: countedOwnerRounds, excludedRounds: excludedOwnerRounds },
+    originalBlockers,
     newRegressions,
     preExisting,
     sameTreeReruns,
+    reviewRounds,
+    postReviewDelta,
+    reworkChains,
     inCommonSample: exclusionReasons.length === 0,
     exclusionReasons
   }
@@ -2361,8 +2529,10 @@ export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, wi
         const raw = commonRawMap.get(d.key)
         const effort = raw?.effort || {}
         const init = v2ResolveEffortBucket(effort.initial, g)
-        const hasRework = effort.hasRework !== undefined ? Boolean(effort.hasRework) : (d.m01.status === 'fail')
-        const rework = effort.rework ? v2ResolveEffortBucket(effort.rework, g) : (hasRework ? null : { proxyMs: 0 })
+        const hasSubstantive = v2DetectSubstantiveRevision(raw, d.m01.status)
+        const rework = effort.rework
+          ? v2ResolveEffortBucket(effort.rework, g)
+          : (hasSubstantive ? null : { proxyMs: 0 })
         const initMs = init.proxyMs
         const reworkMs = rework ? rework.proxyMs : null
         const ok = initMs !== null && reworkMs !== null && (initMs + reworkMs) > 0
@@ -2376,14 +2546,39 @@ export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, wi
           }
         }
       })
+      const unobservableDeliveryKeys = recomputed.filter(item => item.m07.status !== 'scored').map(item => item.key)
       const gEval = v2EvaluateFixedCommonSample(recomputed)
-      sensitivityByGapMs[g] = {
-        gapMs: g,
-        m07: gEval.metrics.M07,
-        score: gEval.score,
-        scoreLow: gEval.scoreLow,
-        scoreHigh: gEval.scoreHigh,
-        isRange: gEval.isRange
+      if (unobservableDeliveryKeys.length > 0) {
+        sensitivityByGapMs[g] = {
+          gapMs: g,
+          status: 'pending',
+          m07: {
+            ...gEval.metrics.M07,
+            status: 'pending',
+            score: null,
+            scoreLow: null,
+            scoreHigh: null,
+            contribution: null,
+            contributionLow: null,
+            contributionHigh: null
+          },
+          score: null,
+          scoreLow: null,
+          scoreHigh: null,
+          isRange: false,
+          unobservableDeliveryKeys
+        }
+      } else {
+        sensitivityByGapMs[g] = {
+          gapMs: g,
+          status: 'scored',
+          m07: gEval.metrics.M07,
+          score: gEval.score,
+          scoreLow: gEval.scoreLow,
+          scoreHigh: gEval.scoreHigh,
+          isRange: gEval.isRange,
+          unobservableDeliveryKeys: []
+        }
       }
     }
   }
@@ -2439,7 +2634,16 @@ export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, wi
     partialMetrics,
     sensitivityByGapMs,
     deliveries: evaluated,
-    excluded: excludedEvaluated.map(d => ({ key: d.key, reasons: d.exclusionReasons })),
+    excluded: excludedEvaluated.map(d => ({
+      key: d.key,
+      reasons: d.exclusionReasons,
+      exclusionReasons: d.exclusionReasons,
+      originalBlockers: d.originalBlockers,
+      newRegressions: d.newRegressions,
+      reviewRounds: d.reviewRounds,
+      postReviewDelta: d.postReviewDelta,
+      reworkChains: d.reworkChains
+    })),
     duplicateDeliveryKeys,
     exceptions,
     guardSummary,
@@ -2510,10 +2714,42 @@ export function renderV2MarkdownReport(ev) {
     )
   }
 
+  if (ev.status === 'needs_evidence' && ev.partialMetrics) {
+    lines.push('## 可核分项（partialMetrics，不合成总分）', '', '| 指标 | 分子 / 分母 | 得分 | 状态 |', '| --- | --- | ---: | --- |')
+    for (const def of V2_METRICS) {
+      const m = ev.partialMetrics[def.id]
+      if (!m || m.status === 'pending') continue
+      const frac = m.status === 'not_applicable' ? '—' : m.isRange ? `${m.numerator}–${m.numeratorHigh}/${m.denominator}` : `${m.numerator ?? 0}/${m.denominator ?? 0}`
+      lines.push(`| ${def.id} ${def.label} | ${frac} | ${fmtScore(m)} | ${m.status} |`)
+    }
+    lines.push('')
+  }
+
+  const evidenceDeliveries = (ev.deliveries || []).filter(d =>
+    (d.originalBlockers && d.originalBlockers.length) ||
+    (d.newRegressions && d.newRegressions.length) ||
+    (d.reviewRounds && d.reviewRounds.length) ||
+    d.postReviewDelta ||
+    (d.reworkChains && d.reworkChains.length)
+  )
+  if (evidenceDeliveries.length) {
+    lines.push('## 交付证据摘要（原反例 / 新增回归 / 末审增量 / 返修链）', '')
+    for (const d of evidenceDeliveries) {
+      lines.push(`- \`${d.key}\`：原反例 ${d.originalBlockers?.length || 0} 条 / 新增回归 ${d.newRegressions?.length || 0} 条 / 轮次 ${d.reviewRounds?.length || 0} 轮 / 返修链 ${d.reworkChains?.length || 0} 条${d.postReviewDelta ? ` / 末审增量：${d.postReviewDelta.kind || 'unknown'}（${d.postReviewDelta.filesChanged ?? '?'} 文件 +${d.postReviewDelta.insertions ?? '?'}/-${d.postReviewDelta.deletions ?? '?'}）` : ''}`)
+      for (const b of d.originalBlockers || []) {
+        lines.push(`  - [原反例 ${b.id ?? '—'}] ${b.status} · 入口：${b.entry || '—'} · 条件：${b.condition || '—'} · 回执：${b.verificationReceipt || '—'}`)
+      }
+      for (const r of d.newRegressions || []) {
+        lines.push(`  - [新增回归 ${r.id ?? '—'}] ${r.status} · 入口：${r.entry || '—'} · 条件：${r.condition || '—'} · 回执：${r.verificationReceipt || '—'}`)
+      }
+    }
+    lines.push('')
+  }
+
   if (ev.excluded?.length) {
     lines.push('## 移出共同样本的交付', '')
     for (const ex of ev.excluded) {
-      lines.push(`- \`${ex.key}\`：${ex.reasons.join(', ')}`)
+      lines.push(`- \`${ex.key}\`：${(ex.exclusionReasons || ex.reasons || []).join(', ')}`)
     }
     lines.push('')
   }

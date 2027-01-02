@@ -9,6 +9,7 @@ import {
   computeWaitConcurrency,
   DEFAULT_PROXY_GAP_MS,
   FORMULA_VERSION,
+  LEGACY_FORMULA_VERSION,
   PHASE_PRIORITY,
   PROXY_SENSITIVITY_GAPS_MS,
   renderMarkdownReport,
@@ -105,8 +106,10 @@ test('classifyUnit separates run, engineering session, and trivial Q&A', () => {
   )
 })
 
-test('scoreUnit gives healthy run high score with positive endorsements and itemized deductions', () => {
+test('scoreUnit gives healthy run high score with positive endorsements and no legacy auto-endorsements', () => {
   const s = scoreUnit(makeHealthyRun())
+  assert.equal(s.formulaVersion, LEGACY_FORMULA_VERSION)
+  assert.equal(s.isLegacy, true)
   assert.equal(s.score, 100)
   assert.equal(s.cohort, 'run')
   assert.equal(s.deductions.length, 0)
@@ -115,7 +118,7 @@ test('scoreUnit gives healthy run high score with positive endorsements and item
   assert.ok(codes.includes('clean_handoff'))
   assert.ok(codes.includes('high_cache_efficiency'))
   assert.ok(codes.includes('strong_parallelism'))
-  assert.ok(codes.includes('zero_rework_run'))
+  assert.ok(!codes.includes('zero_rework_run'))
 })
 
 test('scoreUnit excludes humanGateMs from internal wait penalties', () => {
@@ -144,11 +147,11 @@ test('scoreUnit does not penalize ROI when worktree was deleted (codeOutput unav
   assert.ok(s.blindSpots.includes('code_output_unavailable:run_healthy_1'))
 })
 
-test('scoreUnit rewards guard_denied as positive endorsement while penalizing guard miss & drift heavily', () => {
+test('scoreUnit does not endorse guard_denied as guard_saved while penalizing guard miss & drift heavily', () => {
   const guarded = scoreUnit(makeHealthyRun({
     jsk: { ...makeHealthyRun().jsk, guardDeniedCount: 2, mergeGateDriftCount: 1 }
   }))
-  assert.ok(guarded.positiveEndorsements.some(e => e.code === 'guard_saved'))
+  assert.ok(!guarded.positiveEndorsements.some(e => e.code === 'guard_saved'))
   assert.ok(guarded.positiveEndorsements.some(e => e.code === 'merge_gate_drift_caught'))
   assert.ok(guarded.dimensions.flow >= 94)
 
@@ -262,10 +265,17 @@ test('aggregateEvaluation triggers exit 2 on baseline drop, crash unit, P0, or r
       makeHealthyRun(),
       { id: 'session:trivial', kind: 'session', source: 'session', metrics: { turnCount: 1, requestCount: 1, totalTokens: 2000 } }
     ],
-    priorLedgerEntries: [{ formulaVersion: FORMULA_VERSION, primaryScore: 98, skillsLockHash: 'abc', anomalyCodes: [] }],
+    priorLedgerEntries: [
+      { formulaVersion: LEGACY_FORMULA_VERSION, primaryScore: 98, skillsLockHash: 'abc', anomalyCodes: [] },
+      { formulaVersion: FORMULA_VERSION, primaryScore: 50, skillsLockHash: 'abc', anomalyCodes: ['tool_io_flood'] }
+    ],
     coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true },
     skillsLock: { primaryHash: 'abc123456789' }
   })
+  assert.equal(healthy.formulaVersion, LEGACY_FORMULA_VERSION)
+  assert.equal(healthy.isLegacy, true)
+  assert.equal(healthy.alert.legacyCompatibilityOnly, true)
+  assert.equal(healthy.trend.priorEntryCount, 1)
   assert.equal(healthy.alert.triggered, false)
   assert.equal(healthy.alert.exitCode, 0)
   assert.equal(healthy.excludedTrivialCount, 1)
@@ -275,7 +285,7 @@ test('aggregateEvaluation triggers exit 2 on baseline drop, crash unit, P0, or r
     units: [makeHealthyRun({
       metrics: { ...makeHealthyRun().metrics, maxToolOutputSharePct: 70 }
     })],
-    priorLedgerEntries: [{ formulaVersion: FORMULA_VERSION, primaryScore: 95, skillsLockHash: 'abc', anomalyCodes: ['tool_io_flood'] }],
+    priorLedgerEntries: [{ formulaVersion: LEGACY_FORMULA_VERSION, primaryScore: 95, skillsLockHash: 'abc', anomalyCodes: ['tool_io_flood'] }],
     coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true },
     skillsLock: { primaryHash: 'abc123456789' }
   })
@@ -285,6 +295,7 @@ test('aggregateEvaluation triggers exit 2 on baseline drop, crash unit, P0, or r
 
   const md = renderMarkdownReport(recurring)
   assert.match(md, /# \/jsk-retro Flow 健康度复盘/)
+  assert.match(md, /Legacy v1/)
   assert.match(md, /ALERT \(exit 2\)/)
   assert.match(md, /跨期复发 2x/)
 })
@@ -347,13 +358,13 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
     units: [p2Unit],
     priorLedgerEntries: [
       {
-        formulaVersion: FORMULA_VERSION,
+        formulaVersion: LEGACY_FORMULA_VERSION,
         target: { scope: 'run', project: 'demo', runId: 'run_same' },
         primaryScore: 98,
         anomalyCodes: ['tool_io_flood']
       },
       {
-        formulaVersion: FORMULA_VERSION,
+        formulaVersion: LEGACY_FORMULA_VERSION,
         target: { scope: 'project', project: 'demo', range: '7d' },
         primaryScore: 95,
         anomalyCodes: ['tool_io_flood']
@@ -371,7 +382,7 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
     units: [makeHealthyRun({ id: 'run_new', metrics: { ...makeHealthyRun().metrics, maxToolOutputSharePct: 70 } })],
     priorLedgerEntries: [
       {
-        formulaVersion: FORMULA_VERSION,
+        formulaVersion: LEGACY_FORMULA_VERSION,
         target: { scope: 'run', project: 'demo', runId: 'run_prev' },
         primaryScore: 98,
         anomalyCodes: ['tool_io_flood']
@@ -390,7 +401,7 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
     units: [p2Unit],
     priorLedgerEntries: [
       {
-        formulaVersion: FORMULA_VERSION,
+        formulaVersion: LEGACY_FORMULA_VERSION,
         target: { scope: 'project', project: 'demo', windowStart: wStart, windowEnd: wEnd },
         windowStart: wStart,
         windowEnd: wEnd,
@@ -408,7 +419,7 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
     units: [p2Unit],
     priorLedgerEntries: [
       {
-        formulaVersion: FORMULA_VERSION,
+        formulaVersion: LEGACY_FORMULA_VERSION,
         target: { scope: 'project', project: 'demo', windowStart: '2026-04-01T00:00:00.000Z', windowEnd: wStart },
         windowStart: '2026-04-01T00:00:00.000Z',
         windowEnd: wStart,
@@ -425,7 +436,7 @@ test('R9: recurrence excludes same-run replays, overlapping windows, and mismatc
 test('R9 Round 2: clusters >=80% overlapping prior ledger entries keeping latest so replays never skew rolling baseline', () => {
   const mkEntry = (startIso, endIso, score, tsIso) => ({
     ts: tsIso,
-    formulaVersion: FORMULA_VERSION,
+    formulaVersion: LEGACY_FORMULA_VERSION,
     target: { scope: 'project', project: 'demo', windowStart: startIso, windowEnd: endIso },
     windowStart: startIso,
     windowEnd: endIso,
@@ -482,7 +493,7 @@ test('R9 Round 2: clusters >=80% overlapping prior ledger entries keeping latest
 test('R9 Round 3: later 48h window removes ALL overlapping prior daily entries [80, 100] leaving [90] so next 87 exits 0', () => {
   const mkEntry = (startIso, endIso, score, tsIso) => ({
     ts: tsIso,
-    formulaVersion: FORMULA_VERSION,
+    formulaVersion: LEGACY_FORMULA_VERSION,
     target: { scope: 'project', project: 'demo', windowStart: startIso, windowEnd: endIso },
     windowStart: startIso,
     windowEnd: endIso,
@@ -533,7 +544,7 @@ test('R9 Round 3: later 48h window removes ALL overlapping prior daily entries [
 })
 
 test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping real cross_agent_rework, tool_error_loop, and legacy loopCount', () => {
-  // 1. Mixed loops (3 internal_error_streak + 1 cross_agent_rework, mirrors bodapi run_8b5075f4ccd0)
+  // 1. Mixed loops (3 internal_error_streak + 1 cross_agent_rework, mirrors demo-app run_demo_001)
   const mixed = scoreUnit(makeHealthyRun({
     id: 'run_mixed_loops',
     metrics: { ...makeHealthyRun().metrics, toolErrorCount: 4, consecutiveToolErrorMax: 3 },
@@ -1043,8 +1054,9 @@ test('P10: 60/120/300s sensitivity changes ONLY M07; added tokens exclude cacheR
     { requestId: 'i2', sessionId: 'si', timestampMs: baseTs + 50_000, model: 'unpriced-m', inputTokens: 500, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 2000, reasoningTokens: 20, estimatedCostUsd: null }
   ]
   const reworkReqs = [
-    { requestId: 'r1', sessionId: 'sr', timestampMs: baseTs + 200_000, model: 'priced-m', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 0, estimatedCostUsd: 0.25 },
-    { requestId: 'r2', sessionId: 'sr', timestampMs: baseTs + 200_000 + 180_000, model: 'priced-m', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 0, estimatedCostUsd: 0.25 }
+    { requestId: 'r1', sessionId: 'sr', timestampMs: baseTs + 200_000, model: 'priced-m', inputTokens: 500, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 2500, reasoningTokens: 0, estimatedCostUsd: 0.12 },
+    { requestId: 'r2', sessionId: 'sr', timestampMs: baseTs + 220_000, model: 'priced-m', inputTokens: 500, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 2500, reasoningTokens: 0, estimatedCostUsd: 0.13 },
+    { requestId: 'r3', sessionId: 'sr', timestampMs: baseTs + 220_000 + 180_000, model: 'priced-m', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 0, estimatedCostUsd: 0.25 }
   ]
   const ev = scoreDeliveries(
     {
@@ -1063,13 +1075,13 @@ test('P10: 60/120/300s sensitivity changes ONLY M07; added tokens exclude cacheR
   // Added tokens = (1000+200+100) + (500+100) = 1900 initial; 2000 rework; cacheRead excluded; reasoning NOT doubled
   assert.equal(ev.metrics.M06.numerator, 1900)
   assert.equal(ev.metrics.M06.denominator, 3900)
-  // M07 sensitivity across 60/120/300s
+  // M07 sensitivity across 60/120/300s (observable 20s rework gap keeps PR valid in all 3 caps)
   assert.equal(ev.sensitivityByGapMs[60_000].m07.numerator, 50_000)
-  assert.equal(ev.sensitivityByGapMs[60_000].m07.denominator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[60_000].m07.denominator, 70_000)
   assert.equal(ev.sensitivityByGapMs[120_000].m07.numerator, 50_000)
-  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 70_000)
   assert.equal(ev.sensitivityByGapMs[300_000].m07.numerator, 50_000)
-  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 230_000)
+  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 250_000)
   assert.ok(ev.sensitivityByGapMs[300_000].score < ev.sensitivityByGapMs[120_000].score)
   // Window resources track cacheRead separately and partial/unknown pricing
   assert.equal(ev.resourceSummary.tokens.cacheReadTokens, 20_000)
@@ -1114,4 +1126,263 @@ test('pre-review P1 #2: computeConfidence deducts for missing request granularit
   assert.ok(degraded.blindSpots.includes('request_level_granularity_missing'))
   assert.ok(degraded.blindSpots.includes('attribution_conflicts:7'))
   assert.ok(degraded.blindSpots.includes('requests_sampled_capped:200/500'))
+})
+
+test('R4: legacy scoreUnit marks 1.0.0 and refuses fake 100 or auto-endorsements on missing evidence', () => {
+  const missing = scoreUnit({
+    kind: 'run',
+    id: 'r',
+    metrics: { totalTokens: 200_000, dispatchCount: 3 },
+    jsk: {},
+    codeOutput: { attribution: 'unavailable' }
+  })
+  assert.equal(missing.formulaVersion, LEGACY_FORMULA_VERSION)
+  assert.equal(missing.isLegacy, true)
+  assert.equal(missing.status, 'needs_evidence')
+  assert.equal(missing.score, null)
+  assert.deepEqual(missing.positiveEndorsements, [])
+
+  const withGuard = scoreUnit({
+    kind: 'run',
+    id: 'r',
+    metrics: { totalTokens: 200_000, dispatchCount: 3 },
+    jsk: { guardDeniedCount: 1 },
+    codeOutput: { attribution: 'unavailable' }
+  })
+  assert.equal(withGuard.formulaVersion, LEGACY_FORMULA_VERSION)
+  assert.equal(withGuard.status, 'needs_evidence')
+  assert.equal(withGuard.score, null)
+  assert.deepEqual(withGuard.positiveEndorsements, [])
+})
+
+test('R5: M05 stays pending and excluded without a verifiable final PASS tree', () => {
+  const base = makeV2Delivery({
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'verified' },
+    effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false }
+  })
+  const samePass = scoreDeliveries({ deliveries: [{ ...base, prNumber: 1, mergeGate: { status: 'pass', passTreeSha: T1 } }] })
+  assert.equal(samePass.commonCount, 1)
+  assert.equal(samePass.deliveries[0].m05.status, 'pass')
+
+  const diffPass = scoreDeliveries({ deliveries: [{ ...base, prNumber: 2, mergeGate: { status: 'pass', passTreeSha: T2 } }] })
+  assert.equal(diffPass.commonCount, 1)
+  assert.equal(diffPass.deliveries[0].m05.status, 'fail')
+
+  for (const st of ['timeout', 'drift', 'fail', 'waiting', 'pending']) {
+    const res = scoreDeliveries({ deliveries: [{ ...base, prNumber: 3, mergeGate: { status: st, treeSha: T2 } }] })
+    assert.equal(res.commonCount, 0, `${st} must exit common sample`)
+    assert.equal(res.deliveries[0].m05.status, 'pending', `${st} must keep M05 pending`)
+    assert.equal(res.deliveries[0].gateStatus, st)
+    assert.equal(res.deliveries[0].m05.gateStatus, st)
+    assert.equal(res.deliveries[0].m05.passTreeSha, null)
+    assert.ok(res.excluded[0].exclusionReasons.includes('missing_m05_gate_tree'))
+  }
+
+  const explicitNullPass = scoreDeliveries({ deliveries: [{ ...base, prNumber: 4, mergeGate: { status: 'pass', passTreeSha: null, treeSha: T1 } }] })
+  assert.equal(explicitNullPass.commonCount, 0)
+  assert.equal(explicitNullPass.deliveries[0].m05.status, 'pending')
+})
+
+test('R6: unknown or unobservable rework effort never defaults to zero or no_rework shortcut', () => {
+  const baseTs = 1_000_000
+  // Counterexample 1: firstVerdict APPROVE, no lastReviewReceipt, hasRework true, single rework request
+  const ce1 = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 1,
+      review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: undefined },
+      effort: {
+        initial: { addedTokens: 100, proxyMs: 1000 },
+        hasRework: true,
+        rework: { requests: [{ requestId: 'rw-solo', sessionId: 'sr', timestampMs: baseTs, addedTokens: 20 }] }
+      }
+    })]
+  })
+  assert.equal(ce1.commonCount, 0)
+  assert.equal(ce1.deliveries[0].m07.status, 'pending')
+  assert.equal(ce1.deliveries[0].m09.status, 'pending')
+  assert.ok(ce1.excluded[0].exclusionReasons.includes('missing_m07_proxy_hours'))
+  assert.ok(ce1.excluded[0].exclusionReasons.includes('unobservable_rework_proxy_hours'))
+
+  // Counterexample 2: postReviewDelta substantive + pending_receipt + missing rework effort
+  const ce2 = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 2,
+      review: {
+        firstVerdict: 'APPROVE',
+        reviewTreeSha: T1,
+        postReviewDelta: { kind: 'substantive', filesChanged: 2, insertions: 10, deletions: 4 },
+        lastReviewReceipt: 'pending_receipt'
+      },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 } }
+    })]
+  })
+  assert.equal(ce2.commonCount, 0)
+  assert.ok(ce2.excluded[0].exclusionReasons.includes('missing_m06_tokens'))
+  assert.ok(ce2.excluded[0].exclusionReasons.includes('missing_m07_proxy_hours'))
+
+  // All-over-cap rework bucket: excluded at 120s, included at 300s with 60s/120s sensitivity marked pending (not 0!)
+  const overCapRework = [
+    { requestId: 'oc1', sessionId: 'soc', timestampMs: baseTs, inputTokens: 100, outputTokens: 0 },
+    { requestId: 'oc2', sessionId: 'soc', timestampMs: baseTs + 180_000, inputTokens: 100, outputTokens: 0 }
+  ]
+  const at120 = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 3,
+      effort: { initial: { addedTokens: 100, proxyMs: 5000 }, rework: { requests: overCapRework } }
+    })]
+  }, { gapMs: 120_000 })
+  assert.equal(at120.commonCount, 0)
+  assert.ok(at120.excluded[0].exclusionReasons.includes('unobservable_rework_proxy_hours'))
+
+  const at300 = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 3,
+      effort: { initial: { addedTokens: 100, proxyMs: 5000 }, rework: { requests: overCapRework } }
+    })]
+  }, { gapMs: 300_000 })
+  assert.equal(at300.commonCount, 1)
+  assert.equal(at300.sensitivityByGapMs[300_000].m07.status, 'scored')
+  assert.equal(at300.sensitivityByGapMs[120_000].status, 'pending')
+  assert.equal(at300.sensitivityByGapMs[120_000].m07.status, 'pending')
+  assert.equal(at300.sensitivityByGapMs[120_000].score, null)
+  assert.deepEqual(at300.sensitivityByGapMs[120_000].unobservableDeliveryKeys, ['org/alpha#3'])
+  assert.equal(at300.sensitivityByGapMs[60_000].status, 'pending')
+
+  // Pure mechanical_sync does NOT trigger substantive rework; coord_authorized remains explicit fail
+  const mech = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 4,
+      review: {
+        firstVerdict: 'APPROVE',
+        reviewTreeSha: T1,
+        postReviewDelta: { kind: 'mechanical_sync', filesChanged: 1, insertions: 2, deletions: 2 },
+        lastReviewReceipt: undefined
+      },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 } }
+    })]
+  })
+  assert.equal(mech.commonCount, 1)
+  assert.equal(mech.score, 100)
+  assert.equal(mech.deliveries[0].m09.exception, 'mechanical_sync')
+
+  const coordAuth = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 5,
+      review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'coord_authorized' },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false }
+    })]
+  })
+  assert.equal(coordAuth.commonCount, 1)
+  assert.equal(coordAuth.deliveries[0].m09.status, 'fail')
+  assert.equal(coordAuth.deliveries[0].m09.exception, 'coord_authorized')
+
+  // Conflicting explicit hasRework: false with reworkChains / reviewRounds>1 still demands rework effort
+  const conflictChain = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 6,
+      review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastRoundKind: 'no_rework', lastReviewReceipt: undefined },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false },
+      reworkChains: [{ kind: 'native_subagent', role: 'fixer', sessionId: 's1', dispatchId: null, status: 'closed', receipt: 'ok', successor: null }]
+    })]
+  })
+  assert.equal(conflictChain.commonCount, 0)
+  assert.ok(conflictChain.excluded[0].exclusionReasons.includes('missing_m06_tokens'))
+  assert.ok(conflictChain.excluded[0].exclusionReasons.includes('missing_m09_receipt'))
+})
+
+test('R7: M10 rejects unverified or empty owner objects and empty optional objects never pass', () => {
+  const baseDelivery = makeV2Delivery({
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'verified' },
+    effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false }
+  })
+  for (const badOwner of [undefined, null, {}, { reviewed: true }, { rounds: [] }, { reviewed: false, rounds: [] }, { reviewed: true, status: 'pending', rounds: [] }]) {
+    const res = scoreDeliveries({
+      deliveries: [{ ...baseDelivery, prNumber: 1, owner: badOwner }]
+    })
+    assert.equal(res.commonCount, 0, `owner=${JSON.stringify(badOwner)} must exit common sample`)
+    assert.equal(res.deliveries[0].m10.status, 'pending')
+    assert.ok(res.excluded[0].exclusionReasons.includes('missing_m10_owner'))
+  }
+
+  const valid = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 2,
+      review: { firstVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'verified' },
+      effort: { initial: { addedTokens: 100, proxyMs: 1000 }, hasRework: false },
+      owner: { reviewed: true, rounds: [] }
+    })]
+  })
+  assert.equal(valid.commonCount, 1)
+  assert.equal(valid.metrics.M10.score, 100)
+
+  const allEmpty = scoreDeliveries({
+    deliveries: [{ repo: 'org/alpha', prNumber: 3, review: {}, mergeGate: {}, effort: {}, chain: {}, owner: {} }]
+  })
+  assert.equal(allEmpty.commonCount, 0)
+  for (const reason of ['missing_m01_first_review', 'missing_m04_tree', 'missing_m05_gate_tree', 'missing_m06_tokens', 'missing_m07_proxy_hours', 'missing_m08_chain', 'missing_m09_receipt', 'missing_m10_owner']) {
+    assert.ok(allEmpty.excluded[0].exclusionReasons.includes(reason), `expected ${reason}`)
+  }
+})
+
+test('R13: scoreDeliveries retains full sanitized evidence structures and needs_evidence markdown prints partialMetrics', () => {
+  const res = scoreDeliveries({
+    deliveries: [makeV2Delivery({
+      prNumber: 42,
+      mergeGate: { status: 'timeout' },
+      review: {
+        firstVerdict: 'REQUEST_CHANGES',
+        originalBlockers: [
+          { id: 'B1', entry: 'src/a.mjs:10', condition: 'null input', status: 'closed', firstCandidate: T1, resolution: 'guard added', verificationReceipt: 'r2-ok' },
+          { id: 'B2', entry: 'src/b.mjs:20', condition: 'stale cache', status: 'open', firstCandidate: T1, resolution: null, verificationReceipt: null },
+          { id: 'N1', entry: 'src/c.mjs:30', condition: 'new crash', status: 'new_regression', firstCandidate: T2, resolution: 'reverted', verificationReceipt: 'r3-ok' }
+        ],
+        secondVerdict: 'REQUEST_CHANGES',
+        reviewTreeSha: T1,
+        reviewRounds: [
+          { round: 1, verdict: 'REQUEST_CHANGES', candidateSha: MC, candidateTreeSha: T1, receipt: 'rev-1', closedBlockerIds: [], newRegressionIds: [] },
+          { round: 2, verdict: 'REQUEST_CHANGES', candidateSha: MC, candidateTreeSha: T2, receipt: 'rev-2', closedBlockerIds: ['B1'], newRegressionIds: ['N1'] }
+        ],
+        postReviewDelta: { kind: 'substantive', filesChanged: 1, insertions: 5, deletions: 2, summary: 'fix null', verifier: 'reviewer-2', receipt: 'vr-2', exception: null },
+        lastReviewReceipt: 'verified'
+      },
+      reworkChains: [
+        { kind: 'fixer', role: 'fixer', sessionId: 'sess-f1', dispatchId: 'disp-1', status: 'closed', receipt: 'r2', successor: null },
+        { kind: 'failed_redispatch', role: 'fixer', sessionId: 'sess-f0', dispatchId: 'disp-0', status: 'failed', receipt: null, successor: 'disp-1' }
+      ]
+    })]
+  })
+  assert.equal(res.status, 'needs_evidence')
+  assert.equal(res.commonCount, 0)
+  const d = res.deliveries[0]
+  assert.equal(d.originalBlockers.length, 2)
+  assert.equal(d.newRegressions.length, 1)
+  assert.equal(d.originalBlockers[0].entry, 'src/a.mjs:10')
+  assert.equal(d.originalBlockers[0].condition, 'null input')
+  assert.equal(d.originalBlockers[0].firstCandidate, T1)
+  assert.equal(d.originalBlockers[0].resolution, 'guard added')
+  assert.equal(d.originalBlockers[0].verificationReceipt, 'r2-ok')
+  assert.equal(d.reviewRounds.length, 2)
+  assert.deepEqual(d.reviewRounds[1].closedBlockerIds, ['B1'])
+  assert.deepEqual(d.reviewRounds[1].newRegressionIds, ['N1'])
+  assert.equal(d.postReviewDelta.kind, 'substantive')
+  assert.equal(d.postReviewDelta.filesChanged, 1)
+  assert.equal(d.postReviewDelta.verifier, 'reviewer-2')
+  assert.equal(d.reworkChains.length, 2)
+  assert.equal(d.reworkChains[1].successor, 'disp-1')
+
+  const ex = res.excluded[0]
+  assert.deepEqual(ex.exclusionReasons, ['missing_m05_gate_tree'])
+  assert.equal(ex.originalBlockers.length, 2)
+  assert.equal(ex.newRegressions.length, 1)
+  assert.equal(ex.reviewRounds.length, 2)
+  assert.equal(ex.postReviewDelta.kind, 'substantive')
+  assert.equal(ex.reworkChains.length, 2)
+
+  const md = renderV2MarkdownReport(res)
+  assert.match(md, /可核分项（partialMetrics，不合成总分）/)
+  assert.match(md, /M02 首修关闭原阻塞 \| 1\/2/)
+  assert.match(md, /交付证据摘要/)
+  assert.match(md, /\[原反例 B1\] closed/)
+  assert.match(md, /\[新增回归 N1\] new_regression/)
+  assert.match(md, /末审增量：substantive/)
 })

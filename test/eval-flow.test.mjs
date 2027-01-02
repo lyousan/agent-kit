@@ -2233,9 +2233,10 @@ test('P09/P10/P11/P12: cross-PR Owner dedupe, pre-window tracing isolation, unpr
         // Pre-window direct effort for org/alpha#1 (must NOT inflate window cost/tokens!)
         { requestId: 'pre1', sessionId: 's_a', timestampMs: preTs, model: 'm-p', inputTokens: 2000, outputTokens: 0, cacheReadTokens: 10000, estimatedCostUsd: 2.5, deliveryKey: 'org/alpha#1', effortPhase: 'initial' },
         { requestId: 'pre2', sessionId: 's_a', timestampMs: preTs + 50_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 1.0, deliveryKey: 'org/alpha#1', effortPhase: 'initial' },
-        // In-window rework with 180s gap (tests 60/120/300s sensitivity on M07!)
-        { requestId: 'rw1', sessionId: 's_a', timestampMs: winStart + 10_000, model: 'm-unknown', inputTokens: 500, outputTokens: 100, reasoningTokens: 40, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
-        { requestId: 'rw2', sessionId: 's_a', timestampMs: winStart + 190_000, model: 'm-unknown', inputTokens: 500, outputTokens: 100, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
+        // In-window rework with observable 10s step + 180s gap (tests 60/120/300s sensitivity on M07!)
+        { requestId: 'rw1', sessionId: 's_a', timestampMs: winStart + 10_000, model: 'm-unknown', inputTokens: 250, outputTokens: 50, reasoningTokens: 20, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
+        { requestId: 'rw2', sessionId: 's_a', timestampMs: winStart + 20_000, model: 'm-unknown', inputTokens: 250, outputTokens: 50, reasoningTokens: 20, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
+        { requestId: 'rw3', sessionId: 's_a', timestampMs: winStart + 200_000, model: 'm-unknown', inputTokens: 500, outputTokens: 100, estimatedCostUsd: null, deliveryKey: 'org/alpha#1', effortPhase: 'rework' },
         // In-window org/beta#2 effort
         { requestId: 'b1', sessionId: 's_b', timestampMs: winStart + 20_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 0.5, deliveryKey: 'org/beta#2', effortPhase: 'initial' },
         { requestId: 'b2', sessionId: 's_b', timestampMs: winStart + 40_000, model: 'm-p', inputTokens: 1000, outputTokens: 0, estimatedCostUsd: 0.5, deliveryKey: 'org/beta#2', effortPhase: 'initial' }
@@ -2295,8 +2296,8 @@ test('P09/P10/P11/P12: cross-PR Owner dedupe, pre-window tracing isolation, unpr
   assert.deepEqual(ev.windowResources.tokens.unknownPriceModels, ['m-unknown'])
   // 60/120/300s sensitivity alters ONLY M07
   assert.equal(ev.sensitivityByGapMs[120_000].m07.numerator, 70_000)
-  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 70_000)
-  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 250_000)
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 80_000)
+  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 260_000)
   // Uncapped majorEvents retains ALL 5 risk/cut_scope items (> Top-3!) even though PRs merged!
   assert.ok(ev.majorEvents.length >= 4, `expected >=4 major events, got ${ev.majorEvents.length}`)
   assert.ok(ev.majorEvents.some(m => m.kind === 'wrong_env'))
@@ -2338,7 +2339,9 @@ test('P14/P15/P16/P17: gate classifications, session scope isolation, ledger v1 
   assert.ok(p14.mergeGateRecords.some(r => r.classification === 'waiting'))
   assert.ok(p14.mergeGateRecords.some(r => r.classification === 'timeout'))
   assert.ok(p14.mergeGateRecords.some(r => r.classification === 'same_tree_rerun'))
-  assert.equal(p14.deliveries[0].m05.status, 'fail') // latest terminal is timeout (NOT stale earlier pass!)
+  assert.equal(p14.deliveries[0].m05.status, 'pending') // latest terminal is timeout -> no final PASS tree
+  assert.equal(p14.deliveries[0].gateStatus, 'timeout')
+  assert.equal(p14.deliveries[0].inCommonSample, false)
 
   // P15: session scope does NOT inherit PR score
   const p15 = evaluateFromBundle({

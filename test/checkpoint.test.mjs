@@ -249,7 +249,7 @@ test('updates only the target Wave row while protecting acceptance table and man
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const input = join(dir, 'plan.md')
   const output = join(dir, 'out.md')
-  writeFileSync(input, samplePlan)
+  writeFileSync(input, demoPlan)
   const cli = spawnSync(process.execPath, [
     script, 'row', '--input', input, '--output', output, '--wave', '1', '--status', '已核销', '--merge', 'deadbee'
   ], { encoding: 'utf8' })
@@ -456,11 +456,24 @@ test('resolveDeferredItem handles index, unique substring, errors, redaction and
   assert.throws(() => resolveDeferredItem(bySub.body, { match: '3', disposition: 'a\nb' }), /换行/)
 })
 
+const demoPlan = `<!-- jsk-wave-plan -->
+## Wave 施工与交付计划
+
+### 进度与证据
+
+<!-- jsk-wave-progress:start -->
+| Wave | 状态 | 负责人 / 分支 / SHA | PR / 审查 / CI / 联验 | 合并提交 | 阻塞与下一步 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 待开始 | - | - | - | - |
+| 2 | 待开始 | - | - | - | 等 Wave 1 |
+<!-- jsk-wave-progress:end -->
+`
+
 test('checkpoint emits no events.jsonl in local --input preview mode', t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-cp-ev-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const input = join(dir, 'plan.md')
-  writeFileSync(input, samplePlan)
+  writeFileSync(input, demoPlan)
   const res = spawnSync(process.execPath, [script, 'row', '--input', input, '--wave', '1', '--status', '施工中'], { cwd: dir, encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   assert.throws(() => readFileSync(join(dir, '.jsk', 'sessions', 'events.jsonl'), 'utf8'))
@@ -470,7 +483,7 @@ test('R7: checkpoint records sessionKey (sha256) on apply/conflict and respects 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'jsk-cp-skey-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   assert.equal(spawnSync('git', ['init'], { cwd: dir }).status, 0)
-  const comment = { id: 42, body: samplePlan, html_url: 'https://github.com/org/bodapi/issues/1#issuecomment-42' }
+  const comment = { id: 1, body: demoPlan, html_url: 'https://github.com/org/demo-app/issues/100#issuecomment-1' }
   writeFileSync(join(dir, 'comment.json'), JSON.stringify(comment))
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
     const fs = require('node:fs')
@@ -495,15 +508,15 @@ test('R7: checkpoint records sessionKey (sha256) on apply/conflict and respects 
 
   // 1. Successful apply records sessionKey (64-hex sha256)
   const ok = spawnSync(process.execPath, [
-    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
+    script, 'row', '--repo', 'org/demo-app', '--issue', '100', '--wave', '1',
     '--status', '施工中', '--revision', commentRevision(comment), '--apply'
   ], { cwd: dir, encoding: 'utf8', env: baseEnv })
   assert.equal(ok.status, 0, ok.stderr)
 
   // 2. Stale revision conflict also records sessionKey
   const conflict = spawnSync(process.execPath, [
-    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
-    '--status', '已合并', '--revision', '42-stale', '--apply'
+    script, 'row', '--repo', 'org/demo-app', '--issue', '100', '--wave', '1',
+    '--status', '已合并', '--revision', '1-stale', '--apply'
   ], { cwd: dir, encoding: 'utf8', env: baseEnv })
   assert.equal(conflict.status, 1)
 
@@ -519,14 +532,14 @@ test('R7: checkpoint records sessionKey (sha256) on apply/conflict and respects 
   assert.equal(cpLines[1].action, 'conflict')
   assert.equal(cpLines[1].ok, false)
   assert.equal(cpLines[1].sessionKey, cpLines[0].sessionKey)
-  assert.equal(bindLines[0].bound, '#1')
+  assert.equal(bindLines[0].bound, '#100')
   assert.equal(bindLines[0].sessionKey, cpLines[0].sessionKey)
   assert.ok('skillHash' in bindLines[0] && 'skillsLockPath' in bindLines[0] && 'skillVersionSource' in bindLines[0])
 
   // 3. JSK_HOOK_NO_RECORD=1 suppresses event writes
   const noRec = spawnSync(process.execPath, [
-    script, 'row', '--repo', 'org/bodapi', '--issue', '1', '--wave', '1',
-    '--status', '已合并', '--revision', '42-stale', '--apply'
+    script, 'row', '--repo', 'org/demo-app', '--issue', '100', '--wave', '1',
+    '--status', '已合并', '--revision', '1-stale', '--apply'
   ], { cwd: dir, encoding: 'utf8', env: { ...baseEnv, JSK_HOOK_NO_RECORD: '1' } })
   assert.equal(noRec.status, 1)
   const afterLines = readFileSync(eventsFile, 'utf8').trim().split('\n')
