@@ -1486,3 +1486,111 @@ test('softwarn and hard-handoff reminders point to hook.mjs handoff while unboun
   const unboundPre = runHook({ hookEventName: 'PreCompact', conversationId: 'msg-unbound', cwd: dir }, { cwd: dir })
   assert.doesNotMatch(unboundPre.injectSteps[0].systemMessage.systemMessage, /checkpoint\.mjs|Wave|交接|handoff/)
 })
+
+test('A06: bindTarget and events.jsonl persist skillHash, skillsLockPath, and skillVersionSource across lock present/absent and preserve explicit hash', t => {
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const expectedHash = 'a'.repeat(64)
+  const lockFile = join(dir, 'skills-lock.json')
+  writeFileSync(lockFile, JSON.stringify({
+    version: 2,
+    skills: { 'jsk-workflow-orca': { computedHash: expectedHash } }
+  }))
+
+  const env = { CODEX_SESSION_ID: 'a06-sess-1' }
+  runHook(undefined, { cwd: dir, args: ['bind', '#55', '--role', 'coordinator', '--root', dir], env })
+  const sessionsDir = join(dir, '.git', 'jsk-sessions')
+  const key = createHash('sha256').update('a06-sess-1').digest('hex')
+  const meta = JSON.parse(readFileSync(join(sessionsDir, `${key}.meta.json`), 'utf8'))
+  assert.equal(meta.role, 'coordinator')
+  assert.equal(meta.skillHash, expectedHash)
+  assert.equal(meta.sessionLoadedHash, null)
+  assert.equal(meta.skillsLockPath, lockFile)
+  assert.equal(meta.skillVersionSource, 'repo_lock')
+
+  // Guard denied event also carries skillHash from targetCwd lock, never masquerading as runtime_loaded
+  runHook(
+    { hook_event_name: 'PreToolUse', session_id: 'a06-sess-1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'node --test' } },
+    { cwd: dir }
+  )
+  const events = readFileSync(join(sessionsDir, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(events.length, 2)
+  assert.equal(events[0].kind, 'bind')
+  assert.equal(events[0].bound, '#55')
+  assert.equal(events[0].skillHash, expectedHash)
+  assert.equal(events[0].sessionLoadedHash, null)
+  assert.equal(events[0].skillsLockPath, lockFile)
+  assert.equal(events[0].skillVersionSource, 'repo_lock')
+  assert.equal(events[1].kind, 'guard_denied')
+  assert.equal(events[1].skillHash, expectedHash)
+  assert.equal(events[1].sessionLoadedHash, null)
+  assert.equal(events[1].skillsLockPath, lockFile)
+  assert.equal(events[1].skillVersionSource, 'repo_lock')
+
+  // Explicit verified runtime loaded hash via JSK_LOADED_SKILL_HASH marks runtime_loaded and sets sessionLoadedHash
+  const runtimeHash = 'b'.repeat(64)
+  runHook(undefined, {
+    cwd: dir,
+    args: ['bind', '#57', '--role', 'fixer', '--root', dir],
+    env: { CODEX_SESSION_ID: 'a06-sess-3', JSK_LOADED_SKILL_HASH: runtimeHash }
+  })
+  const key3 = createHash('sha256').update('a06-sess-3').digest('hex')
+  const meta3 = JSON.parse(readFileSync(join(sessionsDir, `${key3}.meta.json`), 'utf8'))
+  assert.equal(meta3.skillHash, runtimeHash)
+  assert.equal(meta3.sessionLoadedHash, runtimeHash)
+  assert.equal(meta3.skillsLockPath, lockFile)
+  assert.equal(meta3.skillVersionSource, 'runtime_loaded')
+  const eventsAfterRuntime = readFileSync(join(sessionsDir, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(eventsAfterRuntime[2].kind, 'bind')
+  assert.equal(eventsAfterRuntime[2].sessionLoadedHash, runtimeHash)
+  assert.equal(eventsAfterRuntime[2].skillVersionSource, 'runtime_loaded')
+
+  // Without v2 lock, records null / unknown honestly
+  const noLockDir = makeTemp(t)
+  git(noLockDir, 'init', '-b', 'main')
+  runHook(undefined, { cwd: noLockDir, args: ['bind', '#56', '--root', noLockDir], env: { CODEX_SESSION_ID: 'a06-sess-2' } })
+  const key2 = createHash('sha256').update('a06-sess-2').digest('hex')
+  const noLockSessions = join(noLockDir, '.git', 'jsk-sessions')
+  const meta2 = JSON.parse(readFileSync(join(noLockSessions, `${key2}.meta.json`), 'utf8'))
+  assert.equal(meta2.skillHash, null)
+  assert.equal(meta2.sessionLoadedHash, null)
+  assert.equal(meta2.skillsLockPath, null)
+  assert.equal(meta2.skillVersionSource, 'unknown')
+  const ev2 = JSON.parse(readFileSync(join(noLockSessions, 'events.jsonl'), 'utf8').trim())
+  assert.equal(ev2.kind, 'bind')
+  assert.equal(ev2.skillHash, null)
+  assert.equal(ev2.sessionLoadedHash, null)
+  assert.equal(ev2.skillVersionSource, 'unknown')
+})
+
+test('R11: resolveSkillVersion never treats repo_lock or bare skillHash as runtime_loaded sessionLoadedHash', async t => {
+  const { resolveSkillVersion, bindTarget } = await import('../skills/jsk-workflow-orca/scripts/hook.mjs')
+  const dir = makeTemp(t)
+  git(dir, 'init', '-b', 'main')
+  const lockHash = 'c'.repeat(64)
+  const runtimeHash = 'd'.repeat(64)
+  const bareHash = 'e'.repeat(64)
+  writeFileSync(join(dir, 'skills-lock.json'), JSON.stringify({
+    version: 2,
+    skills: { 'jsk-workflow-orca': { computedHash: lockHash } }
+  }))
+
+  const fromLock = resolveSkillVersion(dir, {}, {})
+  assert.equal(fromLock.skillHash, lockHash)
+  assert.equal(fromLock.sessionLoadedHash, null)
+  assert.equal(fromLock.skillVersionSource, 'repo_lock')
+
+  const fromBare = resolveSkillVersion(dir, { skillHash: bareHash }, {})
+  assert.equal(fromBare.skillHash, bareHash)
+  assert.equal(fromBare.sessionLoadedHash, null)
+  assert.equal(fromBare.skillVersionSource, 'runtime_hash')
+
+  const fromLoaded = resolveSkillVersion(dir, { sessionLoadedHash: runtimeHash }, {})
+  assert.equal(fromLoaded.skillHash, runtimeHash)
+  assert.equal(fromLoaded.sessionLoadedHash, runtimeHash)
+  assert.equal(fromLoaded.skillVersionSource, 'runtime_loaded')
+
+  const boundLoaded = bindTarget(dir, '#58', 'r11-direct-sess', { sessionLoadedHash: runtimeHash })
+  assert.equal(boundLoaded.sessionLoadedHash, runtimeHash)
+  assert.equal(boundLoaded.skillVersionSource, 'runtime_loaded')
+})

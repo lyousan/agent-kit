@@ -17,7 +17,7 @@
    ↓
 PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首败/重试/审查状态证据 + 严守停止点）
    ↓
-收官与复盘沉淀     Spec 收官整理暂存非阻塞项（决定丢弃/沉淀/低优先级清单票）→ Matt /retro + insighter-for-orca
+收官与复盘沉淀     Spec 收官整理暂存非阻塞项（决定丢弃/沉淀/低优先级清单票）→ /jsk-retro（量化评分 + Matt /retro + orca-insighter）
                   ├─ 通用、可机械化、确定性的经验 → 持续迭代回 jsk
                   └─ 特定、领域内的经验           → 沉淀到项目内（AGENTS.md / docs/agents/）
    ↓
@@ -34,7 +34,7 @@ PR 交付           /jsk-pr（纯交付层：封装 Matt pr + 变更分布 + 首
 | 工程方法论 | **Matt skills**（`npx skills@latest add mattpocock/skills`） | `setup-matt-pocock-skills`、`grill-me`、`tdd`、`codebase-design`、`diagnosing-bugs`、`retro` 等 |
 | 防膨胀纪律 | **Ponytail** | 审视需求、设计与实现，砍掉多余复杂度 |
 | 效率与复盘 | **rtk** / **codegraph** / **MCP** / **insighter-for-orca** | 压缩输出、代码图谱探索、文档检索与 Orca 会话复盘 |
-| 实战增强层 | **jsk（本仓库）**（`npx skills@latest add lyousan/agent-kit`） | `/jsk-spec`、`/jsk-workflow-orca`、`/jsk-pr`、`/jsk-tidy-workspace` 与确定性小脚本 |
+| 实战增强层 | **jsk（本仓库）**（`npx skills@latest add lyousan/agent-kit`） | `/jsk-spec`、`/jsk-workflow-orca`、`/jsk-pr`、`/jsk-retro`、`/jsk-tidy-workspace` 与确定性小脚本 |
 
 ## 本仓库内容
 
@@ -54,6 +54,13 @@ skills/
 │   └── scripts/
 │       ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
 │       └── merge-gate.mjs               # 零依赖脚本：合并门禁与 --watch 阻塞盯梢（零 base 漂移、双父合并树、全检查绿灯）
+├── jsk-retro/
+│   ├── SKILL.md                         # v2 工程复盘：先清单选范围、统一算分出 JSON/Markdown/离线 HTML、定向语义复算与退出码
+│   ├── references/rubric.md             # v2.0.0 评分契约：五维十项、共同样本与 M09 区间、代理工时敏感性、9 阶段与 Ledger v2 隔离
+│   └── scripts/
+│       ├── score-engine.mjs             # 零依赖唯一评分引擎（v2.0.0）：scoreDeliveries、代理工时与敏感性、时间轴切分、并发峰值与报告渲染
+│       ├── eval-flow.mjs                # 零依赖只读采集器：请求级去重切窗、--list-scope、--annotations、--html、三树与版本证据、Ledger v2 原子写
+│       └── render-html.mjs              # 零依赖离线交互 HTML 生成器：内联唯一评分公式、5 Tab、范围筛选、时间轴下钻与 XSS 安全转义
 └── jsk-tidy-workspace/
     ├── SKILL.md                         # 工作区分级清理与验收
     ├── references/machine-disk-macos.md # macOS 整机磁盘专项巡检

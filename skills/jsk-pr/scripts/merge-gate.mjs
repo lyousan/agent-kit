@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { appendFileSync, mkdirSync, realpathSync, renameSync, statSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -8,6 +10,31 @@ import { parseArgs } from 'node:util'
 const ALLOWED_RUN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 const TRANSIENT_RE = /unexpected eof|\beof\b|connection reset|broken pipe|timed? ?out|tls handshake|http 50[0234]|bad gateway|service unavailable|gateway timeout|stream error|http2|goaway|internal_error/i
 const syncSleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+// Self-contained copy (skills are installed and hashed independently).
+function currentSessionKey(env = process.env) {
+  const sid = env.ORCA_ACP_DIRECT_MCP_AGENT === 'antigravity'
+    ? (env.ANTIGRAVITY_CONVERSATION_ID || null)
+    : (env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.ANTIGRAVITY_CONVERSATION_ID ||
+        env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null)
+  return sid ? createHash('sha256').update(sid).digest('hex') : null
+}
+
+function appendJskEvent(cwd, entry) {
+  if (process.env.JSK_HOOK_NO_RECORD === '1') return
+  try {
+    const baseDir = resolve(cwd || process.cwd())
+    const g = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: baseDir, encoding: 'utf8', timeout: 500 })
+    const commonDir = g.status === 0 ? g.stdout.trim() || null : null
+    const file = join(commonDir ? join(resolve(baseDir, commonDir), 'jsk-sessions') : join(baseDir, '.jsk', 'sessions'), 'events.jsonl')
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    try {
+      if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
+    } catch {}
+    const sessionKey = entry.sessionKey !== undefined ? entry.sessionKey : currentSessionKey()
+    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), sessionKey, ...entry }) + '\n', { mode: 0o600 })
+  } catch {}
+}
 
 export function repoFromUrl(url) {
   const m = String(url || '').trim().match(/github\.com[:/]([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+?)(?:\.git)?$/i)
@@ -300,6 +327,42 @@ function inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks }) {
   })
 }
 
+function buildMergeGateEvent({
+  repo,
+  prNumber,
+  mode,
+  result,
+  outcome,
+  eventResult,
+  hardFail,
+  pending,
+  drift,
+  blockCount,
+  timeoutSec
+}) {
+  return {
+    kind: 'merge_gate',
+    mode,
+    repo: repo || null,
+    pr: result?.pr ?? Number(prNumber),
+    prNumber: result?.pr ?? Number(prNumber),
+    outcome,
+    result: eventResult,
+    blockCount,
+    hardFail: Boolean(hardFail),
+    pending: Boolean(pending),
+    waiting: Boolean(pending),
+    drift: Boolean(drift),
+    baseRef: result?.baseRef || null,
+    baseSha: result?.baseSha || null,
+    remoteBaseSha: result?.remoteBaseSha || null,
+    headSha: result?.headSha || null,
+    mergeCommitSha: result?.mergeCommitSha || null,
+    treeSha: result?.treeSha || null,
+    ...(timeoutSec !== undefined ? { timeoutSec } : {})
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   if (!args.length || args.includes('--help') || args.includes('-h')) {
@@ -348,8 +411,11 @@ async function main() {
     const deadline = rawTimeout > 0 ? Date.now() + rawTimeout * 1000 : Infinity
     let initial
     let lastLine = null
+    let lastResult = null
+    let terminalRecorded = false
     while (Date.now() < deadline) {
       const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
+      lastResult = result
       initial ??= { initialHeadSha: result.headSha, initialBaseSha: result.baseSha }
       const state = classifyWatchState(result, initial)
       if (state.line !== lastLine) {
@@ -357,10 +423,41 @@ async function main() {
         lastLine = state.line
       }
       if (state.code !== null) {
+        if (!terminalRecorded) {
+          terminalRecorded = true
+          appendJskEvent(cwd, buildMergeGateEvent({
+            repo,
+            prNumber,
+            mode: 'watch',
+            result,
+            outcome: state.action === 'fail' ? 'blocked' : state.action,
+            eventResult: state.action,
+            blockCount: result.blocks.length,
+            hardFail: result.hardFail || state.action === 'fail',
+            pending: false,
+            drift: result.drift || state.action === 'drift'
+          }))
+        }
         process.exitCode = state.code
         return
       }
       await delay(Math.min(rawInterval * 1000, deadline - Date.now()))
+    }
+    if (!terminalRecorded) {
+      terminalRecorded = true
+      appendJskEvent(cwd, buildMergeGateEvent({
+        repo,
+        prNumber,
+        mode: 'watch',
+        result: lastResult,
+        outcome: 'timeout',
+        eventResult: 'timeout',
+        blockCount: lastResult?.blocks?.length || 0,
+        hardFail: false,
+        pending: false,
+        drift: false,
+        timeoutSec: rawTimeout
+      }))
     }
     console.log(`[WATCH] PR #${prNumber} timeout after ${rawTimeout}s`)
     process.exitCode = 1
@@ -368,6 +465,18 @@ async function main() {
   }
 
   const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
+  appendJskEvent(cwd, buildMergeGateEvent({
+    repo,
+    prNumber,
+    mode: 'single',
+    result,
+    outcome: result.ok ? 'pass' : result.drift ? 'drift' : result.pending ? 'pending' : 'blocked',
+    eventResult: result.ok ? 'pass' : result.drift ? 'drift' : result.pending ? 'pending' : 'fail',
+    blockCount: result.blocks.length,
+    hardFail: result.hardFail,
+    pending: result.pending,
+    drift: result.drift
+  }))
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2))
