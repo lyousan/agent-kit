@@ -644,4 +644,40 @@ test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping r
   assert.equal(truncatedLoops.rawMetrics.excludedErrorLoopCount, 3)
   assert.equal(truncatedLoops.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 12)
   assert.equal(truncatedLoops.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+
+  // 8. W2 R2 #4a: 2 error loops pushed out of topIssues by 3 cache issues (no visible error, no ping_pong_loop finding) -> 0 (not P0 2!)
+  const cacheCrowded = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 2,
+      topIssues: [
+        { nodeId: 'c0', loopId: null, kind: 'cache', label: 'cache cliff 1' },
+        { nodeId: 'c1', loopId: null, kind: 'cache', label: 'cache cliff 2' },
+        { nodeId: 'c2', loopId: null, kind: 'cache', label: 'cache cliff 3' }
+      ]
+    },
+    findings: []
+  }))
+  assert.equal(cacheCrowded.rawMetrics.loopCount, 0)
+  assert.equal(cacheCrowded.rawMetrics.excludedErrorLoopCount, 2)
+  assert.ok(!cacheCrowded.deductions.some(d => d.id === 'rework.ping_pong_loop'))
+  assert.ok(!cacheCrowded.anomalies.some(a => a.code === 'review_or_ping_pong_loop'))
+
+  // 9. W2 R2 #4b: truncated loops:[] (or partial) preserves 2 distinct loop_rw already proven in summary topIssues -> stays P0 (2)
+  for (const partialLoops of [[], [{ id: 'loop_rw_1', kind: 'cross_agent_rework', rounds: 2 }]]) {
+    const preservedP0 = scoreUnit(makeHealthyRun({
+      eventGraphSummary: {
+        loopCount: 3,
+        truncated: true,
+        topIssues: [
+          { nodeId: 'n1', loopId: 'loop_rw_1', kind: 'loop', label: 'rework 1' },
+          { nodeId: 'n2', loopId: 'loop_rw_2', kind: 'loop', label: 'rework 2' },
+          { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: 'err 0' }
+        ],
+        loops: partialLoops
+      },
+      findings: [{ id: 'rework_errors.ping_pong_loop' }]
+    }))
+    assert.equal(preservedP0.rawMetrics.loopCount, 2)
+    assert.equal(preservedP0.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+  }
 })

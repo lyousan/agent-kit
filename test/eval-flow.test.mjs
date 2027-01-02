@@ -1661,3 +1661,149 @@ test('W2 R1 #3: promoted twin codeOutput sets costPer100LinesUsd to null when pa
   assert.equal(data.units[0].dimensions.roi, 100)
   assert.ok(!data.units[0].deductions.some(d => d.id === 'roi.cost_per_100_lines'))
 })
+
+test('W2 R2 #2a: twin codeOutput is NOT promoted to remaining Run A when explicit runId conflicts or time spans are disjoint', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const t0 = Date.now() - 8 * 3600_000
+
+  const mkCase = (name, { explicitRunId = null, twinStart, twinEnd }) => {
+    const runA = structuredClone(base.runRetros.run_test_1)
+    runA.subject.id = 'run_A'
+    runA.subject.workspacePaths = [root]
+    runA.subject.startedAt = t0
+    runA.subject.endedAt = t0 + 3600_000
+    runA.subject.coordinatorLink = { sessionId: 'coord-shared', status: 'bound_exact', compactionCount: 0 }
+    runA.facts.estimatedCostUsd = 10.0
+    runA.codeOutput = { attribution: 'uncommitted_only', commitsCount: 0, filesChanged: 2, insertions: 50, deletions: 0, costPer100LinesUsd: 20.0 }
+
+    const twin = structuredClone(base.runRetros.run_test_1)
+    twin.subject.id = 'session:coord-shared'
+    twin.subject.workspacePaths = [root]
+    twin.subject.startedAt = twinStart
+    twin.subject.endedAt = twinEnd
+    delete twin.subject.coordinatorLink
+    twin.codeOutput = {
+      attribution: 'worktree_window',
+      commitsCount: 1,
+      filesChanged: 20,
+      insertions: 1000,
+      deletions: 0,
+      committed: { commitsCount: 1, filesChanged: 20, insertions: 1000, deletions: 0 },
+      costPer100LinesUsd: 0.5
+    }
+
+    const bundle = {
+      catalog: base.catalog,
+      runs: {
+        totalRunsCount: 2,
+        runs: [
+          { ...base.runs.runs[0], runId: 'run_A', workspacePaths: [root] },
+          { ...base.runs.runs[0], runId: 'session:coord-shared', source: 'session', workspacePaths: [root] }
+        ]
+      },
+      sessions: {
+        items: explicitRunId
+          ? [{ sessionId: 'coord-shared', runId: explicitRunId, startedAt: twinStart, endedAt: twinEnd }]
+          : [],
+        linkCoverage: { orcaSourceStatus: 'available' }
+      },
+      scopeRetro: null,
+      runRetros: { run_A: runA, 'session:coord-shared': twin }
+    }
+    const f = join(outDir, `w2r2-2a-${name}.json`)
+    writeFileSync(f, JSON.stringify(bundle))
+    const res = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', f, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const data = JSON.parse(res.stdout)
+    assert.deepEqual(data.units.map(u => u.id), ['run_A'])
+    assert.equal(data.units[0].rawMetrics.codeAttribution, 'uncommitted_only', `${name}: must NOT promote conflicting/disjoint twin to run_A`)
+  }
+
+  // Conflict: explicit runId=run_B (run_B missing from window), even if overlapping
+  mkCase('explicit-conflict', { explicitRunId: 'run_B_filtered_out', twinStart: t0, twinEnd: t0 + 3600_000 })
+  // Disjoint time span: no explicit runId, twin ran 4h later than run_A
+  mkCase('disjoint-time', { explicitRunId: null, twinStart: t0 + 4 * 3600_000, twinEnd: t0 + 5 * 3600_000 })
+})
+
+test('W2 R2 #2b: transitive parentSessionId closure never leaks child worker with explicit runId=B into shared-coordinator Run A', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const sessionsDir = join(root, '.git', 'jsk-sessions')
+  const nowIso = new Date().toISOString()
+  // Unscoped skill_drift event on worker-B (no ev.runId) must attribute ONLY to run_B, never run_A
+  writeFileSync(join(sessionsDir, 'events.jsonl'), [
+    JSON.stringify({ ts: nowIso, kind: 'skill_drift', sessionKey: sha256('worker-B') })
+  ].join('\n') + '\n')
+
+  const base = makeBundle(root, root, { badRun: false })
+  const mkParent = id => {
+    const r = structuredClone(base.runRetros.run_test_1)
+    r.subject.id = id
+    r.subject.workspacePaths = [root]
+    r.subject.coordinatorLink = { sessionId: 'coord-shared', status: 'bound_exact', compactionCount: 0 }
+    r.breakdowns.topSessions = [{ sessionId: 'coord-shared', sharePct: 100 }]
+    r.breakdowns.bottlenecks = []
+    r.codeOutput = { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 40, deletions: 5, costPer100LinesUsd: 1.0 }
+    return r
+  }
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 2,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_A', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'run_B', workspacePaths: [root] }
+      ]
+    },
+    sessions: {
+      items: [
+        { sessionId: 'coord-shared', linkRunIds: ['run_A', 'run_B'], childSessionIds: ['worker-B'] },
+        { sessionId: 'worker-B', parentSessionId: 'coord-shared', runId: 'run_B' }
+      ],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: { run_A: mkParent('run_A'), run_B: mkParent('run_B') }
+  }
+  const f = join(outDir, 'w2r2-2b-closure.json')
+  writeFileSync(f, JSON.stringify(bundle))
+  const res = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', f, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+  assert.equal(res.status, 2, res.stderr) // exit 2 due to run_B's P0 skill_drift
+  const data = JSON.parse(res.stdout)
+  const uA = data.units.find(u => u.id === 'run_A')
+  const uB = data.units.find(u => u.id === 'run_B')
+  assert.equal(uA.dimensions.flow, 100, 'run_A must NOT inherit worker-B skill_drift via shared coordinator closure')
+  assert.ok(!uA.anomalies.some(a => a.code === 'skill_drift_detected'))
+  assert.equal(uB.dimensions.flow, 85)
+  assert.ok(uB.anomalies.some(a => a.code === 'skill_drift_detected' && a.severity === 'P0'))
+})
+
+test('W2 R2 #4c: offline --bundle setting only eventGraph.coverage.truncated=true surfaces in BOTH scoring and confidence blindSpots', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const run = structuredClone(base.runRetros.run_test_1)
+  run.subject.workspacePaths = [root]
+  run.codeOutput = { attribution: 'worktree_window', commitsCount: 1, filesChanged: 2, insertions: 40, deletions: 5, costPer100LinesUsd: 1.0 }
+  run.eventGraphSummary = { loopCount: 3, coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false } }
+  run.eventGraph = {
+    coverage: { truncated: true },
+    loops: [{ id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 }]
+  }
+  run.findings = [{ id: 'rework_errors.ping_pong_loop' }]
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: { totalRunsCount: 1, runs: [{ ...base.runs.runs[0], workspacePaths: [root] }] },
+    sessions: { items: [], linkCoverage: { orcaSourceStatus: 'available' } },
+    scopeRetro: null,
+    runRetros: { run_test_1: run }
+  }
+  const f = join(outDir, 'w2r2-4c-bundle-trunc.json')
+  writeFileSync(f, JSON.stringify(bundle))
+  const res = spawnSync(process.execPath, [script, '--project', 'demo', '--bundle', f, '--out', outDir, '--no-gh', '--no-ledger', '--json'], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.units[0].rawMetrics.loopCount, 1)
+  assert.ok(data.confidence.blindSpots.includes('event_graph_truncated'), JSON.stringify(data.confidence.blindSpots))
+})

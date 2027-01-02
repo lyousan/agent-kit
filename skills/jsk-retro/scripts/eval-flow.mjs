@@ -705,22 +705,45 @@ function timeSpansOverlap(a, b) {
   return Math.min(a.end, b.end) >= Math.max(a.start, b.start)
 }
 
+function isEventGraphTruncated(report) {
+  return Boolean(
+    report?.eventGraphSummary?.truncated ||
+    report?.eventGraphSummary?.coverage?.truncated ||
+    report?.eventGraph?.truncated ||
+    report?.eventGraph?.coverage?.truncated
+  )
+}
+
+function normalizeEventGraphSummary(report) {
+  const egSum = report?.eventGraphSummary || null
+  const egFull = report?.eventGraph || null
+  const truncated = isEventGraphTruncated(report)
+  const hasLoops = Array.isArray(egFull?.loops) && !Array.isArray(egSum?.loops)
+  if (!egSum && !hasLoops && !truncated) return null
+  if (!hasLoops && !truncated) return egSum
+  return {
+    ...(egSum || {}),
+    ...(hasLoops ? { loops: egFull.loops } : {}),
+    ...(truncated ? { truncated: true } : {}),
+    coverage: {
+      ...(egSum?.coverage || {}),
+      ...(egFull?.coverage || {}),
+      ...(truncated ? { truncated: true } : {})
+    }
+  }
+}
+
 function enrichRunReportFromDetail(runner, runId, report, { needLoops = false, needDispatches = false } = {}) {
   if (!needLoops && !needDispatches) return
   const args = ['run', runId, ...(needLoops ? ['--detail', 'full', '--include-event-graph'] : []), '--json']
   const res = callInsighter(runner, args, { timeout: 25_000 })
   if (!res.ok || !res.data || typeof res.data !== 'object') return
   const detail = res.data
-  if (Array.isArray(detail.eventGraph?.loops)) {
-    const egTruncated = Boolean(
-      detail.eventGraph?.truncated ||
-      detail.eventGraph?.coverage?.truncated ||
-      report.eventGraphSummary?.truncated ||
-      report.eventGraphSummary?.coverage?.truncated
-    )
+  if (Array.isArray(detail.eventGraph?.loops) || isEventGraphTruncated(detail)) {
+    const egTruncated = isEventGraphTruncated(detail) || isEventGraphTruncated(report)
     report.eventGraphSummary = {
       ...(report.eventGraphSummary || {}),
-      loops: detail.eventGraph.loops,
+      ...(Array.isArray(detail.eventGraph?.loops) ? { loops: detail.eventGraph.loops } : {}),
       ...(egTruncated ? { truncated: true } : {}),
       coverage: {
         ...(report.eventGraphSummary?.coverage || {}),
@@ -975,18 +998,7 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     },
     linkCounts,
     coordinatorLink: sub.coordinatorLink || null,
-    eventGraphSummary: Array.isArray(report.eventGraph?.loops) && !Array.isArray(report.eventGraphSummary?.loops)
-      ? {
-        ...(report.eventGraphSummary || {}),
-        loops: report.eventGraph.loops,
-        ...((report.eventGraph?.truncated || report.eventGraph?.coverage?.truncated) ? { truncated: true } : {}),
-        coverage: {
-          ...(report.eventGraphSummary?.coverage || {}),
-          ...(report.eventGraph?.coverage || {}),
-          ...((report.eventGraph?.truncated || report.eventGraph?.coverage?.truncated) ? { truncated: true } : {})
-        }
-      }
-      : (report.eventGraphSummary || null),
+    eventGraphSummary: normalizeEventGraphSummary(report),
     findings: report.findings || [],
     codeOutput: normalizedCodeOutput,
     jsk: { ...jsk, coordinatorSessionCount: coordSids.size }
@@ -1104,13 +1116,26 @@ export function evaluateFromBundle({
     s.add(sid)
   }
   const sessById = new Map()
+  const explicitRunIdsBySessionId = new Map()
   for (const item of rawSessItems) {
     if (!item?.sessionId) continue
     sessById.set(item.sessionId, item)
-    const rids = [item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean)
+    const rids = [...new Set([item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean))]
+    if (rids.length > 0) explicitRunIdsBySessionId.set(item.sessionId, new Set(rids))
+  }
+  const canAssignToOrcaRun = (runId, sid) => {
+    const exp = explicitRunIdsBySessionId.get(sid)
+    return !exp || exp.size === 0 || exp.has(runId)
+  }
+  for (const item of rawSessItems) {
+    if (!item?.sessionId) continue
+    const rids = explicitRunIdsBySessionId.get(item.sessionId)
+    if (!rids) continue
     for (const rid of rids) {
       addLinked(rid, item.sessionId)
-      for (const cid of item.childSessionIds || []) addLinked(rid, cid)
+      for (const cid of item.childSessionIds || []) {
+        if (canAssignToOrcaRun(rid, cid)) addLinked(rid, cid)
+      }
     }
   }
 
@@ -1145,7 +1170,7 @@ export function evaluateFromBundle({
     }
   }
 
-  // Transitive parentSessionId / childSessionIds closure so subagents inherit parent Orca Run ownership
+  // Transitive parentSessionId / childSessionIds closure respecting explicit parent Run boundaries
   let closureChanged = true
   while (closureChanged) {
     closureChanged = false
@@ -1154,14 +1179,18 @@ export function evaluateFromBundle({
       const parentOwners = item.parentSessionId ? orcaOwnersBySessionId.get(item.parentSessionId) : null
       if (parentOwners) {
         for (const ownerRid of parentOwners) {
-          if (registerOrcaSession(ownerRid, item.sessionId)) closureChanged = true
+          if (canAssignToOrcaRun(ownerRid, item.sessionId) && registerOrcaSession(ownerRid, item.sessionId)) {
+            closureChanged = true
+          }
         }
       }
       const selfOwners = orcaOwnersBySessionId.get(item.sessionId)
       if (selfOwners && Array.isArray(item.childSessionIds)) {
         for (const ownerRid of selfOwners) {
           for (const cid of item.childSessionIds) {
-            if (registerOrcaSession(ownerRid, cid)) closureChanged = true
+            if (canAssignToOrcaRun(ownerRid, cid) && registerOrcaSession(ownerRid, cid)) {
+              closureChanged = true
+            }
           }
         }
       }
@@ -1174,12 +1203,13 @@ export function evaluateFromBundle({
   for (const sReport of sessionRunRetros) {
     const rootSid = String(sReport.subject.id).slice('session:'.length)
     const sItem = sessById.get(rootSid) || null
-    const directRids = [...new Set([
+    const allExplicitRids = new Set([
       sReport.subject?.runId,
       sItem?.runId,
       sItem?.worker?.runId,
       ...(Array.isArray(sItem?.linkRunIds) ? sItem.linkRunIds : [])
-    ].filter(rid => rid && orcaRunIds.has(rid)))]
+    ].filter(Boolean))
+    const directRids = [...allExplicitRids].filter(rid => orcaRunIds.has(rid))
     const graphRids = [...new Set([
       ...(orcaOwnersBySessionId.get(rootSid) || []),
       ...(sReport.subject?.parentSessionId ? (orcaOwnersBySessionId.get(sReport.subject.parentSessionId) || []) : [])
@@ -1187,16 +1217,18 @@ export function evaluateFromBundle({
     const allCandidates = [...new Set([...directRids, ...graphRids])]
 
     if (allCandidates.length > 0 && !targetRunId) {
-      // Disambiguate parent Run by explicit linkage first, then time-window overlap; skip codeOutput promotion if still ambiguous
+      // Disambiguate parent Run: reject explicit conflicts and known disjoint time spans before promotion
       let pool = directRids.length > 0 ? directRids : graphRids
-      if (pool.length > 1) {
+      if (allExplicitRids.size > 0) {
+        pool = pool.filter(rid => allExplicitRids.has(rid))
+      }
+      if (pool.length > 0) {
         const sSpan = getReportTimeSpan(sReport, runsIndex.get(sReport.subject.id) || null, sItem)
         if (sSpan) {
-          const overlapping = pool.filter(rid => {
+          pool = pool.filter(rid => {
             const pSpan = getReportTimeSpan(orcaReportById.get(rid), runsIndex.get(rid) || null, null)
-            return timeSpansOverlap(sSpan, pSpan)
+            return !pSpan || timeSpansOverlap(sSpan, pSpan)
           })
-          if (overlapping.length === 1) pool = overlapping
         }
       }
       const uniqueOwnerRunId = pool.length === 1 ? pool[0] : null
@@ -1205,8 +1237,10 @@ export function evaluateFromBundle({
       for (const sid of childSids) subsumedSessionIds.add(sid)
 
       if (uniqueOwnerRunId) {
-        registerOrcaSession(uniqueOwnerRunId, rootSid)
-        for (const sid of childSids) registerOrcaSession(uniqueOwnerRunId, sid)
+        if (canAssignToOrcaRun(uniqueOwnerRunId, rootSid)) registerOrcaSession(uniqueOwnerRunId, rootSid)
+        for (const sid of childSids) {
+          if (canAssignToOrcaRun(uniqueOwnerRunId, sid)) registerOrcaSession(uniqueOwnerRunId, sid)
+        }
         if (orcaCoordByRunId.get(uniqueOwnerRunId)?.has(rootSid)) {
           let arr = coordTwinsByRunId.get(uniqueOwnerRunId)
           if (!arr) coordTwinsByRunId.set(uniqueOwnerRunId, arr = [])
@@ -1310,7 +1344,7 @@ export function evaluateFromBundle({
   const egCov = {
     inboxAvailable: orcaRunRetros.length ? orcaRunRetros.every(r => r.eventGraphSummary?.coverage?.inboxAvailable !== false) : true,
     hasLegacyV6Files: activeRunRetros.some(r => Boolean(r.eventGraphSummary?.coverage?.hasLegacyV6Files)),
-    truncated: activeRunRetros.some(r => Boolean(r.eventGraphSummary?.coverage?.truncated))
+    truncated: activeRunRetros.some(r => isEventGraphTruncated(r))
   }
 
   const costCovs = activeRunRetros.map(r => r.facts?.costCoveragePct).filter(v => typeof v === 'number')

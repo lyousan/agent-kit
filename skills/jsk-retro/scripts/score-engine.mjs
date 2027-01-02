@@ -176,6 +176,23 @@ function isErrorStreakLoop(loop) {
   return /^loop_err_/i.test(String(loop.id || loop.loopId || ''))
 }
 
+function collectTopIssueLoopSets(eg) {
+  const errorIds = new Set()
+  const reworkIds = new Set()
+  const topIssues = Array.isArray(eg?.topIssues) ? eg.topIssues : []
+  for (const issue of topIssues) {
+    if (!issue || typeof issue !== 'object') continue
+    const key = issue.loopId ? `id:${issue.loopId}` : (issue.nodeId ? `node:${issue.nodeId}` : null)
+    if (!key) continue
+    if (issue.kind === 'error' || /^loop_err_/i.test(String(issue.loopId || ''))) {
+      errorIds.add(key)
+    } else if (issue.kind === 'loop' || /^loop_(?:pp|rw)_/i.test(String(issue.loopId || ''))) {
+      reworkIds.add(key)
+    }
+  }
+  return { hasTopIssues: Array.isArray(eg?.topIssues), errorIds, reworkIds }
+}
+
 /**
  * Resolves real rework/ping-pong loop count from Event Graph telemetry,
  * excluding pure tool-error streaks (`internal_error_streak`) so they are
@@ -184,6 +201,8 @@ function isErrorStreakLoop(loop) {
  */
 export function resolveReworkLoopCounts(eg, findings = []) {
   const pingPongHit = hasFinding(findings, 'ping_pong_loop')
+  const { hasTopIssues, errorIds: topErrIds, reworkIds: topRwIds } = collectTopIssueLoopSets(eg)
+
   if (Array.isArray(eg?.loops)) {
     const isTruncated = Boolean(eg.truncated || eg.coverage?.truncated)
     const reworkKeys = new Set()
@@ -197,38 +216,24 @@ export function resolveReworkLoopCounts(eg, findings = []) {
       if (isErrorStreakLoop(loop)) errorKeys.add(key)
       else reworkKeys.add(key)
     })
-    const reworkLoopCount = reworkKeys.size > 0
-      ? reworkKeys.size
-      : ((errorKeys.size === 0 || isTruncated) && pingPongHit ? 1 : 0)
+    if (isTruncated) {
+      for (const id of topRwIds) reworkKeys.add(id)
+      for (const id of topErrIds) errorKeys.add(id)
+    }
+    const reworkLoopCount = isTruncated
+      ? Math.max(reworkKeys.size, pingPongHit ? 1 : 0)
+      : (reworkKeys.size > 0 ? reworkKeys.size : (errorKeys.size === 0 && pingPongHit ? 1 : 0))
     return { reworkLoopCount, excludedErrorLoopCount: errorKeys.size }
   }
 
   const rawLoopCount = num(eg?.loopCount)
-  const topIssues = Array.isArray(eg?.topIssues) ? eg.topIssues : []
-  if (rawLoopCount > 0 && topIssues.length > 0) {
-    const errorIds = new Set()
-    const reworkIds = new Set()
-    for (const issue of topIssues) {
-      if (!issue || typeof issue !== 'object') continue
-      const key = issue.loopId || issue.nodeId
-      if (!key) continue
-      if (issue.kind === 'error' || /^loop_err_/i.test(String(issue.loopId || ''))) {
-        errorIds.add(key)
-      } else if (issue.kind === 'loop' || /^loop_(?:pp|rw)_/i.test(String(issue.loopId || ''))) {
-        reworkIds.add(key)
-      }
-    }
-    if (errorIds.size > 0) {
-      if (!pingPongHit && reworkIds.size === 0) {
-        return { reworkLoopCount: 0, excludedErrorLoopCount: rawLoopCount }
-      }
-      const excluded = Math.min(rawLoopCount, errorIds.size)
-      // Use proven lower bound only: never assume truncated/unseen remaining loops are rework loops
-      return {
-        reworkLoopCount: Math.max(reworkIds.size, pingPongHit ? 1 : 0),
-        excludedErrorLoopCount: excluded
-      }
-    }
+  if (hasTopIssues) {
+    // Structured EventGraphSummary without full loops: use proven lower bound only
+    const reworkLoopCount = Math.max(topRwIds.size, pingPongHit ? 1 : 0)
+    const excludedErrorLoopCount = reworkLoopCount === 0 && rawLoopCount > 0
+      ? rawLoopCount
+      : Math.min(rawLoopCount, topErrIds.size)
+    return { reworkLoopCount, excludedErrorLoopCount }
   }
 
   return {
