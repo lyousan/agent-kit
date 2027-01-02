@@ -646,3 +646,86 @@ test('renderHtmlReport gracefully renders legacy/slim payload without factSet', 
   assert.match(h.elements.get('content').innerHTML, /待补证/)
   assert.match(h.elements.get('content').innerHTML, /legacy-demo|旧版 75\/60\/-8/)
 })
+
+test('pre-review P1 #3/#4 & P2/P3 UI polish: active session counts, adaptive PR labels, concurrency suppression, floor rounding, and readable rubric labels', () => {
+  const bundle = makeSanitizedBundle()
+  // Add an out-of-window session to verify KPI and draft preview count ONLY window-active sessions
+  bundle.sessions.items.push({ sessionId: 'sess-outside-window', runId: 'run_alpha', repo: 'acme/alpha', startedAt: T0 - 7200_000, endedAt: T0 - 3600_000 })
+  const ev = evaluateFromBundle({
+    bundle,
+    target: { project: 'all', projects: ['acme/alpha', 'acme/beta'], windowStart: new Date(T0).toISOString(), windowEnd: new Date(T_END).toISOString() },
+    windowBounds: { strictFilter: true, startMs: T0, endMs: T_END },
+    snapshotAt: new Date(T_END).toISOString(),
+    timezone: 'UTC',
+    includeFactSet: true
+  })
+  const html = renderHtmlReport(ev)
+  // Static CSS / JS checks for P1 #4, P2 #5/#7/#8/#10, P3 #11/#12/#13/#14
+  assert.match(html, /\.trow\{display:grid;grid-template-columns:188px minmax\(0,1fr\) 82px/)
+  assert.match(html, /\.rowtitle em\{display:inline-block;white-space:nowrap;flex-shrink:0/)
+  assert.match(html, /\.bar\{grid-template-columns:88px minmax\(0,1fr\) auto auto;gap:6px\}/)
+  assert.match(html, /\.timecard\{[^}]*align-content:start/)
+  assert.match(html, /\.redo\{display:flex;align-items:flex-start;gap:6px/)
+  assert.match(html, /\.seg button\{padding:5px 8px;font-size:12px\}/)
+  assert.match(html, /additional_authorization:\s*'追加授权'/)
+  assert.match(html, /extra_auth:\s*'追加授权'/)
+
+  const h = createDomHarness(html)
+  const expectedActive = ev.windowResources.tokens.sessionCount
+  assert.ok(ev.factSet.sessions.length > expectedActive, 'bundle should include out-of-window session')
+  assert.match(h.elements.get('content').innerHTML, new RegExp(`Flow / 会话</small><strong>\\d+ / ${expectedActive}</strong>`))
+  assert.match(h.elements.get('content').innerHTML, /mini mini-2x2/)
+
+  // Draft preview matches active session count (not full bundle)
+  h.clickAction('openScope')
+  assert.match(h.elements.get('draftPreview').innerHTML, new RegExp(`${expectedActive} 会话`))
+  h.clickAction('closeModal')
+
+  // Work tab placeholder & scroll hint
+  h.clickAction('tab', 1)
+  assert.match(h.elements.get('content').innerHTML, /placeholder="搜索名称 \/ ID \/ PR"/)
+  assert.match(h.elements.get('content').innerHTML, /scroll-hint/)
+
+  // Timeline renders adaptive dk-full / dk-short labels and short mobile headers
+  h.clickAction('tab', 2)
+  const tlHtml = h.elements.get('content').innerHTML
+  assert.match(tlHtml, /class="dk-full">alpha#1</)
+  assert.match(tlHtml, /class="dk-short">a#1</)
+  assert.match(tlHtml, /class="hdr-short">并发</)
+  assert.match(tlHtml, /class="hdr-short">合入</)
+
+  // Rubric tab maps dimensions to Chinese labels, blind spots to readable text, and never duplicates pending_receipt
+  h.clickAction('tab', 4)
+  const rubricHtml = h.elements.get('content').innerHTML
+  assert.match(rubricHtml, /<td>首次质量与返修<\/td>/)
+  assert.ok(!rubricHtml.includes('<td>firstPassQuality</td>'))
+  assert.ok(!rubricHtml.includes('pending_receipt (pending_receipt)'))
+  if (ev.confidence.blindSpots.includes('jsk_events_jsonl_missing_legacy_fallback')) {
+    assert.match(rubricHtml, /缺少 jsk 事件日志（已降级回退）/)
+  }
+
+  // Resources tab uses floor Chinese units consistently
+  h.clickAction('tab', 2)
+  h.clickAction('costMode', 'money')
+  const moneyHtml = h.elements.get('content').innerHTML
+  assert.ok(!/\d+h\d+m/.test(moneyHtml), 'sensitivity table should use Chinese 时/分 instead of h/m')
+
+  // Verify #projectSelect canonicalization + \\d blind-spot formatters directly
+  const mixedPayload = {
+    ...ev,
+    confidence: { level: 'Medium', score: 65, blindSpots: ['attribution_conflicts:7', 'source_errors:2'] },
+    factSet: {
+      ...ev.factSet,
+      projects: ['alpha', 'acme/alpha', 'acme/beta'],
+      flows: ev.factSet.flows.map(f => f.repo === 'acme/alpha' ? { ...f, repo: 'alpha' } : f)
+    }
+  }
+  const mixedH = createDomHarness(renderHtmlReport(mixedPayload))
+  const headHtml = mixedH.elements.get('head').innerHTML
+  assert.equal((headHtml.match(/<option value="acme\/alpha">/g) || []).length, 1)
+  assert.ok(!headHtml.includes('<option value="alpha">'), '#projectSelect must not split alpha vs acme/alpha')
+  mixedH.clickAction('tab', 4)
+  const mixedRubric = mixedH.elements.get('content').innerHTML
+  assert.match(mixedRubric, /会话归属冲突 7 个/)
+  assert.match(mixedRubric, /采集来源错误 2 项/)
+})

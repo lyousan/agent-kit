@@ -521,8 +521,101 @@ export function findInsighterBin(explicit, env = process.env) {
   return null
 }
 
+const MAX_REQUEST_PAGE_LIMIT = 100
+const MAX_REQUEST_PAGES = 200
+
 function callInsighter(runner, args, { cwd, timeout = 30_000 } = {}) {
   return runJson(runner.bin, [...runner.prefix, ...args], { cwd, timeout })
+}
+
+/**
+ * Bounded cursor-paginated fetch for `orca-insighter requests`.
+ * Enforces MAX_REQUEST_PAGE_LIMIT (100), stops early once sorted timestamps precede
+ * windowSpec.startMs, and surfaces explicit truncation metadata when capped or failing mid-stream.
+ */
+export function fetchInsighterRequests(
+  runner,
+  scopeFlags,
+  {
+    upstreamRange = '7d',
+    windowSpec = null,
+    maxPages = MAX_REQUEST_PAGES,
+    pageLimit = MAX_REQUEST_PAGE_LIMIT,
+    repoLabel = null
+  } = {}
+) {
+  const limit = Math.max(1, Math.min(MAX_REQUEST_PAGE_LIMIT, Math.floor(Number(pageLimit) || MAX_REQUEST_PAGE_LIMIT)))
+  const pageCap = Math.max(1, Math.floor(Number(maxPages) || MAX_REQUEST_PAGES))
+  const seenKeys = new Set()
+  const seenCursors = new Set()
+  const items = []
+  let cursor = null
+  let totalMatched = null
+  let truncated = false
+  let error = null
+
+  for (let page = 1; page <= pageCap; page++) {
+    const args = ['requests', ...scopeFlags]
+    if (upstreamRange) args.push('--range', upstreamRange)
+    args.push('--sort', 'time_desc', '--limit', String(limit))
+    if (cursor) args.push('--cursor', cursor)
+    args.push('--json')
+
+    const res = callInsighter(runner, args, { timeout: 30_000 })
+    if (!res.ok) {
+      error = res.error || 'requests_failed'
+      if (page === 1) {
+        return { ok: false, items: null, totalMatched: null, truncated: false, error }
+      }
+      truncated = true
+      break
+    }
+
+    const data = res.data || {}
+    if (totalMatched === null && typeof data.totalMatched === 'number' && Number.isFinite(data.totalMatched)) {
+      totalMatched = data.totalMatched
+    }
+    const pageItems = Array.isArray(data.items) ? data.items : []
+    if (!pageItems.length) break
+
+    let pageOldestTs = Infinity
+    for (const rawItem of pageItems) {
+      if (!rawItem || typeof rawItem !== 'object') continue
+      const tsMs = parseTimestampMs(rawItem.timestampMs ?? rawItem.timestamp ?? rawItem.ts)
+      if (tsMs !== null && tsMs < pageOldestTs) pageOldestTs = tsMs
+      const key = tsMs !== null ? requestDedupeKey(rawItem, tsMs) : null
+      if (key !== null) {
+        if (seenKeys.has(key)) continue
+        seenKeys.add(key)
+      }
+      items.push(repoLabel && !rawItem.repo ? { ...rawItem, repo: repoLabel } : rawItem)
+    }
+
+    const hasMore = Boolean(data.hasMore && data.nextCursor)
+    if (!hasMore) break
+    if (windowSpec?.strictFilter && windowSpec.startMs !== null && Number.isFinite(pageOldestTs) && pageOldestTs < windowSpec.startMs) {
+      break
+    }
+    const nextCursor = String(data.nextCursor)
+    if (seenCursors.has(nextCursor)) {
+      truncated = true
+      error = 'cursor_loop_detected'
+      break
+    }
+    seenCursors.add(nextCursor)
+    cursor = nextCursor
+    if (page === pageCap) {
+      truncated = true
+    }
+  }
+
+  return {
+    ok: true,
+    items,
+    totalMatched: totalMatched !== null ? totalMatched : items.length,
+    truncated,
+    error
+  }
 }
 
 function gitCommonDir(repoPath) {
@@ -584,51 +677,88 @@ export function discoverGitDeliveries(repoRoots, { sinceMs = null, untilMs = nul
   const roots = [...new Set((repoRoots || []).filter(p => p && existsSync(p)).map(p => resolve(p)))]
   const deliveries = []
   const seenKeys = new Set()
+  const seenShas = new Set()
   const sourceErrors = []
   const reposChecked = []
 
+  const resolveRefsForRoot = root => {
+    const candidateRefs = ['HEAD']
+    const symOriginHead = runCmd('git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd: root, timeout: 2000 })
+    if (symOriginHead.ok && symOriginHead.stdout.trim()) {
+      candidateRefs.push(symOriginHead.stdout.trim())
+    }
+    for (const fallbackRef of ['refs/remotes/origin/main', 'refs/remotes/origin/master']) {
+      const check = runCmd('git', ['rev-parse', '--verify', '--quiet', fallbackRef], { cwd: root, timeout: 2000 })
+      if (check.ok && check.stdout.trim()) candidateRefs.push(fallbackRef)
+    }
+    const seenTipShas = new Set()
+    const refs = []
+    for (const ref of candidateRefs) {
+      const tip = runCmd('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: root, timeout: 2000 })
+      if (!tip.ok || !tip.stdout.trim()) {
+        if (ref === 'HEAD') refs.push(ref)
+        continue
+      }
+      const tipSha = normSha40(tip.stdout) || tip.stdout.trim()
+      if (seenTipShas.has(tipSha)) continue
+      seenTipShas.add(tipSha)
+      refs.push(ref)
+    }
+    return refs.length ? refs : ['HEAD']
+  }
+
   for (const root of roots) {
-    const args = ['log', '--first-parent', `--format=%x1e%H${GIT_FLD_SEP}%P${GIT_FLD_SEP}%ct${GIT_FLD_SEP}%s${GIT_FLD_SEP}%B`]
-    if (sinceMs !== null && sinceMs !== undefined) args.push(`--since=${Math.floor(sinceMs / 1000) - 60}`)
-    if (untilMs !== null && untilMs !== undefined) args.push(`--until=${Math.ceil(untilMs / 1000) + 60}`)
-    const res = runCmd('git', args, { cwd: root, timeout: 10_000 })
-    if (!res.ok) {
-      sourceErrors.push(`git_first_parent:${basename(root)}:${res.stderr || `exit_${res.status}`}`)
-      continue
-    }
-    reposChecked.push(root)
+    const refs = resolveRefsForRoot(root)
     const repo = repoLabels?.get(root) || detectGithubRepo(root) || basename(root)
-    for (const rec of res.stdout.split(GIT_REC_SEP)) {
-      if (!rec.trim()) continue
-      const parts = rec.split(GIT_FLD_SEP)
-      if (parts.length < 4) continue
-      const [shaRaw, parentsRaw, ctRaw, subject, body = ''] = parts
-      const mergeCommitSha = normSha40(shaRaw)
-      const commitMs = Number(ctRaw) * 1000
-      if (!mergeCommitSha || !Number.isFinite(commitMs)) continue
-      if ((sinceMs !== null || untilMs !== null) && !isInTimeWindow(commitMs, sinceMs, untilMs)) continue
-      const prNumber = parsePrNumberFromSubject(subject)
-      if (!prNumber) continue
-      const key = `${repo}#${prNumber}`
-      if (seenKeys.has(key)) continue
-      seenKeys.add(key)
-      const parents = String(parentsRaw || '').trim().split(/\s+/).filter(Boolean)
-      const mergeTreeSha = resolveGitTreeSha(root, mergeCommitSha)
-      deliveries.push({
-        key,
-        repo,
-        repoRoot: root,
-        prNumber,
-        title: String(subject || '').trim() || null,
-        mergedAt: new Date(commitMs).toISOString(),
-        mergedAtMs: commitMs,
-        mergeCommitSha,
-        mergeTreeSha,
-        mergeKind: parents.length >= 2 ? 'merge' : 'squash',
-        issues: parseIssueRefs(`${subject}\n${body}`),
-        source: 'git_first_parent'
-      })
+    let rootOk = false
+    const rootErrs = []
+
+    for (const ref of refs) {
+      const args = ['log', '--first-parent', ref, `--format=%x1e%H${GIT_FLD_SEP}%P${GIT_FLD_SEP}%ct${GIT_FLD_SEP}%s${GIT_FLD_SEP}%B`]
+      if (sinceMs !== null && sinceMs !== undefined) args.push(`--since=${Math.floor(sinceMs / 1000) - 60}`)
+      if (untilMs !== null && untilMs !== undefined) args.push(`--until=${Math.ceil(untilMs / 1000) + 60}`)
+      const res = runCmd('git', args, { cwd: root, timeout: 10_000 })
+      if (!res.ok) {
+        rootErrs.push(`git_first_parent:${basename(root)}:${ref}:${res.stderr || `exit_${res.status}`}`)
+        continue
+      }
+      rootOk = true
+      for (const rec of res.stdout.split(GIT_REC_SEP)) {
+        if (!rec.trim()) continue
+        const parts = rec.split(GIT_FLD_SEP)
+        if (parts.length < 4) continue
+        const [shaRaw, parentsRaw, ctRaw, subject, body = ''] = parts
+        const mergeCommitSha = normSha40(shaRaw)
+        const commitMs = Number(ctRaw) * 1000
+        if (!mergeCommitSha || !Number.isFinite(commitMs)) continue
+        if ((sinceMs !== null || untilMs !== null) && !isInTimeWindow(commitMs, sinceMs, untilMs)) continue
+        const prNumber = parsePrNumberFromSubject(subject)
+        if (!prNumber) continue
+        const key = `${repo}#${prNumber}`
+        if (seenShas.has(mergeCommitSha) || seenKeys.has(key)) continue
+        seenShas.add(mergeCommitSha)
+        seenKeys.add(key)
+        const parents = String(parentsRaw || '').trim().split(/\s+/).filter(Boolean)
+        const mergeTreeSha = resolveGitTreeSha(root, mergeCommitSha)
+        deliveries.push({
+          key,
+          repo,
+          repoRoot: root,
+          prNumber,
+          title: String(subject || '').trim() || null,
+          mergedAt: new Date(commitMs).toISOString(),
+          mergedAtMs: commitMs,
+          mergeCommitSha,
+          mergeTreeSha,
+          mergeKind: parents.length >= 2 ? 'merge' : 'squash',
+          issues: parseIssueRefs(`${subject}\n${body}`),
+          source: 'git_first_parent'
+        })
+      }
     }
+
+    if (rootOk) reposChecked.push(root)
+    else sourceErrors.push(...rootErrs)
   }
 
   return { available: reposChecked.length > 0, reposChecked, deliveries, sourceErrors }
@@ -2068,7 +2198,7 @@ function buildLedgerEntry(ev) {
     standaloneCount: ev.standaloneCohort.count,
     excludedTrivialCount: ev.excludedTrivialCount,
     requestCount: ev.windowResources?.tokens?.requestCount ?? 0,
-    addedTokens: ev.windowResources?.tokens?.addedTokens ?? 0,
+    addedTokens: ev.windowResources?.tokens?.addedTokens ?? null,
     estimatedCostUsd: ev.windowResources?.tokens?.estimatedCostUsd ?? null,
     confidenceLevel: ev.confidence.level,
     confidenceScore: ev.confidence.score,
@@ -2141,7 +2271,10 @@ function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupe
   }
 }
 
-function compactRequestRow(r, tsMs) {
+function compactRequestRow(r, tsMs, { canonRepo = v => v, canonDeliveryKey = v => v } = {}) {
+  const rawRepo = r.repo || null
+  const repo = rawRepo ? canonRepo(rawRepo) : null
+  const rawKey = r.deliveryKey || (rawRepo && r.prNumber ? `${rawRepo}#${r.prNumber}` : null)
   return {
     requestId: r.requestId ?? null,
     sessionId: r.sessionId || null,
@@ -2155,14 +2288,14 @@ function compactRequestRow(r, tsMs) {
     reasoningTokens: finiteNum(r.reasoningTokens),
     addedTokens: finiteNum(r.addedTokens),
     estimatedCostUsd: finiteNum(r.estimatedCostUsd),
-    deliveryKey: r.deliveryKey || (r.repo && r.prNumber ? `${r.repo}#${r.prNumber}` : null),
+    deliveryKey: rawKey ? canonDeliveryKey(rawKey) : null,
     effortPhase: typeof r.effortPhase === 'string' ? r.effortPhase.trim().toLowerCase() : null,
-    repo: r.repo || null,
+    repo,
     worktree: r.worktree || r.cwd || null
   }
 }
 
-function compactEffortBucket(bucket, reqIdxByKey) {
+function compactEffortBucket(bucket, reqIdxByKey, repoNorm) {
   if (!bucket || typeof bucket !== 'object') return null
   const out = { ...bucket }
   if (Array.isArray(bucket.requests)) {
@@ -2173,7 +2306,7 @@ function compactEffortBucket(bucket, reqIdxByKey) {
       const tsMs = parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts)
       const k = tsMs !== null ? requestDedupeKey(r, tsMs) : null
       if (k !== null && reqIdxByKey.has(k)) requestIndices.push(reqIdxByKey.get(k))
-      else inlineRequests.push(compactRequestRow(r, tsMs))
+      else inlineRequests.push(compactRequestRow(r, tsMs, repoNorm))
     }
     delete out.requests
     if (requestIndices.length) out.requestIndices = requestIndices
@@ -2208,26 +2341,54 @@ function buildFactSetForHtml({
   effectiveSnapshotAt,
   effectiveScopeKind,
   effectiveSelectedIds,
-  target
+  target,
+  canonRepo = v => v,
+  canonDeliveryKey = v => v
 }) {
+  const repoNorm = { canonRepo, canonDeliveryKey }
   const reqIdxByKey = new Map()
   const requests = []
   if (hasRequestLevel) {
-    dedupedReqInfo.entries.forEach((entry, idx) => {
-      reqIdxByKey.set(entry.key, idx)
-      const row = compactRequestRow(entry.req, entry.tsMs)
+    // Prune embedded requests to the window (padded by max sensitivity gap for boundary-clipping proxy math)
+    // plus any cross-window requests referenced by in-window deliveries' direct effort buckets.
+    const padMs = Math.max(effectiveGap || 0, 300_000)
+    const neededReqKeys = new Set()
+    const hasWinBound = winStartMs !== null || winEndMs !== null
+    for (const entry of dedupedReqInfo.entries) {
+      if (!hasWinBound) {
+        neededReqKeys.add(entry.key)
+        continue
+      }
+      const afterStart = winStartMs === null || entry.tsMs >= winStartMs - padMs
+      const beforeEnd = winEndMs === null || entry.tsMs < winEndMs + padMs
+      if (afterStart && beforeEnd) neededReqKeys.add(entry.key)
+    }
+    for (const d of allDeliveries) {
+      for (const bucket of [d.effort?.initial, d.effort?.rework]) {
+        if (!Array.isArray(bucket?.requests)) continue
+        for (const r of bucket.requests) {
+          if (!r || typeof r !== 'object') continue
+          const tsMs = parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts)
+          if (tsMs !== null) neededReqKeys.add(requestDedupeKey(r, tsMs))
+        }
+      }
+    }
+    for (const entry of dedupedReqInfo.entries) {
+      if (!neededReqKeys.has(entry.key)) continue
+      reqIdxByKey.set(entry.key, requests.length)
+      const row = compactRequestRow(entry.req, entry.tsMs, repoNorm)
       if (!row.role && row.sessionId && sessRoleById.has(row.sessionId)) {
         row.role = sessRoleById.get(row.sessionId)
       }
       requests.push(row)
-    })
+    }
   }
   const deliveries = allDeliveries.map(d => {
     const effort = d.effort
       ? {
         ...d.effort,
-        ...(d.effort.initial ? { initial: compactEffortBucket(d.effort.initial, reqIdxByKey) } : {}),
-        ...(d.effort.rework ? { rework: compactEffortBucket(d.effort.rework, reqIdxByKey) } : {})
+        ...(d.effort.initial ? { initial: compactEffortBucket(d.effort.initial, reqIdxByKey, repoNorm) } : {}),
+        ...(d.effort.rework ? { rework: compactEffortBucket(d.effort.rework, reqIdxByKey, repoNorm) } : {})
       }
       : null
     return {
@@ -2317,6 +2478,9 @@ export function evaluateFromBundle({
   sessionsTruncated = false,
   sessionsSampled = null,
   sessionsTotal = null,
+  requestsTruncated = false,
+  requestsSampled = null,
+  requestsTotal = null,
   sourceErrors = [],
   windowBounds = null,
   annotations = null,
@@ -2348,6 +2512,65 @@ export function evaluateFromBundle({
   const mergedAnnotations = mergeAnnotations(bundle?.annotations, annotations)
   const allRepoRoots = [...new Set([...(repoRoots || []), ...(repoRoot ? [repoRoot] : []), ...(target?.extraRepos || [])].filter(Boolean).map(p => resolve(p)))]
   const targetRunId = target?.runId || null
+
+  // --- 0. Build unambiguous canonical repo alias map (owner/repo <-> short basename/slug) ---
+  // Forks sharing the same basename keep distinct canonical identities (only unique aliases collapse).
+  const aliasCandidates = new Map()
+  const registerCanonRepo = (canon, aliases = []) => {
+    if (typeof canon !== 'string') return
+    const c = canon.trim()
+    if (!c || !c.includes('/')) return
+    const shortTail = c.split('/').pop()
+    for (const a of [c, shortTail, ...aliases]) {
+      if (typeof a !== 'string' || !a.trim()) continue
+      const k = a.trim().toLowerCase()
+      let set = aliasCandidates.get(k)
+      if (!set) aliasCandidates.set(k, set = new Set())
+      set.add(c)
+    }
+  }
+  for (const root of allRepoRoots) {
+    const gh = detectGithubRepo(root)
+    if (gh) registerCanonRepo(gh, [basename(root)])
+  }
+  for (const gd of gitDeliveries?.deliveries || []) {
+    if (gd?.repo && gd.repo.includes('/')) {
+      registerCanonRepo(gd.repo, gd.repoRoot ? [basename(gd.repoRoot)] : [])
+    }
+  }
+  for (const pr of ghSummary?.prs || []) {
+    if (pr?.repo && pr.repo.includes('/')) registerCanonRepo(pr.repo)
+  }
+  for (const bd of Array.isArray(bundle?.deliveries) ? bundle.deliveries : []) {
+    if (bd?.repo && bd.repo.includes('/')) registerCanonRepo(bd.repo)
+  }
+  for (const proj of Array.isArray(bundle?.catalog?.projects) ? bundle.catalog.projects : []) {
+    const pCanon = (proj?.repo && String(proj.repo).includes('/'))
+      ? String(proj.repo).trim()
+      : (proj?.path && existsSync(proj.path) ? detectGithubRepo(proj.path) : null)
+    if (pCanon) registerCanonRepo(pCanon, [proj?.name, proj?.id, proj?.path ? basename(proj.path) : null])
+  }
+  const uniqueCanonByAlias = new Map()
+  for (const [k, set] of aliasCandidates.entries()) {
+    if (set.size === 1) uniqueCanonByAlias.set(k, [...set][0])
+  }
+  const canonRepo = raw => {
+    if (typeof raw !== 'string') return raw ?? null
+    const t = raw.trim()
+    if (!t) return null
+    return uniqueCanonByAlias.get(t.toLowerCase()) || t
+  }
+  const canonDeliveryKey = (rawKey, rawRepo = null, rawPr = null) => {
+    if (rawRepo && rawPr !== undefined && rawPr !== null && Number.isFinite(Number(rawPr))) {
+      return `${canonRepo(rawRepo)}#${Number(rawPr)}`
+    }
+    if (typeof rawKey === 'string' && rawKey.trim()) {
+      const m = rawKey.trim().match(/^(.+)#(\d+)$/)
+      if (m) return `${canonRepo(m[1])}#${m[2]}`
+      return rawKey.trim()
+    }
+    return rawKey ?? null
+  }
 
   // --- 1. Load & deduplicate requests (A03, P02, P10) ---
   const hasRequestLevel = Array.isArray(bundle?.requests)
@@ -2671,18 +2894,18 @@ export function evaluateFromBundle({
   // Also infer worktree composite keys for sessions
   const resolveSessionRepo = sid => {
     const item = sessById.get(sid)
-    if (item?.repo) return item.repo
+    if (item?.repo) return canonRepo(item.repo)
     const reqRepo = windowAllRequests.find(r => r.sessionId === sid && r.repo)?.repo
-    if (reqRepo) return reqRepo
+    if (reqRepo) return canonRepo(reqRepo)
     const cwd = item?.cwd
     if (cwd && Array.isArray(bundle?.catalog?.workspaces)) {
       const ws = bundle.catalog.workspaces.find(w => w.path && resolve(w.path) === resolve(cwd))
       if (ws) {
         const proj = (bundle.catalog.projects || []).find(p => p.id === ws.projectId)
-        if (proj?.repo || proj?.name) return proj.repo || proj.name
+        if (proj?.repo || proj?.name) return canonRepo(proj.repo || proj.name)
       }
     }
-    return target?.project || 'unknown'
+    return canonRepo(target?.project || 'unknown')
   }
 
   // --- 4. Merge shared agentKitEvents & mergeGateRecords (A04, A05, P13, P14) ---
@@ -2694,11 +2917,17 @@ export function evaluateFromBundle({
   const agentKitEvents = buildSharedAgentKitEvents(rawCombinedEvents, {
     sessionKeyToId,
     defaultRepo: (!Array.isArray(target?.projects) || target.projects.length <= 1) && target?.project && target.project !== 'all'
-      ? target.project
+      ? canonRepo(target.project)
       : null
-  })
+  }).map(ev => ({
+    ...ev,
+    repo: ev.repo ? canonRepo(ev.repo) : null,
+    deliveryKey: ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : null
+  }))
   const mergeGateRecords = agentKitEvents.filter(e => e.kind === 'merge_gate' && e.mergeGate).map(e => ({
     ...e.mergeGate,
+    repo: e.mergeGate.repo ? canonRepo(e.mergeGate.repo) : e.repo,
+    deliveryKey: e.mergeGate.deliveryKey ? canonDeliveryKey(e.mergeGate.deliveryKey) : e.deliveryKey,
     eventId: e.eventId,
     verdict: e.verdict,
     bucket: e.bucket,
@@ -2707,18 +2936,32 @@ export function evaluateFromBundle({
 
   // --- 5. Assemble deliveries (repo#prNumber) from Git first-parent + bundle + gh + annotations ---
   const deliveryMap = new Map()
+  const shaToDeliveryKey = new Map()
   const upsertRawDelivery = (raw, sourceTag) => {
     if (!raw || typeof raw !== 'object') return
-    const key = deliveryKeyOf(raw)
-    const prev = deliveryMap.get(key)
+    const rawKey = deliveryKeyOf(raw)
+    const rawRepo = raw.repo || (rawKey.includes('#') ? rawKey.slice(0, rawKey.lastIndexOf('#')) : null)
+    const prFromKey = rawKey.includes('#') ? Number(rawKey.slice(rawKey.lastIndexOf('#') + 1)) : null
+    const prNum = raw.prNumber ?? raw.pr ?? (Number.isInteger(prFromKey) && prFromKey > 0 ? prFromKey : null)
+    const repo = rawRepo ? canonRepo(rawRepo) : null
+    const key = repo && prNum !== null && prNum !== undefined ? `${repo}#${prNum}` : canonDeliveryKey(rawKey)
+    const incomingSha = normSha40(raw.mergeCommitSha) || raw.mergeCommitSha || null
+    const incomingSha40 = normSha40(raw.mergeCommitSha)
+
+    let existingKey = deliveryMap.has(key) ? key : null
+    if (!existingKey && incomingSha40 && shaToDeliveryKey.has(incomingSha40)) {
+      const mappedKey = shaToDeliveryKey.get(incomingSha40)
+      if (deliveryMap.has(mappedKey)) existingKey = mappedKey
+    }
+    const prev = existingKey ? deliveryMap.get(existingKey) : null
     if (!prev) {
       deliveryMap.set(key, {
         key,
-        repo: raw.repo || (key.includes('#') ? key.split('#')[0] : null),
-        prNumber: raw.prNumber ?? raw.pr ?? null,
+        repo: repo || (key.includes('#') ? key.slice(0, key.lastIndexOf('#')) : null),
+        prNumber: prNum,
         title: raw.title || null,
         mergedAt: raw.mergedAt || null,
-        mergeCommitSha: normSha40(raw.mergeCommitSha) || raw.mergeCommitSha || null,
+        mergeCommitSha: incomingSha,
         mergeTreeSha: normSha40(raw.mergeTreeSha) || raw.mergeTreeSha || null,
         mergeKind: raw.mergeKind || null,
         issues: Array.isArray(raw.issues) ? [...new Set(raw.issues)] : [],
@@ -2738,17 +2981,25 @@ export function evaluateFromBundle({
         evidenceRefs: Array.isArray(raw.evidenceRefs) ? [...raw.evidenceRefs] : [],
         sources: [sourceTag]
       })
+      if (incomingSha40) shaToDeliveryKey.set(incomingSha40, key)
       return
     }
+    const preferredKey = key.includes('/') && !existingKey.includes('/') ? key : existingKey
+    const preferredRepo = preferredKey.includes('#') ? preferredKey.slice(0, preferredKey.lastIndexOf('#')) : (repo || prev.repo)
     const mergedIssues = [...new Set([...(prev.issues || []), ...(Array.isArray(raw.issues) ? raw.issues : [])])]
     const mergedRunIds = [...new Set([...(prev.runIds || []), ...(Array.isArray(raw.runIds) ? raw.runIds : [])])]
     const mergedSids = [...new Set([...(prev.sessionIds || []), ...(Array.isArray(raw.sessionIds) ? raw.sessionIds : [])])]
     const mergedWts = [...new Set([...(prev.worktrees || []), ...(Array.isArray(raw.worktrees) ? raw.worktrees : (raw.worktree ? [raw.worktree] : []))])]
-    deliveryMap.set(key, {
+    const mergedSha = incomingSha40 || normSha40(prev.mergeCommitSha) || prev.mergeCommitSha
+    if (preferredKey !== existingKey) deliveryMap.delete(existingKey)
+    deliveryMap.set(preferredKey, {
       ...prev,
+      key: preferredKey,
+      repo: preferredRepo,
+      prNumber: prev.prNumber ?? prNum,
       title: raw.title || prev.title,
       mergedAt: raw.mergedAt || prev.mergedAt,
-      mergeCommitSha: normSha40(raw.mergeCommitSha) || prev.mergeCommitSha,
+      mergeCommitSha: mergedSha,
       mergeTreeSha: normSha40(raw.mergeTreeSha) || prev.mergeTreeSha,
       mergeKind: raw.mergeKind || prev.mergeKind,
       issues: mergedIssues,
@@ -2768,13 +3019,16 @@ export function evaluateFromBundle({
       evidenceRefs: [...new Set([...(prev.evidenceRefs || []), ...(Array.isArray(raw.evidenceRefs) ? raw.evidenceRefs : [])])],
       sources: [...new Set([...prev.sources, sourceTag])]
     })
+    const prevSha40 = normSha40(prev.mergeCommitSha)
+    if (prevSha40) shaToDeliveryKey.set(prevSha40, preferredKey)
+    if (incomingSha40) shaToDeliveryKey.set(incomingSha40, preferredKey)
   }
 
   for (const gd of gitDeliveries?.deliveries || []) upsertRawDelivery(gd, 'git_first_parent')
   for (const pr of ghSummary?.prs || []) {
     if (pr.state === 'MERGED' || pr.mergedAt) {
       upsertRawDelivery({
-        key: pr.key || `${pr.repo}#${pr.number}`,
+        key: canonDeliveryKey(pr.key, pr.repo, pr.number),
         repo: pr.repo,
         prNumber: pr.number,
         title: pr.title || null,
@@ -2785,20 +3039,23 @@ export function evaluateFromBundle({
   }
   const bundleDuplicateDeliveryKeys = []
   const seenBundleKeys = new Set()
+  const seenBundleShas = new Set()
   for (const bd of Array.isArray(bundle?.deliveries) ? bundle.deliveries : []) {
-    const key = deliveryKeyOf(bd)
-    if (seenBundleKeys.has(key)) {
+    const key = canonDeliveryKey(deliveryKeyOf(bd), bd?.repo, bd?.prNumber ?? bd?.pr)
+    const sha40 = normSha40(bd?.mergeCommitSha)
+    if (seenBundleKeys.has(key) || (sha40 && seenBundleShas.has(sha40))) {
       bundleDuplicateDeliveryKeys.push(key)
       continue
     }
     seenBundleKeys.add(key)
+    if (sha40) seenBundleShas.add(sha40)
     upsertRawDelivery(bd, 'bundle')
   }
   for (const [key, ann] of Object.entries(mergedAnnotations.deliveries)) {
     const m = key.match(/^(.+)#(\d+)$/)
     const repo = m ? m[1] : null
     const prNumber = m ? Number(m[2]) : null
-    upsertRawDelivery({ key, repo, prNumber, ...ann }, 'annotation')
+    upsertRawDelivery({ key: canonDeliveryKey(key, repo, prNumber), repo, prNumber, ...ann }, 'annotation')
   }
 
   // Filter deliveries to window when strictWin is enabled, and resolve missing mergeTreeSha from local Git
@@ -2868,7 +3125,8 @@ export function evaluateFromBundle({
   const requestsByDeliveryAndPhase = new Map()
   for (const entry of dedupedReqInfo.entries) {
     const { req, key: reqKey } = entry
-    const dKey = req.deliveryKey || (req.repo && req.prNumber ? `${req.repo}#${req.prNumber}` : null)
+    const rawDKey = req.deliveryKey || (req.repo && req.prNumber ? `${req.repo}#${req.prNumber}` : null)
+    const dKey = rawDKey ? canonDeliveryKey(rawDKey) : null
     const phase = typeof req.effortPhase === 'string' ? req.effortPhase.trim().toLowerCase() : null
     if (!dKey || !phase || (phase !== 'initial' && phase !== 'rework')) continue
     if (claimedEffortReqKeys.has(reqKey)) continue
@@ -2919,7 +3177,12 @@ export function evaluateFromBundle({
       }
       if (r.sessionId && !d.sessionIds.includes(r.sessionId)) d.sessionIds.push(r.sessionId)
     }
-    // Also resolve linked runIds/worktrees from delivery sessions
+    // Also resolve linked runIds/worktrees from delivery sessions & deterministic agent-kit events
+    for (const ev of agentKitEvents) {
+      if (ev.deliveryKey !== d.key) continue
+      if (ev.runId && !d.runIds.includes(ev.runId)) d.runIds.push(ev.runId)
+      if (ev.sessionId && !d.sessionIds.includes(ev.sessionId)) d.sessionIds.push(ev.sessionId)
+    }
     for (const sid of d.sessionIds) {
       const runId = boundRunBySessionId.get(sid)
       if (runId && !d.runIds.includes(runId)) d.runIds.push(runId)
@@ -2931,7 +3194,8 @@ export function evaluateFromBundle({
   // --- 6. Build short labels (adaptive disambiguation for 17+ prefix collisions!) ---
   const allShortIdCandidates = [
     ...allSessionIds,
-    ...allUnits.filter(u => u.kind === 'run').map(u => u.id)
+    ...allUnits.filter(u => u.kind === 'run').map(u => u.id),
+    ...[...runsIndex.keys()]
   ]
   const shortLabels = buildShortLabels(allShortIdCandidates, { minLen: 8 })
 
@@ -2945,12 +3209,40 @@ export function evaluateFromBundle({
       id: rid,
       shortLabel: shortLabels[rid] || rid.slice(0, 8),
       name: r.subject?.label || meta?.objective || rid,
-      repo: meta?.repo || r.subject?.repo || target?.project || null,
+      repo: canonRepo(meta?.repo || r.subject?.repo || target?.project || null),
       kind: 'flow',
       linkedIssues: [],
       linkedPrs: [],
       sessionIds: new Set(unit?.sessionIds || collectRunSessionIds(r, orcaOwnedByRunId.get(rid) || null, meta)),
       hasMajorRisk: Boolean(unit?.anomalies?.some(a => a.severity === 'P0'))
+    })
+  }
+  // In lightweight --list-scope mode (no deep runRetros), seed flowCatalogMap from runsIndex
+  for (const [rid, meta] of runsIndex.entries()) {
+    if (flowCatalogMap.has(rid)) continue
+    if (String(rid).startsWith('session:')) {
+      const rootSid = String(rid).slice('session:'.length)
+      if (subsumedSessionIds.has(rootSid) || orcaOwnersBySessionId.has(rootSid)) continue
+    }
+    const seededSids = new Set(Array.isArray(meta?.sessionIds) ? meta.sessionIds : [])
+    const explicitLinkedPrs = []
+    if (meta?.prNumber && (meta.repo || target?.project)) {
+      explicitLinkedPrs.push(canonDeliveryKey(null, meta.repo || target?.project, meta.prNumber))
+    }
+    for (const lp of Array.isArray(meta?.linkedPrs) ? meta.linkedPrs : []) {
+      const ck = canonDeliveryKey(lp)
+      if (ck && !explicitLinkedPrs.includes(ck)) explicitLinkedPrs.push(ck)
+    }
+    flowCatalogMap.set(rid, {
+      id: rid,
+      shortLabel: shortLabels[rid] || rid.slice(0, 8),
+      name: meta?.objective || meta?.label || rid,
+      repo: canonRepo(meta?.repo || target?.project || null),
+      kind: 'flow',
+      linkedIssues: [],
+      linkedPrs: explicitLinkedPrs,
+      sessionIds: seededSids,
+      hasMajorRisk: false
     })
   }
   const worktreeCatalogMap = new Map()
@@ -3063,9 +3355,12 @@ export function evaluateFromBundle({
       hasMajorRisk: wi.hasMajorRisk
     }
   })
+  const windowSessIdSet = new Set(sessItems.map(x => x.sessionId).filter(Boolean))
   const scopeSessions = [...allSessionIds].sort().map(sid => {
     const sItem = sessById.get(sid)
     const attr = attributionBySessionId.get(sid)
+    const windowRequestCount = (reqsBySessionId.get(sid) || []).length
+    const windowActive = hasRequestLevel ? windowRequestCount > 0 : windowSessIdSet.has(sid)
     const sum = summarizeSessionSet(new Set([sid]))
     const linkedPrs = allDeliveries.filter(d => d.sessionIds.includes(sid)).map(d => d.key)
     const linkedIssues = [...new Set(allDeliveries.filter(d => d.sessionIds.includes(sid)).flatMap(d => d.issues || []))].sort((a, b) => a - b)
@@ -3079,6 +3374,8 @@ export function evaluateFromBundle({
       assignedRunIds: attr?.assignedRunIds || [],
       linkedIssues,
       linkedPrs,
+      windowActive,
+      windowRequestCount,
       ...sum,
       hasMajorRisk: agentKitEvents.some(e => e.sessionId === sid && e.isMajorRisk)
     }
@@ -3108,7 +3405,7 @@ export function evaluateFromBundle({
       const resolvedIds = []
       for (const sel of effectiveSelectedIds) {
         if (sel.includes('#')) {
-          resolvedIds.push(sel)
+          resolvedIds.push(canonDeliveryKey(sel))
           continue
         }
         const matches = allDeliveries.filter(d => String(d.prNumber) === sel).map(d => d.key)
@@ -3240,7 +3537,11 @@ export function evaluateFromBundle({
     const add = item => {
       if (!item) return
       const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
-      if (!map.has(key)) map.set(key, { eventId: key, ...item })
+      if (!map.has(key)) map.set(key, {
+        eventId: key,
+        ...item,
+        ...(item.deliveryKey ? { deliveryKey: canonDeliveryKey(item.deliveryKey) } : {})
+      })
     }
     for (const e of evList) {
       if (e.isMajorRisk) {
@@ -3421,6 +3722,9 @@ export function evaluateFromBundle({
   }
 
   // --- 12. Window resource summary (separate from direct delivery effort!) ---
+  const sessionSummaryTotalTokens = !hasRequestLevel
+    ? scopedUnits.reduce((s, u) => s + Number(u.rawMetrics?.totalTokens || 0), 0)
+    : null
   const windowTokens = hasRequestLevel
     ? summarizeRequestList(scopedWindowRequests, { sessRoleById })
     : {
@@ -3433,8 +3737,10 @@ export function evaluateFromBundle({
       cacheWriteTokens: 0,
       cacheReadTokens: 0,
       reasoningTokens: 0,
-      addedTokens: scopedUnits.reduce((s, u) => s + Number(u.rawMetrics?.totalTokens || 0), 0),
-      totalWithCacheReadTokens: null,
+      // session_summary totalTokens includes cacheRead; never misreport it as addedTokens.
+      addedTokens: null,
+      totalTokensIncludingCache: sessionSummaryTotalTokens,
+      totalWithCacheReadTokens: sessionSummaryTotalTokens,
       estimatedCostUsd: null,
       costStatus: 'unknown',
       costCoveragePct: null,
@@ -3528,6 +3834,9 @@ export function evaluateFromBundle({
 
   const confidence = computeConfidence({
     orcaSourceStatus: orcaSourcePartial && computedOrcaStatus === 'available' ? 'partial' : computedOrcaStatus,
+    hasRequestLevel,
+    requestGranularity: hasRequestLevel ? 'request' : 'session_summary',
+    attributionConflicts: attributionSummary.conflictSessions,
     exactLinkRatio,
     costCoveragePct: avgCostCov,
     hasJskEvents: effLocalEv.hasEvents || agentKitEvents.length > 0,
@@ -3543,12 +3852,16 @@ export function evaluateFromBundle({
     sessionsTruncated,
     sessionsSampled,
     sessionsTotal,
+    requestsTruncated,
+    requestsSampled,
+    requestsTotal,
     worktreeDeleted
   })
   const pushBlindSpot = bs => {
     if (!confidence.blindSpots.includes(bs)) confidence.blindSpots.push(bs)
   }
   if (!hasRequestLevel) pushBlindSpot('request_level_granularity_missing')
+  if (requestsTruncated) pushBlindSpot(`requests_sampled_capped:${requestsSampled || 0}/${requestsTotal || 0}`)
   if (ghSummary?.ghTruncated) pushBlindSpot(`gh_pr_list_capped:${ghSummary.limit || DEFAULT_GH_LIMIT}`)
   if (mergedAnnotations.ignoredManualOverrides > 0) pushBlindSpot('manual_score_override_ignored')
   if (bundleDuplicateDeliveryKeys.length > 0) pushBlindSpot(`duplicate_delivery_keys:${bundleDuplicateDeliveryKeys.join(',')}`)
@@ -3572,6 +3885,9 @@ export function evaluateFromBundle({
     sessionsTruncated: Boolean(sessionsTruncated),
     sessionsSampled,
     sessionsTotal,
+    requestsTruncated: Boolean(requestsTruncated),
+    requestsSampled,
+    requestsTotal,
     sourceErrors: allSourceErrors,
     invalidTimestampDrops,
     deliveryCommonCount: isSessionScope ? 0 : scoreRes.commonCount,
@@ -3595,9 +3911,11 @@ export function evaluateFromBundle({
   }
   const anomalies = [...anomalyMap.values()]
 
-  const projectKeys = Array.isArray(target?.projects) && target.projects.length
-    ? target.projects
-    : [target?.project || 'unknown']
+  const projectKeys = [...new Set((
+    Array.isArray(target?.projects) && target.projects.length
+      ? target.projects
+      : [target?.project || 'unknown']
+  ).map(p => canonRepo(p)).filter(Boolean))]
   const scopeKey = computeScopeKey({
     target,
     scopeKind: effectiveScopeKind,
@@ -3766,7 +4084,9 @@ export function evaluateFromBundle({
         effectiveSnapshotAt,
         effectiveScopeKind,
         effectiveSelectedIds,
-        target
+        target,
+        canonRepo,
+        canonDeliveryKey
       })
     } : {})
   }
@@ -3819,7 +4139,7 @@ export function renderEvaluationMarkdown(ev) {
     `- 评估时间窗：\`${winLabel}\`（\`[${t.windowStart || '—'}, ${t.windowEnd || '—'})\`）· 范围键：\`${ev.scopeHash}\``,
     `- 证据置信度：**${ev.confidence.level} (${ev.confidence.score}/100)**（独立指标，不计入评分）`,
     `- 会话归属：绑定 \`${ev.attributionSummary.boundSessions}\` / 未绑定 \`${ev.attributionSummary.unboundSessions}\` / 冲突 \`${ev.attributionSummary.conflictSessions}\``,
-    `- 窗内资源：新增 token=\`${tok.addedTokens ?? 0}\` · 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`}（覆盖 \`${tok.costCoveragePct ?? 'N/A'}%\`）`,
+    `- 窗内资源：新增 token=\`${tok.addedTokens === null || tok.addedTokens === undefined ? '未知' : tok.addedTokens}\`${tok.totalTokensIncludingCache != null ? `（含缓存总量=\`${tok.totalTokensIncludingCache}\`）` : ''} · 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`}（覆盖 \`${tok.costCoveragePct ?? 'N/A'}%\`）`,
     `- 交付直接投入：首版 \`${ev.directEffortSummary.initialTokens}\` / 返修 \`${ev.directEffortSummary.reworkTokens}\` token · 窗前追溯 \`${ev.directEffortSummary.preWindowTokens}\` token（不增加本窗费用）`,
     `- 版本证据：报告时锁=\`${ev.versionEvidence.reportTimeLock?.primaryHash?.slice(0, 12) || 'unknown'}\` · 仓库当时锁=\`${ev.versionEvidence.repoTimeLock?.primaryHash?.slice(0, 12) || 'unknown'}\` · 会话已证加载=\`${ev.versionEvidence.knownSessionCount}\` / 未知=\`${ev.versionEvidence.unknownSessionCount}\``,
     ...((ev.gitSummary?.available || ev.ghSummary?.available) ? [[
@@ -3887,7 +4207,7 @@ function formatCompactSummary(ev, paths = {}) {
   const lines = [
     `[jsk-retro v2] ${ev.alert.triggered ? 'ALERT (exit 2)' : 'HEALTHY (exit 0)'} · ${ev.displayLabel} · 评分: ${scoreStr}`,
     `快照: ${ev.snapshotAt} | 时间窗: ${ev.target.windowLabel || 'run'} [${ev.target.windowStart || '—'}, ${ev.target.windowEnd || '—'}) | 范围: ${ev.scopeHash}`,
-    `窗内资源: 请求=${tok.requestCount ?? 0} | 新增 token=${tok.addedTokens ?? 0} | 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`} | 粒度=${ev.windowResources?.granularity}`,
+    `窗内资源: 请求=${tok.requestCount ?? 0} | 新增 token=${tok.addedTokens === null || tok.addedTokens === undefined ? '未知' : tok.addedTokens} | 估价=${tok.estimatedCostUsd === null || tok.estimatedCostUsd === undefined ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`} | 粒度=${ev.windowResources?.granularity}`,
     `置信度: ${ev.confidence.level} (${ev.confidence.score}/100) | 重大事件: ${ev.majorEvents.length} | 归属: bound=${ev.attributionSummary.boundSessions}, unbound=${ev.attributionSummary.unboundSessions}, conflict=${ev.attributionSummary.conflictSessions}`
   ]
   if (paths.ledger) lines.push(`账本: ${paths.ledger}`)
@@ -4069,6 +4389,9 @@ async function main() {
   let sessionsTruncated = false
   let sessionsSampled = null
   let sessionsTotal = null
+  let requestsTruncated = false
+  let requestsSampled = null
+  let requestsTotal = null
   const sourceErrors = []
 
   const isWeakCodeOutput = co =>
@@ -4237,32 +4560,61 @@ async function main() {
       runsTruncated = false
     } else {
       const targetScopes = projectMetas.length > 1
-        ? projectMetas.map(pm => ['--scope', 'project', '--project', pm.id || pm.name])
-        : [values.worktree
-          ? ['--scope', 'workspace', '--workspace', resolve(values.worktree)]
-          : ['--scope', 'project', '--project', projectMeta?.id || projectFilters[0]]]
+        ? projectMetas.map(pm => ({
+          flags: ['--scope', 'project', '--project', pm.id || pm.name],
+          repoLabel: pm.repo || pm.name || pm.id || null
+        }))
+        : [{
+          flags: values.worktree
+            ? ['--scope', 'workspace', '--workspace', resolve(values.worktree)]
+            : ['--scope', 'project', '--project', projectMeta?.id || projectFilters[0]],
+          repoLabel: projectMeta?.repo || projectMeta?.name || projectFilters[0] || null
+        }]
       const upstreamRange = windowSpec.upstreamRange
       const runMap = new Map()
       const mergedSessMap = new Map()
+      const mergedRequests = []
+      const seenReqKeys = new Set()
+      let anyRequestsOk = false
       let anyScopeOk = false
       let lastRunsErr = null
       let lastSessErr = null
       let lastScopeErr = null
       let scopeRetroData = null
 
-      for (const scopeFlags of targetScopes) {
+      for (const { flags: scopeFlags, repoLabel } of targetScopes) {
         const runsRes = callInsighter(runner, ['runs', ...scopeFlags, '--range', upstreamRange, '--limit', '200', '--json'], { timeout: 25_000 })
         const sessRes = callInsighter(runner, ['sessions', ...scopeFlags, '--range', upstreamRange, '--limit', '100', '--json'], { timeout: 25_000 })
-        const scopeRes = windowSpec.mode === 'sliding'
-          ? { ok: false, data: null, error: 'skipped_for_sliding_window' }
+        const scopeRes = (windowSpec.mode === 'sliding' || values['list-scope'])
+          ? { ok: false, data: null, error: values['list-scope'] ? 'skipped_for_list_scope' : 'skipped_for_sliding_window' }
           : callInsighter(runner, ['retro', '--type', 'scope', ...scopeFlags, '--range', upstreamRange, '--detail', 'compact', '--format', 'json', '--lang', 'zh', ...extraArgs], { timeout: 30_000 })
+        const reqRes = fetchInsighterRequests(runner, scopeFlags, { upstreamRange, windowSpec, repoLabel })
 
         if (!runsRes.ok) lastRunsErr = runsRes.error
         if (!sessRes.ok) lastSessErr = sessRes.error
         if (!scopeRes.ok) lastScopeErr = scopeRes.error
-        if (runsRes.ok || sessRes.ok || scopeRes.ok) anyScopeOk = true
+        if (runsRes.ok || sessRes.ok || scopeRes.ok || reqRes.ok) anyScopeOk = true
         if (!runsRes.ok || !sessRes.ok) orcaSourcePartial = true
         if (scopeRes.ok && !scopeRetroData) scopeRetroData = scopeRes.data
+        if (reqRes.ok) {
+          anyRequestsOk = true
+          if (reqRes.truncated) {
+            requestsTruncated = true
+            if (reqRes.error) sourceErrors.push(`insighter_requests:${reqRes.error}`)
+          }
+          requestsTotal = (requestsTotal || 0) + (reqRes.totalMatched || 0)
+          for (const item of reqRes.items || []) {
+            const tsMs = parseTimestampMs(item.timestampMs ?? item.timestamp ?? item.ts)
+            const rk = tsMs !== null ? requestDedupeKey(item, tsMs) : null
+            if (rk !== null) {
+              if (seenReqKeys.has(rk)) continue
+              seenReqKeys.add(rk)
+            }
+            mergedRequests.push(item)
+          }
+        } else if (reqRes.error) {
+          sourceErrors.push(`insighter_requests:${reqRes.error}`)
+        }
 
         for (const r of (runsRes.ok && Array.isArray(runsRes.data?.runs) ? runsRes.data.runs : [])) {
           if (r?.runId) runMap.set(r.runId, r)
@@ -4367,7 +4719,8 @@ async function main() {
         })
         : allRuns
 
-      const selected = selectRunsForDeepFetch(candidateRuns, maxRuns)
+      if (anyRequestsOk) requestsSampled = mergedRequests.length
+      const selected = values['list-scope'] ? [] : selectRunsForDeepFetch(candidateRuns, maxRuns)
       const runRetros = {}
       const failedRunFetches = []
       let excludedAfterFetch = 0
@@ -4421,12 +4774,13 @@ async function main() {
       failedRunFetchIds = failedRunFetches.map(f => f.runId)
       runsSelected = selected.length
       runsTotal = Math.max(0, candidateRuns.length - excludedAfterFetch)
-      runsTruncated = candidateRuns.length > selected.length
+      runsTruncated = !values['list-scope'] && candidateRuns.length > selected.length
 
       bundle = {
         catalog,
         runs: { runs: candidateRuns },
         sessions: { items: mergedSessions },
+        ...(anyRequestsOk ? { requests: mergedRequests } : {}),
         scopeRetro: scopeRetroData,
         runRetros
       }
@@ -4491,6 +4845,9 @@ async function main() {
     sessionsTruncated,
     sessionsSampled,
     sessionsTotal,
+    requestsTruncated,
+    requestsSampled,
+    requestsTotal,
     sourceErrors,
     windowBounds: windowSpec,
     annotations: cliAnnotations,
@@ -4515,7 +4872,7 @@ async function main() {
       for (const it of scopeList.items) {
         console.log(`- ${it.shortLabel} (${it.repo || '—'}) ${it.name} | sessions=${it.sessionCount} req=${it.requestCount} cost=${it.estimatedCostUsd === null ? '未知' : `$${it.estimatedCostUsd.toFixed(2)}`}`)
       }
-      console.log(`preview: sessions=${scopeList.previewSummary.sessionCount} req=${scopeList.previewSummary.requestCount} deliveries=${scopeList.previewSummary.deliveryCount} addedTokens=${scopeList.previewSummary.addedTokens} cost=${scopeList.previewSummary.estimatedCostUsd === null ? '未知' : `$${scopeList.previewSummary.estimatedCostUsd.toFixed(2)}`}`)
+      console.log(`preview: sessions=${scopeList.previewSummary.sessionCount} req=${scopeList.previewSummary.requestCount} deliveries=${scopeList.previewSummary.deliveryCount} addedTokens=${scopeList.previewSummary.addedTokens ?? '未知'} cost=${scopeList.previewSummary.estimatedCostUsd === null ? '未知' : `$${scopeList.previewSummary.estimatedCostUsd.toFixed(2)}`}`)
     }
     process.exitCode = 0
     return

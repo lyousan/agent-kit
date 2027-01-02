@@ -859,6 +859,21 @@ export function computeConfidence(cov = {}) {
     blindSpots.push(`runs_sampled_capped:${cov.runsSampled || 0}/${cov.runsTotal || 0}`)
   }
 
+  if (cov.hasRequestLevel === false || cov.requestGranularity === 'session_summary') {
+    score -= 22
+    blindSpots.push('request_level_granularity_missing')
+  }
+
+  if (typeof cov.attributionConflicts === 'number' && cov.attributionConflicts > 0) {
+    score -= Math.min(15, 3 + cov.attributionConflicts)
+    blindSpots.push(`attribution_conflicts:${cov.attributionConflicts}`)
+  }
+
+  if (cov.requestsTruncated) {
+    score -= 6
+    blindSpots.push(`requests_sampled_capped:${cov.requestsSampled || 0}/${cov.requestsTotal || 0}`)
+  }
+
   if (cov.sessionsTruncated) {
     score -= 4
     blindSpots.push(`sessions_sampled_capped:${cov.sessionsSampled || 0}/${cov.sessionsTotal || 0}`)

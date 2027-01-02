@@ -183,6 +183,7 @@ select,input[type=search],.btn{padding:8px 12px;border:1px solid #d3ddd7;border-
 .seg button{padding:6px 12px;white-space:nowrap;font-size:13px;color:var(--muted);border-radius:7px;flex-shrink:0}
 .seg button.on{color:var(--ink);font-weight:650;background:#fff;box-shadow:0 1px 4px #233b3421}
 .scroll{overflow-x:auto;max-width:100%}
+.scroll-hint{display:none}
 table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}
 th,td{padding:11px 14px;border-top:1px solid var(--line);vertical-align:top;white-space:nowrap}
 th{background:#f7f9f7;font-size:12px;color:var(--muted);font-weight:600;border-top:0}
@@ -193,6 +194,7 @@ tbody tr:hover td{background:#f9fbfa}
 .ref-badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:6px;padding:3px 8px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:#f8faf9;color:#354e4f;overflow-wrap:anywhere;max-width:100%;white-space:normal}
 .ref-badge.missing{border-color:#e8c5bb;background:var(--warm);color:#8f3720}
 .mini{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr));gap:8px}
+.mini.mini-2x2{grid-template-columns:repeat(2,minmax(0,1fr))}
 .mini span{background:#f5f7f5;padding:10px 12px;border-radius:8px;min-width:0;overflow-wrap:anywhere}
 .mini b{display:block;font-size:16px;margin-top:2px}
 .hist{display:flex;align-items:flex-end;gap:3px;height:68px;padding:4px 0}
@@ -201,7 +203,7 @@ tbody tr:hover td{background:#f9fbfa}
 .tick:hover{box-shadow:0 0 0 2px var(--accent)}
 .timehead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .highlights{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr));gap:14px}
-.timecard{padding:15px 18px;display:grid;gap:6px;text-align:left}
+.timecard{padding:15px 18px;display:grid;gap:6px;text-align:left;align-content:start}
 .timecard:hover{border-color:#7ba39a}
 .timevalue{font-size:25px;line-height:1.25;font-weight:650;letter-spacing:-.5px}
 .timevalue span{font-size:14px;margin-left:8px;color:var(--muted);font-weight:500;letter-spacing:0}
@@ -211,7 +213,7 @@ tbody tr:hover td{background:#f9fbfa}
 .legend{display:flex;gap:6px 14px;align-items:center;flex-wrap:wrap;font-size:12px;margin-bottom:10px}
 .legend button{color:#355153;padding:3px 2px;border-bottom:2px solid transparent}
 .legend button.active{border-color:var(--accent);color:var(--accent);font-weight:650}
-.trow{display:grid;grid-template-columns:160px minmax(0,1fr) 82px;align-items:center;column-gap:12px;font-size:13px}
+.trow{display:grid;grid-template-columns:188px minmax(0,1fr) 82px;align-items:center;column-gap:12px;font-size:13px}
 .trow>:last-child{text-align:right}
 .taxis{margin-bottom:4px}
 .taxis .axis-marks{position:relative;height:30px}
@@ -225,7 +227,8 @@ tbody tr:hover td{background:#f9fbfa}
 .concurrency{color:#974810;font-size:12px;margin-bottom:3px}
 .concurrency .rail{min-height:30px}
 .concurrency button,.piece,.shade{position:absolute;bottom:0;overflow:hidden;text-align:center;white-space:nowrap;min-width:2px}
-.concurrency button{line-height:16px;font-size:11px;color:#472003;font-weight:650;border-radius:2px 2px 0 0}
+.concurrency button{line-height:16px;font-size:11px;color:#472003;font-weight:650;border-radius:2px 2px 0 0;box-shadow:inset -1px 0 #ffffff80}
+.concurrency button .c-m,.hdr-short,.dk-short{display:none}
 .concurrency button.peak{color:#fff}
 .shade{top:0;background:#fbe8cd99;pointer-events:none}
 .tline{border-top:1px solid #e8edea;min-height:46px}
@@ -235,12 +238,13 @@ tbody tr:hover td{background:#f9fbfa}
 .faint{opacity:.18}
 .rowtitle{line-height:1.4;min-width:0}
 .rowtitle small{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:11px}
-.rowtitle em{font-size:10px;font-style:normal;border-radius:4px;color:#4e6362;padding:1px 4px;background:#edf1ef;margin-left:3px}
+.rowtitle em{display:inline-block;white-space:nowrap;flex-shrink:0;font-size:10px;font-style:normal;border-radius:4px;color:#4e6362;padding:1px 4px;background:#edf1ef;margin-left:3px}
 .rowtime{font-weight:600;white-space:nowrap}
 .surges{display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap;font-size:12px;padding:10px 14px;border-radius:9px;background:#fff4e4;color:#8a430e;margin:10px 0 6px}
 .surge{display:inline-flex;align-items:center;gap:4px;font-weight:600}
 .surge:hover{text-decoration:underline}
-.redo{font-size:12px;margin-top:8px;color:#93412c;background:#fcf1ed;padding:10px 14px;border-radius:8px;overflow-wrap:anywhere}
+.redo{display:flex;align-items:flex-start;gap:6px;font-size:12px;margin-top:8px;color:#93412c;background:#fcf1ed;padding:10px 14px;border-radius:8px;overflow-wrap:anywhere}
+.redo .tdot{margin-top:5px;margin-right:0}
 .tally{display:grid;grid-template-columns:118px minmax(0,1fr) 86px 64px 86px 62px;align-items:center;gap:10px;font-size:13px;width:100%;text-align:right;padding:10px 0;border-top:1px solid var(--line)}
 .tally>:first-child,.tally>:nth-child(2){text-align:left}
 .tally.th{font-size:12px;color:var(--muted);border-top:0;padding-top:0;font-weight:600}
@@ -312,9 +316,13 @@ label small{display:block;margin-bottom:4px}
   .timevalue{font-size:16px}
   .timevalue span{display:block;font-size:11px;margin-left:0}
   .timecard p{display:none}
-  .trow{grid-template-columns:62px minmax(0,1fr) 54px;gap:5px;font-size:11px}
+  .trow{grid-template-columns:72px minmax(0,1fr) 50px;gap:5px;font-size:11px}
   .rowtitle small{display:none}
-  .rowtitle em{display:none}
+  .rowtitle em{display:block;width:fit-content;margin-left:0;margin-top:2px}
+  .hdr-full,.dk-full,.concurrency button .c-d{display:none}
+  .hdr-short,.dk-short,.concurrency button .c-m{display:inline}
+  .seg button{padding:5px 8px;font-size:12px}
+  .scroll-hint{display:block;font-size:11px;color:var(--muted);padding:6px 14px 2px}
   .taxis span{font-size:10px}
   .taxis span:nth-child(2),.taxis span:nth-child(4){display:none}
   .piece{font-size:0;height:22px;bottom:calc(50% - 11px)}
@@ -328,9 +336,9 @@ label small{display:block;margin-bottom:4px}
 @media(max-width:420px){
   .tabs{gap:0;justify-content:space-between}
   .tabs button{font-size:11.5px}
-  .bar{grid-template-columns:96px minmax(0,1fr) 52px 34px}
+  .bar{grid-template-columns:88px minmax(0,1fr) auto auto;gap:6px}
   .timevalue{font-size:14px}
-  .trow{grid-template-columns:54px minmax(0,1fr) 48px}
+  .trow{grid-template-columns:68px minmax(0,1fr) 48px}
 }
 `
 
@@ -382,6 +390,7 @@ const OWNER_KIND_LABELS = {
   template_forward: '模板转发（排除）',
   status_query: '普通进度查询（排除）',
   extra_auth: '追加授权',
+  additional_authorization: '追加授权',
   special_reverify: '专项复验许可',
   scope_redecide: '范围重决',
   course_correct: '主动纠偏',
@@ -476,6 +485,16 @@ function fmtDur(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '0分';
   const totalMin = Math.round(ms / 60000);
   if (totalMin === 0) return Math.max(1, Math.round(ms / 1000)) + '秒';
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h === 0) return m + '分';
+  return h + '时' + (m ? m + '分' : '');
+}
+
+function fmtDurFloor(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '0分';
+  const totalMin = Math.floor(ms / 60000);
+  if (totalMin === 0) return Math.max(1, Math.floor(ms / 1000)) + '秒';
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
   if (h === 0) return m + '分';
@@ -593,6 +612,101 @@ function segControl(optionsObj, current, action) {
 
 function emptyBox(msg) {
   return '<div class="empty">' + esc(msg) + '</div>';
+}
+
+function scrollTable(tableHtml) {
+  return '<div class="scroll-hint">← 左右滑动查看完整列 →</div><div class="scroll">' + tableHtml + '</div>';
+}
+
+const DIM_LABELS = (V2.V2_DIMENSIONS || []).reduce(function(acc, d) {
+  acc[d.id] = d.label;
+  return acc;
+}, {});
+
+function fmtBlindSpot(raw) {
+  const s = String(raw || '');
+  if (s === 'request_level_granularity_missing') return '缺少请求级明细（仅会话汇总）';
+  if (s === 'jsk_events_jsonl_missing_legacy_fallback') return '缺少 jsk 事件日志（已降级回退）';
+  if (s === 'orca_source_partial') return 'Orca 数据源不完整';
+  if (s === 'orca_source_unavailable') return 'Orca 数据源不可用';
+  if (s === 'github_enrichment_unavailable') return 'GitHub 增强不可用';
+  if (s === 'manual_score_override_ignored') return '已忽略手工改分';
+  if (s === 'event_graph_inbox_unavailable') return 'EventGraph inbox 不可用';
+  if (s === 'event_graph_legacy_v6_files') return '含旧版 v6 EventGraph 文件';
+  if (s === 'event_graph_truncated') return 'EventGraph 已截断';
+  if (s === 'target_worktree_deleted_using_main_repo_fallback') return '目标工作树已删（已回退主仓）';
+  let m;
+  if ((m = s.match(/^attribution_conflicts:(\\d+)$/))) return '会话归属冲突 ' + m[1] + ' 个';
+  if ((m = s.match(/^requests_sampled_capped:(.+)$/))) return '请求采样触帽 ' + m[1];
+  if ((m = s.match(/^runs_sampled_capped:(.+)$/))) return 'Run 采样触帽 ' + m[1];
+  if ((m = s.match(/^sessions_sampled_capped:(.+)$/))) return '会话采样触帽 ' + m[1];
+  if ((m = s.match(/^gh_pr_list_capped:(.+)$/))) return 'GitHub PR 列表触帽 ' + m[1];
+  if ((m = s.match(/^pricing_coverage_pct:(.+)$/))) return '定价覆盖率 ' + m[1];
+  if ((m = s.match(/^source_errors:(\\d+)$/))) return '采集来源错误 ' + m[1] + ' 项';
+  if ((m = s.match(/^duplicate_delivery_keys:(.+)$/))) return '重复交付键 ' + m[1];
+  if ((m = s.match(/^invalid_timestamp_excluded:(.+)$/))) return '已剔除无效时间戳 ' + m[1];
+  if ((m = s.match(/^run_deep_fetch_failed:(.+)$/))) return 'Run 深拉失败 ' + m[1];
+  if ((m = s.match(/^low_exact_link_ratio:(.+)$/))) return '精确关联占比偏低 ' + m[1];
+  if ((m = s.match(/^partial_exact_link_ratio:(.+)$/))) return '精确关联部分缺失 ' + m[1];
+  if ((m = s.match(/^worktree_removed_code_output_unavailable:(.+)$/))) return '工作树已删无代码统计 ' + m[1];
+  return s;
+}
+
+function buildRepoPrefixes(repos) {
+  const unique = Array.from(new Set((repos || []).filter(Boolean))).sort();
+  const baseMap = {};
+  unique.forEach(function(r) {
+    baseMap[r] = r.includes('/') ? r.split('/').pop() : r;
+  });
+  const lens = {};
+  unique.forEach(function(r) { lens[r] = 1; });
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const buckets = {};
+    unique.forEach(function(r) {
+      const b = baseMap[r];
+      const p = b.slice(0, Math.min(b.length, lens[r])).toLowerCase();
+      if (!buckets[p]) buckets[p] = [];
+      buckets[p].push(r);
+    });
+    Object.keys(buckets).forEach(function(k) {
+      if (buckets[k].length <= 1) return;
+      buckets[k].forEach(function(r) {
+        if (lens[r] < baseMap[r].length) {
+          lens[r]++;
+          changed = true;
+        }
+      });
+    });
+  }
+  const out = {};
+  unique.forEach(function(r) {
+    out[r] = baseMap[r].slice(0, Math.min(baseMap[r].length, lens[r]));
+  });
+  return out;
+}
+
+function shortDeliveryKey(key, repoCount, compact, prefixMap) {
+  const s = String(key || '');
+  const m = s.match(/^(.+)#(\\d+)$/);
+  if (!m) return s;
+  const repo = m[1];
+  const pr = '#' + m[2];
+  if (repoCount <= 1) return pr;
+  const base = repo.includes('/') ? repo.split('/').pop() : repo;
+  if (!compact) return base + pr;
+  const prefix = (prefixMap && prefixMap[repo]) || base.slice(0, 1);
+  return prefix + pr;
+}
+
+function activeSessionCount(v) {
+  const tok = (v && v.windowResources && v.windowResources.tokens) || {};
+  if (v && v.windowResources && v.windowResources.granularity === 'request' && typeof tok.sessionCount === 'number') {
+    return tok.sessionCount;
+  }
+  const list = (v && Array.isArray(v.sessions)) ? v.sessions : [];
+  return list.filter(function(s) { return s.windowActive !== false; }).length;
 }
 
 function panel(title, bodyHtml, rightHtml) {
@@ -792,27 +906,63 @@ function resolveStageTotals(timelines) {
   return { totalDurationMs: totalDurationMs, phases: rows };
 }
 
+function buildRepoCanonMap() {
+  if (!HAS_FACTS) return new Map();
+  const candidates = new Map();
+  const reg = function(r) {
+    if (typeof r !== 'string') return;
+    const t = r.trim();
+    if (!t || !t.includes('/')) return;
+    const tail = t.split('/').pop().toLowerCase();
+    [t.toLowerCase(), tail].forEach(function(k) {
+      let s = candidates.get(k);
+      if (!s) { s = new Set(); candidates.set(k, s); }
+      s.add(t);
+    });
+  };
+  (FACTS.projects || []).forEach(reg);
+  (FACTS.deliveries || []).forEach(function(d) { reg(d.repo); });
+  (FACTS.sessions || []).forEach(function(s) { reg(s.repo); });
+  (FACTS.flows || []).forEach(function(f) { reg(f.repo); });
+  const map = new Map();
+  candidates.forEach(function(s, k) {
+    if (s.size === 1) map.set(k, Array.from(s)[0]);
+  });
+  return map;
+}
+
+const REPO_CANON_MAP = buildRepoCanonMap();
+
+function canonRepoClient(r) {
+  if (typeof r !== 'string') return r || '';
+  const t = r.trim();
+  if (!t) return '';
+  return REPO_CANON_MAP.get(t.toLowerCase()) || t;
+}
+
 function getAvailableProjects() {
   if (!HAS_FACTS) {
     const p = (PAYLOAD.scopeCatalog && PAYLOAD.scopeCatalog.projects) || (PAYLOAD.target && PAYLOAD.target.projects) || [];
     return p.length ? p : ['all'];
   }
-  const set = new Set(FACTS.projects || []);
-  (FACTS.deliveries || []).forEach(function(d) { if (d.repo) set.add(d.repo); });
-  (FACTS.sessions || []).forEach(function(s) { if (s.repo) set.add(s.repo); });
-  (FACTS.flows || []).forEach(function(f) { if (f.repo) set.add(f.repo); });
+  const set = new Set();
+  (FACTS.projects || []).forEach(function(p) { if (p) set.add(canonRepoClient(p)); });
+  (FACTS.deliveries || []).forEach(function(d) { if (d.repo) set.add(canonRepoClient(d.repo)); });
+  (FACTS.sessions || []).forEach(function(s) { if (s.repo) set.add(canonRepoClient(s.repo)); });
+  (FACTS.flows || []).forEach(function(f) { if (f.repo) set.add(canonRepoClient(f.repo)); });
   return Array.from(set).filter(Boolean).sort();
 }
 
 function getProjectBase(project) {
-  const all = project === 'all' || !project;
-  const flows = (FACTS.flows || []).filter(function(f) { return all || f.repo === project; });
-  const worktrees = (FACTS.worktrees || []).filter(function(w) { return all || w.repo === project; });
-  const sessions = (FACTS.sessions || []).filter(function(s) { return all || s.repo === project; });
-  const deliveries = (FACTS.deliveries || []).filter(function(d) { return all || d.repo === project; });
-  const prs = (FACTS.prs || []).filter(function(p) { return all || p.repo === project; });
+  const target = project === 'all' || !project ? null : canonRepoClient(project);
+  const match = function(repo) { return !target || canonRepoClient(repo) === target; };
+  const flows = (FACTS.flows || []).filter(function(f) { return match(f.repo); });
+  const worktrees = (FACTS.worktrees || []).filter(function(w) { return match(w.repo); });
+  const sessions = (FACTS.sessions || []).filter(function(s) { return match(s.repo); });
+  const deliveries = (FACTS.deliveries || []).filter(function(d) { return match(d.repo); });
+  const prs = (FACTS.prs || []).filter(function(p) { return match(p.repo); });
   const sids = new Set(sessions.map(function(s) { return s.id; }));
-  deliveries.forEach(function(d) { (d.sessionIds || []).forEach(function(sid) { if (all) sids.add(sid); }); });
+  deliveries.forEach(function(d) { (d.sessionIds || []).forEach(function(sid) { if (!target) sids.add(sid); }); });
   return { flows: flows, worktrees: worktrees, sessions: sessions, deliveries: deliveries, prs: prs, sessionIds: sids };
 }
 
@@ -953,7 +1103,7 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
           return Boolean(r.sessionId && scopedSessionIds.has(r.sessionId));
         }
         if (scopeObj.project !== 'all') {
-          if (r.repo) return r.repo === scopeObj.project;
+          if (r.repo) return canonRepoClient(r.repo) === canonRepoClient(scopeObj.project);
           return Boolean(r.sessionId && scopedSessionIds.has(r.sessionId));
         }
         return true;
@@ -970,7 +1120,7 @@ function computeViewFromFacts(scopeObj, gapMsOverride) {
     return (e.sessionId && scopedSessionIds.has(e.sessionId)) ||
       (e.runId && scopedFlows.some(function(f) { return f.id === e.runId; })) ||
       (e.deliveryKey && scopedDeliveries.some(function(d) { return d.key === e.deliveryKey; })) ||
-      (scopeObj.project !== 'all' && selectedSet === null && e.repo === scopeObj.project);
+      (scopeObj.project !== 'all' && selectedSet === null && canonRepoClient(e.repo) === canonRepoClient(scopeObj.project));
   });
 
   const scopedMajorEvents = (FACTS.majorEvents || []).filter(function(m) {
@@ -1202,7 +1352,7 @@ function scopeSummaryText(v) {
     ? '全部项目（当前采集快照边界）'
     : state.scope.project;
   if (state.scope.ids === null) {
-    return projLabel + ' · 全部工作（' + v.flows.length + ' Flow / ' + v.sessions.length + ' 会话 / ' + v.deliveries.length + ' 合入 PR）';
+    return projLabel + ' · 全部工作（' + v.flows.length + ' Flow / ' + activeSessionCount(v) + ' 会话 / ' + v.deliveries.length + ' 合入 PR）';
   }
   const modeLabel = state.scope.mode === 'worktree' ? 'Worktree' : state.scope.mode === 'session' ? 'Session' : state.scope.mode === 'pr' ? 'PR' : 'Flow';
   return projLabel + ' · 已筛选 ' + state.scope.ids.length + ' 个 ' + modeLabel;
@@ -1284,11 +1434,12 @@ function renderOverview(v) {
   const pricing = tok.pricingCoverage || { priced: 0, total: 0, pct: null };
   const costNote = pricing.total > 0 ? ('覆盖 ' + pricing.priced + '/' + pricing.total + (tok.unknownCostRequests ? ' · 缺价 ' + tok.unknownCostRequests : '')) : '无请求定价';
 
+  const activeSess = activeSessionCount(v);
   const kpiHtml = '<section class="panel"><div class="stats">' +
-    '<div class="stat"><small>Flow / 会话</small><strong>' + fmtNum(v.flows.length) + ' / ' + fmtNum(v.sessions.length) + '</strong><small>绑定 ' + (v.attributionSummary.boundSessions || 0) + ' · 待归属 ' + (v.attributionSummary.unboundSessions || 0) + '</small></div>' +
+    '<div class="stat"><small>Flow / 会话</small><strong>' + fmtNum(v.flows.length) + ' / ' + fmtNum(activeSess) + '</strong><small>绑定 ' + (v.attributionSummary.boundSessions || 0) + ' · 待归属 ' + (v.attributionSummary.unboundSessions || 0) + '</small></div>' +
     '<div class="stat"><small>合入 PR</small><strong>' + (v.isSessionScope ? ('关联 ' + v.linkedDeliveries.length) : fmtNum(v.totalMerged)) + '</strong><small>' + (v.isSessionScope ? '仅背景关联' : ('共同样本 ' + v.commonCount + '/' + v.totalMerged)) + '</small></div>' +
     '<div class="stat"><small>新增 token</small><strong>' + fmtCompact(tok.addedTokens) + '</strong><small>不含 cacheRead（' + fmtCompact(tok.cacheReadTokens) + '）</small></div>' +
-    '<div class="stat"><small>代理工时（估算）</small><strong>' + (ph ? fmtDur(ph.totalMs) : '—') + '</strong><small>' + (ph ? ('上限 ' + (ph.gapMs / 1000) + 's · 并集 ' + fmtDur(ph.unionMs)) : '缺请求明细') + '</small></div>' +
+    '<div class="stat"><small>代理工时（估算）</small><strong>' + (ph ? fmtDurFloor(ph.totalMs) : '—') + '</strong><small>' + (ph ? ('上限 ' + (ph.gapMs / 1000) + 's · 并集 ' + fmtDurFloor(ph.unionMs)) : '缺请求明细') + '</small></div>' +
     '<div class="stat"><small>估价 USD</small><strong>' + esc(fmtUsd(tok.estimatedCostUsd)) + '</strong><small>' + esc(costNote) + '</small></div>' +
   '</div></section>';
 
@@ -1338,7 +1489,7 @@ function renderOverview(v) {
     : emptyBox('当前范围无按角色请求明细。');
 
   const waitSummaryHtml = !v.isSessionScope && tl.rows.length
-    ? '<div class="pad" style="padding-top:4px"><div class="mini">' +
+    ? '<div class="pad" style="padding-top:4px"><div class="mini mini-2x2">' +
         '<span><small>累计 PR 历时</small><b>' + esc(fmtDur(tl.stageTotals.totalDurationMs)) + '</b></span>' +
         '<span><small>时间线覆盖</small><b>' + v.timelines.coverage.covered + '/' + v.timelines.coverage.total + '</b></span>' +
         '<span><small>待回复去重覆盖</small><b>' + esc(waitRow ? fmtDur(waitRow.unionMs) : '0分') + '</b></span>' +
@@ -1354,9 +1505,9 @@ function renderOverview(v) {
       const pt = pv.windowResources.tokens;
       const ps = pv.status === 'no_merges' ? '无合入' : pv.status === 'needs_evidence' ? '待补证' : pv.isRange ? (pv.scoreLow + '–' + pv.scoreHigh) : (pv.score != null ? pv.score.toFixed(1) : '待核');
       const tone = pv.status === 'no_merges' || pv.status === 'needs_evidence' ? 'dim' : scoreTone(pv.scoreLow != null ? pv.scoreLow : pv.score);
-      return '<tr><td>' + btn('<b>' + esc(p) + '</b>', 'pickProject', p) + '</td><td>' + pv.sessions.length + '</td><td>' + pt.requestCount + '</td><td>' + fmtCompact(pt.addedTokens) + '</td><td>' + esc(fmtUsd(pt.estimatedCostUsd)) + '</td><td>' + pv.commonCount + '/' + pv.totalMerged + '</td><td>' + chip(ps, tone) + '</td></tr>';
+      return '<tr><td>' + btn('<b>' + esc(p) + '</b>', 'pickProject', p) + '</td><td>' + activeSessionCount(pv) + '</td><td>' + pt.requestCount + '</td><td>' + fmtCompact(pt.addedTokens) + '</td><td>' + esc(fmtUsd(pt.estimatedCostUsd)) + '</td><td>' + pv.commonCount + '/' + pv.totalMerged + '</td><td>' + chip(ps, tone) + '</td></tr>';
     }).join('');
-    crossProjectHtml = panel('跨项目对照', '<div class="scroll"><table><thead><tr><th>项目</th><th>会话</th><th>请求</th><th>新增 token</th><th>估价 USD</th><th>计分/合入</th><th>样本分</th></tr></thead><tbody>' + rows + '</tbody></table></div>');
+    crossProjectHtml = panel('跨项目对照', scrollTable('<table><thead><tr><th>项目</th><th>会话</th><th>请求</th><th>新增 token</th><th>估价 USD</th><th>计分/合入</th><th>样本分</th></tr></thead><tbody>' + rows + '</tbody></table>'));
   }
 
   const showWaitCard = !v.isSessionScope && tl.rows.length > 0;
@@ -1436,9 +1587,9 @@ function renderWork(v) {
   }) : items;
   currentWorkItems = filtered;
 
-  const toolbar = '<div class="filters">' + segControl(modeMap, state.workMode, 'workMode') + '<input id="workQuery" type="search" value="' + esc(state.workQuery) + '" placeholder="搜索名称、编号、完整 ID" aria-label="搜索工作项"></div>';
+  const toolbar = '<div class="filters">' + segControl(modeMap, state.workMode, 'workMode') + '<input id="workQuery" type="search" value="' + esc(state.workQuery) + '" placeholder="搜索名称 / ID / PR" aria-label="搜索工作项"></div>';
   const rowsHtml = filtered.length
-    ? '<div class="scroll"><table><thead><tr><th>工作对象</th><th>关联 Issue / PR</th><th>状态</th><th>会话 / 请求</th><th>新增 token</th><th>估价 USD</th><th>agent-kit</th></tr></thead><tbody>' +
+    ? scrollTable('<table><thead><tr><th>工作对象</th><th>关联 Issue / PR</th><th>状态</th><th>会话 / 请求</th><th>新增 token</th><th>估价 USD</th><th>agent-kit</th></tr></thead><tbody>' +
       filtered.map(function(it, idx) {
         const refText = []
           .concat((it.issues || []).map(function(n) { return 'Issue #' + n; }))
@@ -1451,7 +1602,7 @@ function renderWork(v) {
           '<td>' + (it.addedTokens != null ? fmtCompact(it.addedTokens) : '—') + '</td>' +
           '<td>' + esc(it.estimatedCostUsd != null ? fmtUsd(it.estimatedCostUsd) : '—') + '</td>' +
           '<td>' + (it.eventCount > 0 ? chip(it.eventCount + ' 条记录', 'mid') : '—') + '</td></tr>';
-      }).join('') + '</tbody></table></div>'
+      }).join('') + '</tbody></table>')
     : emptyBox('没有匹配的工作项，请调整搜索关键词。');
 
   const linkedBg = v.isSessionScope && v.linkedDeliveries.length
@@ -1480,6 +1631,11 @@ function renderBottleneck(v) {
     return '<div class="hint">' + (v.isSessionScope ? '当前为会话范围：仅展示所选会话代理工时排行（估算）。交付时间线需关联 Flow 或 Worktree。' : '当前范围暂无带时间线阶段的合入 PR。') + '</div>' + panel('会话工时排行（估算）', body, '<small>间隔上限 ' + (v.gapMs / 1000) + 's</small>');
   }
 
+  const activeRepos = Array.from(new Set(v.rawDeliveries.map(function(d) { return d.repo; }).filter(Boolean)));
+  const repoCount = activeRepos.length;
+  const prefixMap = buildRepoPrefixes(activeRepos);
+  const dk = function(key, compact) { return shortDeliveryKey(key, repoCount, compact, prefixMap); };
+
   const totalMs = tl.stageTotals.totalDurationMs;
   const top3 = tl.stageTotals.phases.filter(function(p) { return p.phase !== 'other'; }).slice(0, 3);
   const cardsHtml = top3.length
@@ -1488,12 +1644,19 @@ function renderBottleneck(v) {
         const extra = p.phase === 'wait'
           ? ('去重覆盖 ' + fmtDur(p.unionMs) + ' · 最长单段 ' + fmtDur(p.longestMs) + ' · 峰值 ' + tl.wait.peakCount + ' 笔')
           : ('去重覆盖 ' + fmtDur(p.unionMs) + ' · ' + p.deliveryCount + ' 笔交付');
+        const durByKey = {};
+        (p.items || []).forEach(function(it) {
+          durByKey[it.deliveryKey] = (durByKey[it.deliveryKey] || 0) + (it.durationMs || 0);
+        });
+        const repKeys = (p.deliveryKeys || []).slice().sort(function(a, b) {
+          return (durByKey[b] || 0) - (durByKey[a] || 0) || String(a).localeCompare(String(b));
+        }).slice(0, 3).map(function(k) { return dk(k, false); });
         return '<button type="button" class="panel timecard" data-action="stageDetail" data-value="' + esc(p.phase) + '">' +
           '<div>' + dot(p.phase) + '<b>' + esc(meta.label) + '</b></div>' +
           '<div class="timevalue">' + esc(fmtDur(p.totalMs)) + '<span>' + esc(fmtPct(p.totalMs, totalMs)) + '</span></div>' +
           trackBar(totalMs > 0 ? (100 * p.totalMs) / totalMs : 0, meta.color) +
           '<p>' + esc(extra) + '</p>' +
-          '<p>代表：' + esc(p.deliveryKeys.slice(0, 3).join('、')) + '</p>' +
+          '<p>代表：' + esc(repKeys.join('、')) + '</p>' +
         '</button>';
       }).join('') + '</div>'
     : '';
@@ -1511,7 +1674,7 @@ function renderBottleneck(v) {
     const val = left + (i * scale) / 4;
     return '<span>' + esc(byClock ? fmtShortTime(val) : (i === 0 ? '0' : fmtDur(val))) + '</span>';
   }).join('');
-  const axis = '<div class="trow taxis"><small>' + (byClock ? '按合入时刻' : '按历时降序') + '</small><div class="axis-marks">' + ticks + '</div><small>' + (state.clockMode === 'full' ? '全程历时' : '窗内历时') + '</small></div>';
+  const axis = '<div class="trow taxis"><small>' + (byClock ? '<span class="hdr-full">按合入时刻</span><span class="hdr-short">合入</span>' : '<span class="hdr-full">按历时降序</span><span class="hdr-short">历时</span>') + '</small><div class="axis-marks">' + ticks + '</div><small>' + (state.clockMode === 'full' ? '全程历时' : '窗内历时') + '</small></div>';
 
   const peaks = tl.wait.peaks || [];
   const peakBands = byClock && tl.wait.peakCount > 1
@@ -1523,7 +1686,7 @@ function renderBottleneck(v) {
     : '';
 
   const concStrip = byClock && tl.wait.trajectory && tl.wait.trajectory.length
-    ? '<div class="trow concurrency"><small><b>并发待回复</b></small><div class="rail">' +
+    ? '<div class="trow concurrency"><small><b><span class="hdr-full">并发待回复</span><span class="hdr-short">并发</span></b></small><div class="rail">' +
       tl.wait.trajectory.map(function(seg, idx) {
         const lPct = (100 * (Math.max(left, seg.startMs) - left)) / scale;
         const wPct = (100 * Math.max(0, Math.min(right, seg.endMs) - Math.max(left, seg.startMs))) / scale;
@@ -1531,27 +1694,29 @@ function renderBottleneck(v) {
         const isPeak = seg.count === tl.wait.peakCount && tl.wait.peakCount > 1;
         const hPct = Math.max(30, (100 * seg.count) / Math.max(1, tl.wait.peakCount));
         const bg = isPeak ? '#a94f11' : '#f3be78';
-        return '<button type="button" class="' + (isPeak ? 'peak' : '') + '" style="left:' + lPct.toFixed(3) + '%;width:' + wPct.toFixed(3) + '%;height:' + hPct.toFixed(1) + '%;background:' + bg + '" data-action="concDetail" data-value="' + idx + '" title="' + esc(seg.count + ' 笔待回复：' + seg.deliveryKeys.join(', ')) + '">' + seg.count + '</button>';
+        const cntHtml = (wPct >= 3.5 ? '<span class="c-d">' + seg.count + '</span>' : '') + (wPct >= 6 ? '<span class="c-m">' + seg.count + '</span>' : '');
+        return '<button type="button" class="' + (isPeak ? 'peak' : '') + '" style="left:' + lPct.toFixed(3) + '%;width:' + wPct.toFixed(3) + '%;height:' + hPct.toFixed(1) + '%;background:' + bg + '" data-action="concDetail" data-value="' + idx + '" title="' + esc(seg.count + ' 笔待回复：' + seg.deliveryKeys.join(', ')) + '">' + cntHtml + '</button>';
       }).join('') + '</div><small>峰值 ' + tl.wait.peakCount + '</small></div>'
     : '';
 
   const lanes = rows.map(function(row) {
     const dMeta = v.rawDeliveries.find(function(x) { return x.key === row.deliveryKey; }) || {};
-    const titleHtml = btn('<b>' + esc(row.deliveryKey) + '</b>' + (row.crossWindow ? '<em>跨窗</em>' : '') + '<small>' + esc(dMeta.title || '') + '</small>', 'timelineDetail', row.deliveryKey, 'rowtitle');
+    const titleHtml = btn('<b class="dk-full">' + esc(dk(row.deliveryKey, false)) + '</b><b class="dk-short">' + esc(dk(row.deliveryKey, true)) + '</b>' + (row.crossWindow ? '<em>跨窗</em>' : '') + '<small>' + esc(dMeta.title || '') + '</small>', 'timelineDetail', row.deliveryKey, 'rowtitle', ' title="' + esc(row.deliveryKey + (dMeta.title ? ' · ' + dMeta.title : '')) + '"');
     const segs = (row.segments || []).map(function(seg, sIdx) {
       const meta = PHASE_META[seg.phase] || PHASE_META.other;
       const offset = byClock ? seg.startMs - left : seg.startMs - row.startMs;
       const lPct = (100 * offset) / scale;
       const wPct = (100 * seg.durationMs) / scale;
       const faint = state.highlightPhase && state.highlightPhase !== seg.phase ? ' faint' : '';
-      return '<button type="button" class="piece' + faint + '" style="left:' + lPct.toFixed(3) + '%;width:' + Math.max(0.25, wPct).toFixed(3) + '%;background:' + meta.color + ';color:' + meta.ink + '" data-action="segDetail" data-value="' + esc(row.deliveryKey + '|' + sIdx) + '" title="' + esc(row.deliveryKey + ' · ' + meta.label + ' ' + fmtDur(seg.durationMs)) + '">' + (wPct >= 7 ? esc(meta.label) : '') + '</button>';
+      const segLabel = wPct >= 14 ? (meta.label + ' ' + fmtDur(seg.durationMs)) : wPct >= 7 ? meta.label : '';
+      return '<button type="button" class="piece' + faint + '" style="left:' + lPct.toFixed(3) + '%;width:' + Math.max(0.25, wPct).toFixed(3) + '%;background:' + meta.color + ';color:' + meta.ink + '" data-action="segDetail" data-value="' + esc(row.deliveryKey + '|' + sIdx) + '" title="' + esc(row.deliveryKey + ' · ' + meta.label + ' ' + fmtDur(seg.durationMs)) + '">' + esc(segLabel) + '</button>';
     }).join('');
     return '<div class="trow tline">' + titleHtml + '<div class="rail">' + peakBands + segs + '</div>' + btn(esc(fmtDur(row.rowDurationMs)), 'timelineDetail', row.deliveryKey, 'rowtime') + '</div>';
   }).join('');
 
   const surgeBar = byClock && peaks.length && tl.wait.peakCount > 1
     ? '<div class="surges"><b>' + tl.wait.peakCount + ' 笔同时待回复峰值</b>' + peaks.map(function(pk, i) {
-        return btn(esc(fmtShortTime(pk.startMs) + '–' + fmtHourOnly(pk.endMs) + ' (' + pk.deliveryKeys.join(' ') + ')'), 'peakDetail', String(i), 'surge');
+        return btn(esc(fmtShortTime(pk.startMs) + '–' + fmtHourOnly(pk.endMs) + ' (' + pk.deliveryKeys.map(function(k) { return dk(k, false); }).join(' ') + ')'), 'peakDetail', String(i), 'surge');
       }).join('') + '</div>'
     : '';
 
@@ -1567,7 +1732,7 @@ function renderBottleneck(v) {
   const syncHtml = syncRow
     ? '<div class="redo">' + dot('sync') + btn('换树复验共 ' + fmtDur(syncRow.totalMs) + ' · ' + syncRow.deliveryKeys.map(function(k) {
         const ms = syncRow.items.filter(function(it) { return it.deliveryKey === k; }).reduce(function(s, x) { return s + x.durationMs; }, 0);
-        return k + ' ' + fmtDur(ms);
+        return dk(k, false) + ' ' + fmtDur(ms);
       }).join(' · ') + ' →', 'stageDetail', 'sync') + '</div>'
     : '';
 
@@ -1603,17 +1768,17 @@ function renderResources(v) {
   const boundaryNote = '<div class="hint"><b>三层计量边界：</b>窗内资源按请求发生时刻入窗（含未合入/协调/审查/待归属）；交付直接投入仅含共同样本首版与返修（允许跨窗追溯，不增加本窗费用）；交付历时用于瓶颈定位。新增 token 不含 cacheRead，reasoning 已在 outputTokens 内。</div>';
 
   const tokCards = '<div class="mini">' +
-    '<span><small>新增 token（不含缓存读）</small><b>' + fmtNum(tok.addedTokens || 0) + '</b></span>' +
+    '<span><small>新增 token（不含缓存读）</small><b>' + (tok.addedTokens != null ? fmtNum(tok.addedTokens) : '未知') + '</b></span>' +
     '<span><small>cacheRead 单列</small><b>' + fmtNum(tok.cacheReadTokens || 0) + '</b></span>' +
-    '<span><small>含缓存处理总量</small><b>' + fmtNum(tok.totalWithCacheReadTokens || 0) + '</b></span>' +
+    '<span><small>含缓存处理总量</small><b>' + (tok.totalWithCacheReadTokens != null ? fmtNum(tok.totalWithCacheReadTokens) : '—') + '</b></span>' +
     '<span><small>估价 USD（定价覆盖 ' + (pricing.pct != null ? pricing.pct + '%' : '—') + '）</small><b>' + esc(fmtUsd(tok.estimatedCostUsd)) + '</b></span>' +
     '<span><small>缺价请求</small><b>' + (tok.unknownCostRequests != null ? fmtNum(tok.unknownCostRequests) : '未知') + '</b></span>' +
   '</div>' + ((tok.unknownPriceModels && tok.unknownPriceModels.length) ? '<p class="tip" style="margin-top:8px">缺价模型（未编造价格，单列未知）：<code>' + esc(tok.unknownPriceModels.join(', ')) + '</code></p>' : '');
 
   const phHtml = ph
     ? '<div class="mini" style="margin-top:12px">' +
-        '<span><small>代理工时（估算 · ' + (ph.gapMs / 1000) + 's）</small><b>' + esc(fmtDur(ph.totalMs)) + '</b></span>' +
-        '<span><small>活跃区间并集</small><b>' + esc(fmtDur(ph.unionMs)) + '</b></span>' +
+        '<span><small>代理工时（估算 · ' + (ph.gapMs / 1000) + 's）</small><b>' + esc(fmtDurFloor(ph.totalMs)) + '</b></span>' +
+        '<span><small>活跃区间并集</small><b>' + esc(fmtDurFloor(ph.unionMs)) + '</b></span>' +
         '<span><small>平均活跃并发</small><b>' + (ph.avgConcurrency || 0).toFixed(2) + 'x</b></span>' +
         '<span><small>剔除长间隔段数</small><b>' + fmtNum(ph.droppedCount || 0) + '</b></span>' +
         '<span><small>单请求不可估时会话</small><b>' + fmtNum(ph.unobservableSessions || 0) + '</b></span>' +
@@ -1627,30 +1792,30 @@ function renderResources(v) {
   let sensHtml = '';
   if (sens && Array.isArray(sens.items)) {
     const scoreByGap = v.sensitivityByGapMs || {};
-    sensHtml = '<div class="scroll"><table><thead><tr><th>间隔上限</th><th>代理工时（估算）</th><th>活跃并集</th><th>平均并发</th><th>剔除段数</th><th>M07 得分</th><th>总分 / 区间</th></tr></thead><tbody>' +
+    sensHtml = scrollTable('<table><thead><tr><th>间隔上限</th><th>代理工时（估算）</th><th>活跃并集</th><th>平均并发</th><th>剔除段数</th><th>M07 得分</th><th>总分 / 区间</th></tr></thead><tbody>' +
       sens.items.map(function(it) {
         const sg = scoreByGap[it.gapMs] || null;
         const m07 = sg && sg.m07 && sg.m07.status === 'scored' ? sg.m07.score.toFixed(1) : '—';
         const tot = sg ? (sg.isRange ? (sg.scoreLow + '–' + sg.scoreHigh) : (sg.score != null ? sg.score.toFixed(1) : '—')) : '—';
-        return '<tr><td><b>' + (it.gapMs / 1000) + 's</b>' + (it.gapMs === v.gapMs ? ' ' + chip('当前', 'good') : '') + '</td><td>' + esc(fmtDurExact(it.totalMs)) + '</td><td>' + esc(fmtDurExact(it.unionMs)) + '</td><td>' + (it.avgConcurrency || 0).toFixed(2) + 'x</td><td>' + it.droppedCount + '</td><td>' + esc(m07) + '</td><td>' + esc(tot) + '</td></tr>';
-      }).join('') + '</tbody></table></div>';
+        return '<tr><td><b>' + (it.gapMs / 1000) + 's</b>' + (it.gapMs === v.gapMs ? ' ' + chip('当前', 'good') : '') + '</td><td>' + esc(fmtDurFloor(it.totalMs)) + '</td><td>' + esc(fmtDurFloor(it.unionMs)) + '</td><td>' + (it.avgConcurrency || 0).toFixed(2) + 'x</td><td>' + it.droppedCount + '</td><td>' + esc(m07) + '</td><td>' + esc(tot) + '</td></tr>';
+      }).join('') + '</tbody></table>');
   } else {
     sensHtml = emptyBox('缺少请求级数据，暂无 60/120/300s 敏感性复算表。');
   }
 
   const roleRows = (v.windowResources && v.windowResources.byRole) || [];
   const roleTable = roleRows.length
-    ? '<div class="scroll"><table><thead><tr><th>角色/工作类型</th><th>会话数</th><th>请求数</th><th>新增 token</th><th>cacheRead</th><th>估价 USD</th><th>占比</th></tr></thead><tbody>' +
+    ? scrollTable('<table><thead><tr><th>角色/工作类型</th><th>会话数</th><th>请求数</th><th>新增 token</th><th>cacheRead</th><th>估价 USD</th><th>占比</th></tr></thead><tbody>' +
       roleRows.map(function(r) {
         return '<tr><td><b>' + esc(r.role) + '</b></td><td>' + r.sessionCount + '</td><td>' + r.requestCount + '</td><td>' + fmtNum(r.addedTokens) + '</td><td>' + fmtNum(r.cacheReadTokens) + '</td><td>' + esc(fmtUsd(r.estimatedCostUsd)) + '</td><td>' + (r.tokenSharePct != null ? r.tokenSharePct + '%' : '—') + '</td></tr>';
-      }).join('') + '</tbody></table></div>'
+      }).join('') + '</tbody></table>')
     : emptyBox('无按角色分布数据。');
 
   const directHtml = '<div class="pad" style="padding-top:4px"><div class="mini">' +
     '<span><small>首版直接投入 token</small><b>' + fmtNum(direct.initialTokens || 0) + '</b><small>' + esc(fmtPct(direct.initialTokens || 0, direct.totalDirectTokens || 0)) + '</small></span>' +
     '<span><small>返修直接投入 token</small><b>' + fmtNum(direct.reworkTokens || 0) + '</b><small>' + esc(fmtPct(direct.reworkTokens || 0, direct.totalDirectTokens || 0)) + '</small></span>' +
-    '<span><small>首版直接工时（估算）</small><b>' + esc(fmtDur(direct.initialMs || 0)) + '</b><small>' + esc(fmtPct(direct.initialMs || 0, direct.totalDirectMs || 0)) + '</small></span>' +
-    '<span><small>返修直接工时（估算）</small><b>' + esc(fmtDur(direct.reworkMs || 0)) + '</b><small>' + esc(fmtPct(direct.reworkMs || 0, direct.totalDirectMs || 0)) + '</small></span>' +
+    '<span><small>首版直接工时（估算）</small><b>' + esc(fmtDurFloor(direct.initialMs || 0)) + '</b><small>' + esc(fmtPct(direct.initialMs || 0, direct.totalDirectMs || 0)) + '</small></span>' +
+    '<span><small>返修直接工时（估算）</small><b>' + esc(fmtDurFloor(direct.reworkMs || 0)) + '</b><small>' + esc(fmtPct(direct.reworkMs || 0, direct.totalDirectMs || 0)) + '</small></span>' +
     '<span><small>窗前追溯 token（不入本窗费用）</small><b>' + fmtNum(direct.preWindowTokens || 0) + '</b><small>' + esc(direct.preWindowCostUsd != null ? fmtUsd(direct.preWindowCostUsd) : '—') + '</small></span>' +
   '</div></div>';
 
@@ -1688,17 +1853,17 @@ function renderOwner(v) {
   '</div></div>';
 
   const countedTable = countedList.length
-    ? '<div class="scroll"><table><thead><tr><th>消息标识（去重键）</th><th>类型</th><th>窗内/窗前</th><th>涉及 PR</th><th>摘要</th></tr></thead><tbody>' +
+    ? scrollTable('<table><thead><tr><th>消息标识（去重键）</th><th>类型</th><th>窗内/窗前</th><th>涉及 PR</th><th>摘要</th></tr></thead><tbody>' +
       countedList.map(function(r) {
         return '<tr><td><code class="id">' + esc(r.messageId || r.messageKey) + '</code>' + (r.deliveries.length > 1 ? ' ' + chip('按消息 ID 去重', 'good') : '') + '</td><td>' + esc(OWNER_KIND_LABELS[r.kind] || r.kind || '追加裁决') + '</td><td>' + (r.inWindow ? '窗内' : '窗前追溯') + '</td><td class="wraptext">' + esc(r.deliveries.join(', ')) + '</td><td class="wraptext">' + esc(r.summary || '—') + '</td></tr>';
-      }).join('') + '</tbody></table></div>'
+      }).join('') + '</tbody></table>')
     : emptyBox('当前范围无追加裁决记录。');
 
   const excludedTable = excludedRows.length
-    ? '<div class="scroll"><table><thead><tr><th>交付</th><th>类型</th><th>消息标识</th><th>摘要</th></tr></thead><tbody>' +
+    ? scrollTable('<table><thead><tr><th>交付</th><th>类型</th><th>消息标识</th><th>摘要</th></tr></thead><tbody>' +
       excludedRows.map(function(r) {
         return '<tr><td>' + esc(r.deliveryKey) + '</td><td>' + esc(OWNER_KIND_LABELS[r.kind] || r.kind || '排除') + '</td><td><code class="id">' + esc(r.messageId || '—') + '</code></td><td class="wraptext">' + esc(r.summary || '—') + '</td></tr>';
-      }).join('') + '</tbody></table></div>'
+      }).join('') + '</tbody></table>')
     : emptyBox('无例行许可或已排除交互记录。');
 
   const openTable = unresolved.length
@@ -1788,7 +1953,7 @@ function renderRubric(v) {
     const scoreTxt = m.status === 'not_applicable' ? 'N/A' : m.status === 'pending' ? '待核' : m.isRange ? (m.scoreLow + '–' + m.scoreHigh) : (m.score != null ? m.score.toFixed(1) : '待核');
     const contribTxt = m.status === 'not_applicable' || m.status === 'pending' ? '—' : m.isRange ? (m.contributionLow + '–' + m.contributionHigh) : (m.contribution != null ? m.contribution.toFixed(1) : '—');
     const tone = m.status === 'not_applicable' || m.status === 'pending' ? 'dim' : scoreTone(m.scoreLow != null ? m.scoreLow : m.score);
-    return '<tr><td><b>' + def.id + '</b> ' + esc(def.label) + '</td><td>' + esc(def.dimension) + '</td><td>' + def.weight + '</td><td>' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</td><td>' + esc(frac) + '</td><td>' + chip(scoreTxt, tone) + '</td><td>' + esc(contribTxt) + '</td><td>' + esc(m.status || 'pending') + '</td></tr>';
+    return '<tr><td><b>' + def.id + '</b> ' + esc(def.label) + '</td><td>' + esc(DIM_LABELS[def.dimension] || def.dimension) + '</td><td>' + def.weight + '</td><td>' + (m.effectiveWeight != null ? m.effectiveWeight : def.weight) + '</td><td>' + esc(frac) + '</td><td>' + chip(scoreTxt, tone) + '</td><td>' + esc(contribTxt) + '</td><td>' + esc(m.status || 'pending') + '</td></tr>';
   }).join('');
 
   const qdRows = v.deliveries.map(function(d) {
@@ -1808,12 +1973,13 @@ function renderRubric(v) {
 
   const costRows = v.deliveries.map(function(d) {
     const exc = d.inCommonSample ? '纳入共同样本' : ('排除：' + (d.exclusionReasons || []).join(', '));
-    const m09Note = d.m09 && d.m09.exception ? (' (' + d.m09.exception + ')') : '';
+    const m09Status = (d.m09 && d.m09.status) || '—';
+    const m09Note = d.m09 && d.m09.exception && d.m09.exception !== m09Status ? (' (' + d.m09.exception + ')') : '';
     return '<tr><td>' + btn('<b>' + esc(d.key) + '</b>', 'deliveryDetail', d.key) + '</td>' +
       '<td>' + (d.m06 && d.m06.status === 'scored' ? (fmtCompact(d.m06.initialTokens) + '/' + fmtCompact(d.m06.totalTokens)) : '待核') + '</td>' +
-      '<td>' + (d.m07 && d.m07.status === 'scored' ? (fmtDurExact(d.m07.initialMs) + '/' + fmtDurExact(d.m07.totalMs)) : '待核') + '</td>' +
+      '<td>' + (d.m07 && d.m07.status === 'scored' ? (fmtDurFloor(d.m07.initialMs) + '/' + fmtDurFloor(d.m07.totalMs)) : '待核') + '</td>' +
       '<td>' + esc((d.m08 && d.m08.status) || '—') + '</td>' +
-      '<td>' + esc(((d.m09 && d.m09.status) || '—') + m09Note) + '</td>' +
+      '<td>' + esc(m09Status + m09Note) + '</td>' +
       '<td>' + (d.m10 && d.m10.status === 'scored' ? ((d.m10.countedRounds || []).length + ' 轮') : '待核') + '</td>' +
       '<td class="wraptext">' + esc(exc) + '</td></tr>';
   }).join('');
@@ -1827,13 +1993,13 @@ function renderRubric(v) {
       '<span><small>GitHub 增强</small><b>' + esc(v.coverage && v.coverage.ghAvailable ? (v.coverage.ghTruncated ? '可用（触帽）' : '可用') : '未用/不可用') + '</b></span>' +
       '<span><small>证据置信度</small><b>' + esc((v.confidence && v.confidence.level) || '—') + ' (' + esc(v.confidence && v.confidence.score != null ? v.confidence.score : '—') + ')</b></span>' +
     '</div>' +
-    (blinds.length ? '<div><small>数据盲区（Blind Spots）：</small><div class="badge-row" style="margin-top:6px">' + blinds.map(function(b) { return chip(b, 'mid'); }).join('') + '</div></div>' : '<p class="tip">无登记数据盲区。</p>') +
+    (blinds.length ? '<div><small>数据盲区（Blind Spots）：</small><div class="badge-row" style="margin-top:6px">' + blinds.map(function(b) { return '<span class="chip mid" title="' + esc(b) + '">' + esc(fmtBlindSpot(b)) + '</span>'; }).join('') + '</div></div>' : '<p class="tip">无登记数据盲区。</p>') +
   '</div>';
 
   return panel('规则版本、告警策略与盲区', metaHtml) +
-    panel('五维十项明细（M01–M10）', '<div class="scroll"><table><thead><tr><th>指标</th><th>维度</th><th>原权重</th><th>实际权重</th><th>分子 / 分母</th><th>得分</th><th>贡献</th><th>状态</th></tr></thead><tbody>' + metricRows + '</tbody></table></div>') +
-    panel('质量与交付矩阵（三树核对）', qdRows ? '<div class="scroll"><table><thead><tr><th>交付</th><th>M01</th><th>M02</th><th>M03</th><th>独审候选树</th><th>门禁 PASS 树</th><th>合入树</th></tr></thead><tbody>' + qdRows + '</tbody></table></div>' : emptyBox('无合入交付记录。')) +
-    panel('成本、编排与介入矩阵（全量逐笔核对）', costRows ? '<div class="scroll"><table><thead><tr><th>交付</th><th>M06 首版/直接</th><th>M07 首版/直接</th><th>M08</th><th>M09</th><th>M10</th><th>样本状态/原因</th></tr></thead><tbody>' + costRows + '</tbody></table></div>' : emptyBox('无合入交付记录。'));
+    panel('五维十项明细（M01–M10）', scrollTable('<table><thead><tr><th>指标</th><th>维度</th><th>原权重</th><th>实际权重</th><th>分子 / 分母</th><th>得分</th><th>贡献</th><th>状态</th></tr></thead><tbody>' + metricRows + '</tbody></table>')) +
+    panel('质量与交付矩阵（三树核对）', qdRows ? scrollTable('<table><thead><tr><th>交付</th><th>M01</th><th>M02</th><th>M03</th><th>独审候选树</th><th>门禁 PASS 树</th><th>合入树</th></tr></thead><tbody>' + qdRows + '</tbody></table>') : emptyBox('无合入交付记录。')) +
+    panel('成本、编排与介入矩阵（全量逐笔核对）', costRows ? scrollTable('<table><thead><tr><th>交付</th><th>M06 首版/直接</th><th>M07 首版/直接</th><th>M08</th><th>M09</th><th>M10</th><th>样本状态/原因</th></tr></thead><tbody>' + costRows + '</tbody></table>') : emptyBox('无合入交付记录。'));
 }
 
 function openModal(title, bodyHtml, footHtml) {
@@ -2091,8 +2257,8 @@ function updateDraftPreview() {
   if (cnt) cnt.textContent = '已选 ' + state.draft.ids.length + ' / ' + state.draftOptions.length;
   const pEl = $('draftPreview');
   if (pEl) {
-    pEl.innerHTML = '<b>' + tok.requestCount + ' 请求 · ' + pv.sessions.length + ' 会话 · ' + (pv.isSessionScope ? pv.linkedDeliveries.length : pv.totalMerged) + ' 交付</b>' +
-      '<small style="display:block">' + fmtCompact(tok.addedTokens) + ' 新增 token · ' + (ph ? fmtDur(ph.totalMs) : '—') + ' 估算工时 · ' + esc(fmtUsd(tok.estimatedCostUsd)) + '</small>';
+    pEl.innerHTML = '<b>' + tok.requestCount + ' 请求 · ' + activeSessionCount(pv) + ' 会话 · ' + (pv.isSessionScope ? pv.linkedDeliveries.length : pv.totalMerged) + ' 交付</b>' +
+      '<small style="display:block">' + fmtCompact(tok.addedTokens) + ' 新增 token · ' + (ph ? fmtDurFloor(ph.totalMs) : '—') + ' 估算工时 · ' + esc(fmtUsd(tok.estimatedCostUsd)) + '</small>';
   }
   const applyBtn = $('draftApplyBtn');
   if (applyBtn) applyBtn.disabled = state.draft.ids.length === 0;

@@ -1084,3 +1084,34 @@ test('P10: 60/120/300s sensitivity changes ONLY M07; added tokens exclude cacheR
   assert.equal(unpricedEv.resourceSummary.tokens.estimatedCostUsd, null)
   assert.equal(unpricedEv.resourceSummary.tokens.costStatus, 'unknown')
 })
+
+test('pre-review P1 #2: computeConfidence deducts for missing request granularity, attribution conflicts, and truncated requests', () => {
+  const full = computeConfidence({
+    orcaSourceStatus: 'available',
+    hasRequestLevel: true,
+    requestGranularity: 'request',
+    hasJskEvents: true,
+    ghAvailable: true,
+    attributionConflicts: 0,
+    requestsTruncated: false
+  })
+  assert.equal(full.score, 100)
+  assert.equal(full.level, 'High')
+
+  const degraded = computeConfidence({
+    orcaSourceStatus: 'available',
+    hasRequestLevel: false,
+    requestGranularity: 'session_summary',
+    hasJskEvents: true,
+    ghAvailable: true,
+    attributionConflicts: 7,
+    requestsTruncated: true,
+    requestsSampled: 200,
+    requestsTotal: 500
+  })
+  assert.ok(degraded.score < 80, `expected degraded confidence < 80, got ${degraded.score}`)
+  assert.notEqual(degraded.level, 'High')
+  assert.ok(degraded.blindSpots.includes('request_level_granularity_missing'))
+  assert.ok(degraded.blindSpots.includes('attribution_conflicts:7'))
+  assert.ok(degraded.blindSpots.includes('requests_sampled_capped:200/500'))
+})

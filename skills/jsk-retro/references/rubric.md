@@ -27,6 +27,11 @@
 - **M09 唯一区间例外**：已核最后一批修订仅待补独立复验回执（`pending_receipt`）时保留该 PR，输出上下界区间，差值为 `7.5 × 待补笔数 / 共同样本数`，两端均从未舍入值计算后留 1 位。
 - **成功裁决**：`APPROVE` / `APPROVE_WITH_NOTES` 视为获准；`REQUEST_CHANGES` / `INCOMPLETE` 视为未获准；无回执待核。
 
+### M10 Owner 介入 `kind` 口径
+
+- **计入追加介入轮次（按 `messageId` 跨 PR 去重）**：`additional_authorization` / `extra_auth`（追加授权，两键同义）、`special_reverify`（专项复验许可）、`scope_redecide`（范围重决）、`course_correct`（主动纠偏）、`manual_reattach`（人工重接），以及未显式标 `countsAsIntervention: false` 且不在排除集内的裁决消息。
+- **排除不计入 M10**：`routine_merge`（例行合并许可，仅作等待）、`initial_brief`（首发委托）、`machine_receipt`（机器回执）、`template_forward`（模板转发）、`status_query`（普通进度查询）。
+
 ## 2. 三层计量边界与代理工时估算
 
 | 读数 | 边界与用途 |
