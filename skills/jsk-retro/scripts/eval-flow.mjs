@@ -42,6 +42,7 @@ import {
   resolveReworkLoopCounts,
   scoreDeliveries,
   splitTimelinePhases,
+  v2DetectSubstantiveRevision,
   V2_DIMENSIONS,
   V2_METRICS
 } from './score-engine.mjs'
@@ -147,7 +148,96 @@ function isPidAlive(pid) {
   }
 }
 
-function withFileLockSync(lockPath, fn, { timeoutMs = 15_000, staleMs = 30_000 } = {}) {
+function parsePosIntEnv(name) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
+function readLockMetadata(lockPath) {
+  const st = statSync(lockPath)
+  const raw = readFileSync(lockPath, 'utf8')
+  let parsed = null
+  let validJson = false
+  try {
+    const obj = JSON.parse(raw)
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      parsed = obj
+      validJson = true
+    }
+  } catch {}
+  const pid = validJson && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null
+  const refTs = validJson && Number.isFinite(parsed.ts) ? parsed.ts : st.mtimeMs
+  const ageMs = Date.now() - refTs
+  const alive = pid !== null ? isPidAlive(pid) : null
+  return { parsed, pid, alive, ageMs }
+}
+
+function isLockReclaimable(meta, corruptGraceMs) {
+  if (!meta) return false
+  // A live PID holding the lock must NEVER be reclaimed solely due to ageMs.
+  if (meta.pid !== null) return !meta.alive
+  return meta.ageMs > corruptGraceMs
+}
+
+function tryReclaimInvalidLock(resolvedLock, corruptGraceMs) {
+  const guardPath = `${resolvedLock}.reclaim`
+  const guardToken = randomBytes(12).toString('hex')
+  let guardFd = null
+  try {
+    guardFd = openSync(guardPath, 'wx', 0o600)
+    writeSync(guardFd, JSON.stringify({ pid: process.pid, token: guardToken, ts: Date.now() }), null, 'utf8')
+    closeSync(guardFd)
+    guardFd = null
+  } catch (err) {
+    if (guardFd !== null) {
+      try { closeSync(guardFd) } catch {}
+    }
+    if (err?.code !== 'EEXIST') throw err
+    try {
+      const gMeta = readLockMetadata(guardPath)
+      if (isLockReclaimable(gMeta, corruptGraceMs)) {
+        const gTomb = `${guardPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`
+        try {
+          renameSync(guardPath, gTomb)
+          try { unlinkSync(gTomb) } catch {}
+        } catch (renErr) {
+          if (renErr?.code !== 'ENOENT') throw renErr
+        }
+      }
+    } catch (gErr) {
+      if (gErr?.code !== 'ENOENT') throw gErr
+    }
+    return false
+  }
+  try {
+    let curMeta
+    try {
+      curMeta = readLockMetadata(resolvedLock)
+    } catch (err) {
+      if (err?.code === 'ENOENT') return true
+      throw err
+    }
+    if (!isLockReclaimable(curMeta, corruptGraceMs)) return false
+    const tombstone = `${resolvedLock}.tombstone.${process.pid}.${randomBytes(6).toString('hex')}`
+    try {
+      renameSync(resolvedLock, tombstone)
+    } catch (renErr) {
+      if (renErr?.code === 'ENOENT') return true
+      throw renErr
+    }
+    try { unlinkSync(tombstone) } catch {}
+    return true
+  } finally {
+    try {
+      const cur = JSON.parse(readFileSync(guardPath, 'utf8'))
+      if (cur?.token === guardToken) unlinkSync(guardPath)
+    } catch {}
+  }
+}
+
+export function withFileLockSync(lockPath, fn, { timeoutMs = 15_000, corruptGraceMs = 5_000 } = {}) {
   const resolvedLock = resolve(lockPath)
   mkdirSync(dirname(resolvedLock), { recursive: true })
   const token = randomBytes(12).toString('hex')
@@ -165,22 +255,15 @@ function withFileLockSync(lockPath, fn, { timeoutMs = 15_000, staleMs = 30_000 }
         try { closeSync(fd) } catch {}
       }
       if (err?.code !== 'EEXIST') throw err
-      // Reclaim stale lock (dead PID or older than staleMs).
       try {
-        const st = statSync(resolvedLock)
-        let parsed = null
-        try {
-          parsed = JSON.parse(readFileSync(resolvedLock, 'utf8'))
-        } catch {}
-        const refTs = Number.isFinite(parsed?.ts) ? parsed.ts : st.mtimeMs
-        const ageMs = Date.now() - refTs
-        const deadPid = Number.isInteger(parsed?.pid) && !isPidAlive(parsed.pid)
-        if (deadPid || ageMs > staleMs) {
-          try { unlinkSync(resolvedLock) } catch {}
+        const meta = readLockMetadata(resolvedLock)
+        if (isLockReclaimable(meta, corruptGraceMs)) {
+          tryReclaimInvalidLock(resolvedLock, corruptGraceMs)
           continue
         }
       } catch (statErr) {
         if (statErr?.code === 'ENOENT') continue
+        throw statErr
       }
       sleepSyncMs(5 + Math.floor(Math.random() * 25))
       continue
@@ -884,20 +967,22 @@ function classifyMergeGateRecord(ev, fallbackRepo = null) {
   const reasonText = `${ev.reason || ''} ${ev.errorKind || ''} ${ev.detail || ''} ${ev.summary || ''}`
 
   let classification = 'unknown'
-  if (ev.wrongDir === true || ev.errorKind === 'wrong_dir' || /wrong[_ ]dir|错误目录/i.test(reasonText)) {
+  if (ev.wrongDir === true || ev.errorKind === 'wrong_dir' || outcome === 'wrong_dir' || result === 'wrong_dir' || /wrong[_ ]dir|错误目录/i.test(reasonText)) {
     classification = 'wrong_dir'
-  } else if (ev.sameTreeRerun === true || ev.rerunKind === 'same_tree') {
+  } else if (ev.sameTreeRerun === true || ev.rerunKind === 'same_tree' || outcome === 'same_tree_rerun' || result === 'same_tree_rerun') {
     classification = 'same_tree_rerun'
-  } else if (outcome === 'drift' || ev.drift === true || ev.reason === 'stale_base' || /stale[_ ]base|基线漂移/i.test(reasonText)) {
+  } else if (outcome === 'drift' || result === 'drift' || outcome === 'stale_base' || result === 'stale_base' || ev.drift === true || ev.reason === 'stale_base' || /stale[_ ]base|基线漂移/i.test(reasonText)) {
     classification = 'stale_base'
   } else if (outcome === 'timeout' || result === 'timeout') {
     classification = 'timeout'
-  } else if (outcome === 'pending' || result === 'pending' || ev.waiting === true || ev.pending === true || ev.hardFail === false) {
-    classification = 'waiting'
   } else if (outcome === 'pass' || result === 'pass') {
     classification = 'pass'
-  } else if (ev.hardFail === true || ['blocked', 'fail', 'checks_failed', 'conflict'].includes(outcome) || result === 'fail') {
+  } else if (ev.hardFail === true || outcome === 'fail' || result === 'fail') {
     classification = 'blocked'
+  } else if (['blocked', 'checks_failed', 'conflict'].includes(outcome) || ['blocked', 'checks_failed', 'conflict'].includes(result)) {
+    classification = ev.hardFail === false ? 'waiting' : 'blocked'
+  } else if (['waiting', 'pending', 'in_progress'].includes(outcome) || ['waiting', 'pending', 'in_progress'].includes(result) || ev.waiting === true || ev.pending === true || ev.hardFail === false) {
+    classification = 'waiting'
   }
 
   const repo = (typeof ev.repo === 'string' && ev.repo.trim()) ? ev.repo.trim() : fallbackRepo
@@ -1326,15 +1411,41 @@ function fetchGhPrSummaryMulti(repoRoots, opts = {}) {
   }
 }
 
-const BUNDLE_ARRAY_KEYS = new Set(['requests', 'deliveries', 'events', 'majorEvents'])
-const BUNDLE_OBJECT_KEYS = new Set(['runRetros', 'catalog', 'scopeRetro', 'annotations', 'versionEvidence'])
-const BUNDLE_FLEX_OBJECT_KEYS = new Set(['runs', 'sessions'])
+const BUNDLE_META_OBJECT_KEYS = new Set(['catalog', 'scopeRetro', 'annotations', 'versionEvidence', 'skillsLock'])
 
-function isValidBundleContainer(key, val) {
-  if (BUNDLE_ARRAY_KEYS.has(key)) return Array.isArray(val)
-  if (BUNDLE_OBJECT_KEYS.has(key)) return Boolean(val && typeof val === 'object' && !Array.isArray(val))
-  if (BUNDLE_FLEX_OBJECT_KEYS.has(key)) return Boolean(val && typeof val === 'object')
-  return false
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v))
+}
+
+function validateAndNormalizeBundleEntry(key, val) {
+  if (val === null || val === undefined) return { kind: 'absent', value: null, error: null }
+  if (key === 'requests' || key === 'deliveries' || key === 'events' || key === 'majorEvents') {
+    return Array.isArray(val)
+      ? { kind: 'work', value: val, error: null }
+      : { kind: 'invalid', value: null, error: `bundle_invalid_shape:${key}` }
+  }
+  if (key === 'runs') {
+    if (Array.isArray(val)) return { kind: 'work', value: { runs: val }, error: null }
+    if (isPlainObject(val) && Array.isArray(val.runs)) return { kind: 'work', value: val, error: null }
+    return { kind: 'invalid', value: null, error: 'bundle_invalid_shape:runs.runs' }
+  }
+  if (key === 'sessions') {
+    if (Array.isArray(val)) return { kind: 'work', value: { items: val }, error: null }
+    if (isPlainObject(val) && Array.isArray(val.items)) return { kind: 'work', value: val, error: null }
+    return { kind: 'invalid', value: null, error: 'bundle_invalid_shape:sessions.items' }
+  }
+  if (key === 'runRetros') {
+    if (isPlainObject(val) && Object.values(val).every(isPlainObject)) {
+      return { kind: 'work', value: val, error: null }
+    }
+    return { kind: 'invalid', value: null, error: 'bundle_invalid_shape:runRetros' }
+  }
+  if (BUNDLE_META_OBJECT_KEYS.has(key)) {
+    return isPlainObject(val)
+      ? { kind: 'meta', value: val, error: null }
+      : { kind: 'invalid', value: null, error: `bundle_invalid_shape:${key}` }
+  }
+  return { kind: 'ignored', value: val, error: null }
 }
 
 function readJsonStrict(file) {
@@ -1359,14 +1470,29 @@ function loadBundle(bundlePath) {
     if (Array.isArray(data)) {
       throw new Error(`all_required_sources_failed: bundle JSON 须为对象 (${full})`)
     }
-    const validKeys = Object.keys(data).filter(k => isValidBundleContainer(k, data[k]))
-    if (validKeys.length === 0) {
-      throw new Error(`all_required_sources_failed: bundle JSON 不包含任何有效数据源 (${full})`)
+    const normalized = { ...data }
+    const bundleErrors = []
+    let validWorkDataSources = 0
+    for (const [key, rawVal] of Object.entries(data)) {
+      const check = validateAndNormalizeBundleEntry(key, rawVal)
+      if (check.kind === 'work') {
+        validWorkDataSources++
+        normalized[key] = check.value
+      } else if (check.kind === 'invalid') {
+        bundleErrors.push(check.error)
+        normalized[key] = key === 'runRetros' ? {} : null
+      }
     }
-    return data
+    if (validWorkDataSources === 0) {
+      throw new Error(`all_required_sources_failed: bundle JSON 不包含任何有效工作数据源 (${full})${bundleErrors.length ? ` [${bundleErrors.join('; ')}]` : ''}`)
+    }
+    if (bundleErrors.length) {
+      Object.defineProperty(normalized, '_sourceErrors', { value: bundleErrors, enumerable: false })
+    }
+    return normalized
   }
 
-  let validSourceCount = 0
+  let validWorkDataSources = 0
   const bundleErrors = []
   const runRetros = {}
   const runsDir = join(full, 'run-retros')
@@ -1376,11 +1502,11 @@ function loadBundle(bundlePath) {
       const fPath = join(runsDir, f)
       try {
         const parsed = readJsonStrict(fPath)
-        if (!Array.isArray(parsed)) {
+        if (isPlainObject(parsed)) {
           runRetros[parsed.subject?.id || f.replace(/\.json$/, '')] = parsed
-          validSourceCount++
+          validWorkDataSources++
         } else {
-          bundleErrors.push(`bundle_invalid:run-retros/${f}`)
+          bundleErrors.push(`bundle_invalid_shape:run-retros/${f}`)
         }
       } catch {
         bundleErrors.push(`bundle_corrupt:run-retros/${f}`)
@@ -1392,11 +1518,18 @@ function loadBundle(bundlePath) {
     if (!existsSync(fPath)) return null
     try {
       const parsed = readJsonStrict(fPath)
-      if (!isValidBundleContainer(key, parsed)) {
-        bundleErrors.push(`bundle_invalid:${filename}`)
+      const check = validateAndNormalizeBundleEntry(key, parsed)
+      if (check.kind === 'work') {
+        validWorkDataSources++
+        return check.value
+      }
+      if (check.kind === 'meta') {
+        return check.value
+      }
+      if (check.kind === 'invalid') {
+        bundleErrors.push(check.error)
         return null
       }
-      validSourceCount++
       return parsed
     } catch {
       bundleErrors.push(`bundle_corrupt:${filename}`)
@@ -1414,8 +1547,8 @@ function loadBundle(bundlePath) {
     annotations: readDirEntry('annotations', 'annotations.json'),
     runRetros
   }
-  if (validSourceCount === 0) {
-    throw new Error(`all_required_sources_failed: bundle 目录无任何有效数据源 (${full})${bundleErrors.length ? ` [${bundleErrors.join('; ')}]` : ''}`)
+  if (validWorkDataSources === 0) {
+    throw new Error(`all_required_sources_failed: bundle 目录无任何有效工作数据源 (${full})${bundleErrors.length ? ` [${bundleErrors.join('; ')}]` : ''}`)
   }
   if (bundleErrors.length) {
     Object.defineProperty(loaded, '_sourceErrors', { value: bundleErrors, enumerable: false })
@@ -1887,6 +2020,8 @@ function buildDiagnosticRunUnit(report, runMeta, localEvidence, skillsLock, { wo
     kind: 'run',
     cohort: 'run',
     source: runMeta?.source || (String(sub.id || '').startsWith('session:') ? 'session' : 'orca'),
+    startedAt: sub.startedAt ?? runMeta?.startedAt ?? null,
+    endedAt: sub.endedAt ?? runMeta?.endedAt ?? null,
     isTrivial: false,
     isReadOnly,
     workspacePaths: wsPaths,
@@ -1975,6 +2110,8 @@ function buildDiagnosticSessionUnit(item, localEvidence, skillsLock) {
     kind: 'session',
     cohort: 'session',
     source: 'session',
+    startedAt: item.startedAt ?? null,
+    endedAt: item.endedAt ?? null,
     isTrivial,
     isReadOnly: role === 'reviewer' || role === 'scout',
     workspacePaths: item.cwd ? [item.cwd] : [],
@@ -2133,15 +2270,79 @@ function pickStrongerSkillSource(a, b) {
   return sb || sa || null
 }
 
-function resolveProvenLoadedHash(rec) {
-  if (!rec || typeof rec !== 'object') return null
+function extractSkillEvidencePair(rec) {
+  if (!rec || typeof rec !== 'object') {
+    return { sessionLoadedHash: null, sessionLoadedSource: null, repoLockHash: null, skillsLockPath: null }
+  }
   const src = typeof rec.skillVersionSource === 'string' ? rec.skillVersionSource.trim().toLowerCase() : ''
-  const explicitLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null
-  const skillHash = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null
-  if (src === 'repo_lock') return null
-  if (src === 'runtime_loaded' || src === 'annotation_loaded') return explicitLoaded || skillHash
-  if (explicitLoaded) return explicitLoaded
-  return null
+  const rawLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null
+  const rawSkill = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null
+  let repoLockHash = typeof rec.repoLockHash === 'string' && rec.repoLockHash.trim() ? rec.repoLockHash.trim() : null
+  const skillsLockPath = typeof rec.skillsLockPath === 'string' && rec.skillsLockPath.trim() ? rec.skillsLockPath.trim() : null
+  let sessionLoadedHash = null
+  let sessionLoadedSource = typeof rec.sessionLoadedSource === 'string' && rec.sessionLoadedSource.trim()
+    ? rec.sessionLoadedSource.trim().toLowerCase()
+    : null
+
+  if (src === 'repo_lock') {
+    if (!repoLockHash && rawSkill) repoLockHash = rawSkill
+    if (rawLoaded) {
+      sessionLoadedHash = rawLoaded
+      sessionLoadedSource = sessionLoadedSource || 'runtime_loaded'
+    }
+  } else if (src === 'runtime_loaded' || src === 'annotation_loaded') {
+    const h = rawLoaded || rawSkill
+    if (h) {
+      sessionLoadedHash = h
+      sessionLoadedSource = src
+    }
+  } else if (rawLoaded) {
+    sessionLoadedHash = rawLoaded
+    sessionLoadedSource = sessionLoadedSource || src || 'runtime_loaded'
+  }
+  return { sessionLoadedHash, sessionLoadedSource, repoLockHash, skillsLockPath }
+}
+
+function skillSourceRankOf(src) {
+  const s = typeof src === 'string' ? src.trim().toLowerCase() : ''
+  return SKILL_SOURCE_RANK[s] || 0
+}
+
+function mergeSkillEvidencePairs(a, b) {
+  const rankA = a.sessionLoadedHash ? skillSourceRankOf(a.sessionLoadedSource) : 0
+  const rankB = b.sessionLoadedHash ? skillSourceRankOf(b.sessionLoadedSource) : 0
+  let sessionLoadedHash = a.sessionLoadedHash
+  let sessionLoadedSource = a.sessionLoadedSource
+  if (b.sessionLoadedHash && (!a.sessionLoadedHash || rankB > rankA)) {
+    sessionLoadedHash = b.sessionLoadedHash
+    sessionLoadedSource = b.sessionLoadedSource
+  }
+  return {
+    sessionLoadedHash: sessionLoadedHash || null,
+    sessionLoadedSource: sessionLoadedHash ? (sessionLoadedSource || null) : null,
+    repoLockHash: a.repoLockHash || b.repoLockHash || null,
+    skillsLockPath: a.skillsLockPath || b.skillsLockPath || null
+  }
+}
+
+function classifyEventWindowRelation(tsRaw, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery = false } = {}) {
+  if (!strictWin) {
+    return { include: true, windowRelation: 'in_window', triggersAlert: true, timestampMissing: false }
+  }
+  const tsMs = parseTimestampMs(tsRaw)
+  if (tsMs === null) {
+    if (isLinkedToWindowDelivery) {
+      return { include: true, windowRelation: 'linked_missing_timestamp', triggersAlert: false, timestampMissing: true }
+    }
+    return { include: false, windowRelation: 'missing_timestamp', triggersAlert: false, timestampMissing: true }
+  }
+  if (isInTimeWindow(tsMs, winStartMs, winEndMs)) {
+    return { include: true, windowRelation: 'in_window', triggersAlert: true, timestampMissing: false }
+  }
+  if (winStartMs !== null && winStartMs !== undefined && tsMs < winStartMs && isLinkedToWindowDelivery) {
+    return { include: true, windowRelation: 'pre_window_traced', triggersAlert: false, timestampMissing: false }
+  }
+  return { include: false, windowRelation: 'out_of_window', triggersAlert: false, timestampMissing: false }
 }
 
 function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = null } = {}) {
@@ -2179,15 +2380,11 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
       MAJOR_RISK_KINDS.has(String(ev.kind || '').toLowerCase()) ||
       (mg && ['wrong_dir'].includes(mg.classification))
     )
-    const skillVersionSource = typeof ev.skillVersionSource === 'string' && ev.skillVersionSource.trim()
+    const rawSkillSource = typeof ev.skillVersionSource === 'string' && ev.skillVersionSource.trim()
       ? ev.skillVersionSource.trim().toLowerCase()
       : null
-    const sessionLoadedHash = typeof ev.sessionLoadedHash === 'string' && ev.sessionLoadedHash.trim()
-      ? ev.sessionLoadedHash.trim()
-      : null
-    const skillsLockPath = typeof ev.skillsLockPath === 'string' && ev.skillsLockPath.trim()
-      ? ev.skillsLockPath.trim()
-      : null
+    const se = extractSkillEvidencePair(ev)
+    const skillVersionSource = se.sessionLoadedSource || (se.repoLockHash ? 'repo_lock' : rawSkillSource)
 
     const record = {
       eventId,
@@ -2204,10 +2401,12 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
       prNumber,
       deliveryKey,
       worktree: ev.worktree || null,
-      skillHash: ev.skillHash || null,
-      sessionLoadedHash,
+      skillHash: se.sessionLoadedHash || se.repoLockHash || ev.skillHash || null,
+      sessionLoadedHash: se.sessionLoadedHash,
+      sessionLoadedSource: se.sessionLoadedSource,
+      repoLockHash: se.repoLockHash,
       skillVersionSource,
-      skillsLockPath,
+      skillsLockPath: se.skillsLockPath,
       action: ev.action || null,
       outcome: ev.outcome || mg?.classification || null,
       verdict,
@@ -2223,7 +2422,10 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
     if (!prev) {
       map.set(eventId, record)
     } else {
-      // Annotation enrichment merges onto existing event without duplicating eventId.
+      // Annotation enrichment merges onto existing event without duplicating eventId,
+      // keeping (source, hash) strictly paired and repoLockHash isolated from loaded hash.
+      const mergedPair = mergeSkillEvidencePairs(prev, record)
+      const mergedSkillSource = mergedPair.sessionLoadedSource || (mergedPair.repoLockHash ? 'repo_lock' : pickStrongerSkillSource(prev.skillVersionSource, record.skillVersionSource))
       map.set(eventId, {
         ...prev,
         verdict: record.verdict !== 'pending' ? record.verdict : prev.verdict,
@@ -2232,10 +2434,12 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
         detail: record.detail || prev.detail,
         severity: record.severity === 'P0' ? 'P0' : prev.severity,
         isMajorRisk: prev.isMajorRisk || record.isMajorRisk,
-        skillHash: record.sessionLoadedHash ? (record.skillHash || prev.skillHash) : (prev.skillHash || record.skillHash),
-        sessionLoadedHash: record.sessionLoadedHash || prev.sessionLoadedHash || null,
-        skillVersionSource: pickStrongerSkillSource(prev.skillVersionSource, record.skillVersionSource),
-        skillsLockPath: prev.skillsLockPath || record.skillsLockPath || null,
+        skillHash: mergedPair.sessionLoadedHash || mergedPair.repoLockHash || prev.skillHash || record.skillHash,
+        sessionLoadedHash: mergedPair.sessionLoadedHash,
+        sessionLoadedSource: mergedPair.sessionLoadedSource,
+        repoLockHash: mergedPair.repoLockHash,
+        skillVersionSource: mergedSkillSource,
+        skillsLockPath: mergedPair.skillsLockPath,
         deliveryKey: record.deliveryKey || prev.deliveryKey,
         runId: record.runId || prev.runId,
         sessionId: record.sessionId || prev.sessionId,
@@ -2247,12 +2451,13 @@ function buildSharedAgentKitEvents(rawEvents, { sessionKeyToId, defaultRepo = nu
 }
 
 function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, annotations, targetSessionIds, allSessionIds, agentKitEvents, localEvidence, sessionKeyToId }) {
-  const activeSids = targetSessionIds || allSessionIds || new Set()
+  const hasExplicitFilter = targetSessionIds !== null && targetSessionIds !== undefined
+  const activeSids = hasExplicitFilter ? targetSessionIds : (allSessionIds || new Set())
   const hashMap = new Map()
   const repoLockMap = new Map()
   const addLoadedHash = (hash, sid, source) => {
     if (!hash || typeof hash !== 'string' || !sid) return
-    if (activeSids.size > 0 && !activeSids.has(sid)) return
+    if (hasExplicitFilter && !activeSids.has(sid)) return
     let entry = hashMap.get(hash)
     if (!entry) {
       entry = { hash, sessionIds: new Set(), sources: new Set() }
@@ -2269,22 +2474,22 @@ function buildVersionEvidence({ reportTimeLock, reportTimeLocks = [], bundle, an
   }
 
   for (const ev of agentKitEvents) {
-    const src = typeof ev.skillVersionSource === 'string' ? ev.skillVersionSource.trim().toLowerCase() : ''
-    const proven = resolveProvenLoadedHash(ev)
-    if (proven) {
-      addLoadedHash(proven, ev.sessionId, src || `event:${ev.kind}`)
-    } else if (src === 'repo_lock' && ev.skillHash) {
-      addRepoLockHash(ev.skillHash, ev.skillsLockPath || null, 'repo_lock')
+    const se = extractSkillEvidencePair(ev)
+    if (se.sessionLoadedHash) {
+      addLoadedHash(se.sessionLoadedHash, ev.sessionId, se.sessionLoadedSource || `event:${ev.kind}`)
+    }
+    if (se.repoLockHash) {
+      addRepoLockHash(se.repoLockHash, se.skillsLockPath || null, 'repo_lock')
     }
   }
   for (const [sKey, meta] of localEvidence.metaBySessionKey || []) {
     const sid = sessionKeyToId.get(sKey) || null
-    const src = typeof meta?.skillVersionSource === 'string' ? meta.skillVersionSource.trim().toLowerCase() : ''
-    const proven = resolveProvenLoadedHash(meta)
-    if (proven) {
-      addLoadedHash(proven, sid, src || 'session_meta')
-    } else if (src === 'repo_lock' && meta?.skillHash) {
-      addRepoLockHash(meta.skillHash, meta.skillsLockPath || null, 'repo_lock')
+    const se = extractSkillEvidencePair(meta)
+    if (se.sessionLoadedHash) {
+      addLoadedHash(se.sessionLoadedHash, sid, se.sessionLoadedSource || 'session_meta')
+    }
+    if (se.repoLockHash) {
+      addRepoLockHash(se.repoLockHash, se.skillsLockPath || null, 'repo_lock')
     }
   }
   const absorbMapEntries = (rawMap, defaultSrc) => {
@@ -2454,6 +2659,13 @@ function buildLedgerEntry(ev) {
 export function upsertLedgerV2(ledgerPath, entry, lockOpts = {}) {
   const target = resolve(ledgerPath)
   const lockPath = `${target}.lock`
+  const envTimeout = parsePosIntEnv('JSK_LEDGER_LOCK_TIMEOUT_MS')
+  const envCorruptGrace = parsePosIntEnv('JSK_LEDGER_LOCK_STALE_MS')
+  const effectiveOpts = {
+    ...(envTimeout !== null ? { timeoutMs: envTimeout } : {}),
+    ...(envCorruptGrace !== null ? { corruptGraceMs: envCorruptGrace } : {}),
+    ...lockOpts
+  }
   return withFileLockSync(lockPath, () => {
     const existing = readRawJsonl(target, { strict: true })
     const serialized = JSON.stringify(entry)
@@ -2468,7 +2680,7 @@ export function upsertLedgerV2(ledgerPath, entry, lockOpts = {}) {
     if (!replaced) nextLines.push(serialized)
     writeFileAtomic(target, nextLines.join('\n') + '\n')
     return { path: target, replaced, totalLines: nextLines.length }
-  }, lockOpts)
+  }, effectiveOpts)
 }
 
 function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupeKey, currentScoreLow, windowStartMs = null, windowEndMs = null }) {
@@ -2836,15 +3048,25 @@ export function evaluateFromBundle({
     return rawKey ?? null
   }
 
-  // --- 0b. Build single/subset project scope isolation matcher (R9) ---
+  // --- 0b. Build single/subset project & --worktree scope isolation matchers (R9) ---
   const catalogProjects = Array.isArray(bundle?.catalog?.projects) ? bundle.catalog.projects : []
   const catalogWorkspaces = Array.isArray(bundle?.catalog?.workspaces) ? bundle.catalog.workspaces : []
+  const targetWorktree = target?.worktree ? resolve(String(target.worktree)) : null
+  const worktreeScopeActive = Boolean(targetWorktree && !targetRunId)
+  const worktreeCatalogWs = worktreeScopeActive
+    ? catalogWorkspaces.find(w => w?.path && resolve(w.path) === targetWorktree) || null
+    : null
   const rawTargetProjects = Array.isArray(target?.projects) ? target.projects.filter(Boolean).map(String) : []
   const hasAllProjectFlag = target?.projectScopeAll === true || target?.project === 'all' || rawTargetProjects.includes('all')
   const requestedProjectSpecs = rawTargetProjects.length > 0
     ? rawTargetProjects
     : (target?.project && !/^multi-\d+$/.test(target.project) ? [String(target.project)] : [])
-  const projectScopeActive = Boolean(!hasAllProjectFlag && !targetRunId && !target?.worktree && requestedProjectSpecs.length > 0)
+  const projectScopeActive = Boolean(
+    !hasAllProjectFlag &&
+    !targetRunId &&
+    requestedProjectSpecs.length > 0 &&
+    (!worktreeScopeActive || target?.projectId || worktreeCatalogWs)
+  )
 
   const allowedProjectIds = new Set()
   const otherProjectIds = new Set()
@@ -2959,16 +3181,66 @@ export function evaluateFromBundle({
     return otherCatalogProjectCount === 0
   }
 
-  // Pre-collect ownership hints across raw deliveries/runs/sessions BEFORE filtering (so unlabeled requests inherit project ownership).
+  const pathMatchesTargetWorktree = p => {
+    if (!worktreeScopeActive || !p) return false
+    const rp = resolve(String(p))
+    return rp === targetWorktree || rp.startsWith(targetWorktree + '/')
+  }
+  const classifyWorktreePaths = ({ worktree = null, workspacePaths = null } = {}) => {
+    if (!worktreeScopeActive) return 'allow'
+    const allPaths = [
+      ...(worktree ? [worktree] : []),
+      ...(Array.isArray(workspacePaths) ? workspacePaths : [])
+    ].filter(Boolean)
+    if (!allPaths.length) return 'unknown'
+    return allPaths.some(pathMatchesTargetWorktree) ? 'allow' : 'deny'
+  }
+  let hasOtherWorktrees = false
+  if (worktreeScopeActive) {
+    const checkOtherPath = p => {
+      if (p && !pathMatchesTargetWorktree(p)) hasOtherWorktrees = true
+    }
+    for (const ws of catalogWorkspaces) checkOtherPath(ws?.path)
+    for (const r of Array.isArray(bundle?.runs?.runs) ? bundle.runs.runs : []) {
+      checkOtherPath(r?.worktree)
+      for (const wp of Array.isArray(r?.workspacePaths) ? r.workspacePaths : []) checkOtherPath(wp)
+    }
+    for (const rep of Object.values(bundle?.runRetros || {})) {
+      for (const wp of Array.isArray(rep?.subject?.workspacePaths) ? rep.subject.workspacePaths : []) checkOtherPath(wp)
+    }
+    for (const d of Array.isArray(bundle?.deliveries) ? bundle.deliveries : []) {
+      checkOtherPath(d?.worktree)
+      for (const wp of Array.isArray(d?.worktrees) ? d.worktrees : []) checkOtherPath(wp)
+    }
+    for (const s of Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []) {
+      checkOtherPath(s?.cwd || s?.worktree)
+    }
+    for (const req of Array.isArray(bundle?.requests) ? bundle.requests : []) {
+      checkOtherPath(req?.worktree || req?.cwd)
+    }
+  }
+  const hasCompetingWorktreeScope = worktreeScopeActive && (catalogProjects.length > 1 || hasOtherWorktrees)
+  const acceptWorktreeVerdict = verdict => {
+    if (!worktreeScopeActive) return true
+    if (verdict === 'allow') return true
+    if (verdict === 'deny') return false
+    return !hasCompetingWorktreeScope
+  }
+
+  // Pre-collect ownership hints across raw deliveries/runs/sessions BEFORE filtering (so unlabeled requests inherit project/worktree ownership).
   const rawRunVerdictById = new Map()
   const rawDeliveryVerdictByKey = new Map()
   const rawSessionVerdictsById = new Map()
-  const addRawSessionVerdict = (sid, verdict) => {
-    if (!sid || !verdict || verdict === 'unknown') return
-    let s = rawSessionVerdictsById.get(sid)
-    if (!s) rawSessionVerdictsById.set(sid, s = new Set())
+  const rawWtRunVerdictById = new Map()
+  const rawWtDeliveryVerdictByKey = new Map()
+  const rawWtSessionVerdictsById = new Map()
+  const addVerdictEntry = (map, id, verdict) => {
+    if (!id || !verdict || verdict === 'unknown') return
+    let s = map.get(id)
+    if (!s) map.set(id, s = new Set())
     s.add(verdict)
   }
+  const addRawSessionVerdict = (sid, verdict) => addVerdictEntry(rawSessionVerdictsById, sid, verdict)
   const mergeVerdictSet = set => {
     if (!set || !set.size) return 'unknown'
     if (set.has('allow')) return 'allow'
@@ -2976,22 +3248,38 @@ export function evaluateFromBundle({
     return 'unknown'
   }
 
-  if (projectScopeActive) {
+  if (projectScopeActive || worktreeScopeActive) {
     const rawRunsAll = Array.isArray(bundle?.runs?.runs) ? bundle.runs.runs : []
     for (const r of rawRunsAll) {
       if (!r?.runId) continue
-      const v = classifyProjectSignal({ projectId: r.projectId, repo: r.repo, workspacePaths: r.workspacePaths })
-      rawRunVerdictById.set(r.runId, v)
-      for (const sid of Array.isArray(r.sessionIds) ? r.sessionIds : []) addRawSessionVerdict(sid, v)
+      if (projectScopeActive) {
+        const v = classifyProjectSignal({ projectId: r.projectId, repo: r.repo, workspacePaths: r.workspacePaths })
+        rawRunVerdictById.set(r.runId, v)
+        for (const sid of Array.isArray(r.sessionIds) ? r.sessionIds : []) addRawSessionVerdict(sid, v)
+      }
+      if (worktreeScopeActive) {
+        const wv = classifyWorktreePaths({ worktree: r.worktree, workspacePaths: r.workspacePaths })
+        rawWtRunVerdictById.set(r.runId, wv)
+        for (const sid of Array.isArray(r.sessionIds) ? r.sessionIds : []) addVerdictEntry(rawWtSessionVerdictsById, sid, wv)
+      }
     }
     for (const rep of Object.values(bundle?.runRetros || {})) {
       const rid = rep?.subject?.id
       if (!rid) continue
-      const v = classifyProjectSignal({ projectId: rep.subject?.projectId, repo: rep.subject?.repo, workspacePaths: rep.subject?.workspacePaths })
-      const prev = rawRunVerdictById.get(rid)
-      const eff = v !== 'unknown' ? v : (prev || 'unknown')
-      rawRunVerdictById.set(rid, eff)
-      for (const sid of collectRunSessionIds(rep)) addRawSessionVerdict(sid, eff)
+      if (projectScopeActive) {
+        const v = classifyProjectSignal({ projectId: rep.subject?.projectId, repo: rep.subject?.repo, workspacePaths: rep.subject?.workspacePaths })
+        const prev = rawRunVerdictById.get(rid)
+        const eff = v !== 'unknown' ? v : (prev || 'unknown')
+        rawRunVerdictById.set(rid, eff)
+        for (const sid of collectRunSessionIds(rep)) addRawSessionVerdict(sid, eff)
+      }
+      if (worktreeScopeActive) {
+        const wv = classifyWorktreePaths({ workspacePaths: rep.subject?.workspacePaths })
+        const prev = rawWtRunVerdictById.get(rid)
+        const eff = wv !== 'unknown' ? wv : (prev || 'unknown')
+        rawWtRunVerdictById.set(rid, eff)
+        for (const sid of collectRunSessionIds(rep)) addVerdictEntry(rawWtSessionVerdictsById, sid, eff)
+      }
     }
     const rawDeliverySources = [
       ...(gitDeliveries?.deliveries || []),
@@ -3003,30 +3291,77 @@ export function evaluateFromBundle({
       if (!d || typeof d !== 'object') continue
       const rawKey = deliveryKeyOf(d)
       const cKey = canonDeliveryKey(rawKey, d.repo, d.prNumber ?? d.pr)
-      const v = classifyProjectSignal({ projectId: d.projectId, repo: d.repo, deliveryKey: cKey, worktree: d.worktree, workspacePaths: d.worktrees })
-      rawDeliveryVerdictByKey.set(cKey, v)
-      for (const sid of Array.isArray(d.sessionIds) ? d.sessionIds : []) addRawSessionVerdict(sid, v)
-      for (const rid of Array.isArray(d.runIds) ? d.runIds : []) {
-        if (v !== 'unknown' && (!rawRunVerdictById.has(rid) || rawRunVerdictById.get(rid) === 'unknown')) {
-          rawRunVerdictById.set(rid, v)
+      if (projectScopeActive) {
+        const v = classifyProjectSignal({ projectId: d.projectId, repo: d.repo, deliveryKey: cKey, worktree: d.worktree, workspacePaths: d.worktrees })
+        rawDeliveryVerdictByKey.set(cKey, v)
+        for (const sid of Array.isArray(d.sessionIds) ? d.sessionIds : []) addRawSessionVerdict(sid, v)
+        for (const rid of Array.isArray(d.runIds) ? d.runIds : []) {
+          if (v !== 'unknown' && (!rawRunVerdictById.has(rid) || rawRunVerdictById.get(rid) === 'unknown')) {
+            rawRunVerdictById.set(rid, v)
+          }
+        }
+      }
+      if (worktreeScopeActive) {
+        const wv = classifyWorktreePaths({ worktree: d.worktree, workspacePaths: d.worktrees })
+        const prev = rawWtDeliveryVerdictByKey.get(cKey)
+        const eff = wv !== 'unknown' ? wv : (prev || 'unknown')
+        rawWtDeliveryVerdictByKey.set(cKey, eff)
+        for (const sid of Array.isArray(d.sessionIds) ? d.sessionIds : []) addVerdictEntry(rawWtSessionVerdictsById, sid, eff)
+        for (const rid of Array.isArray(d.runIds) ? d.runIds : []) {
+          if (eff !== 'unknown' && (!rawWtRunVerdictById.has(rid) || rawWtRunVerdictById.get(rid) === 'unknown')) {
+            rawWtRunVerdictById.set(rid, eff)
+          }
         }
       }
     }
     for (const s of Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []) {
       if (!s?.sessionId) continue
-      let v = classifyProjectSignal({ projectId: s.projectId, repo: s.repo, worktree: s.cwd })
-      if (v === 'unknown') {
-        const rids = [s.runId, s.worker?.runId, ...(Array.isArray(s.linkRunIds) ? s.linkRunIds : [])].filter(Boolean)
-        const rSet = new Set(rids.map(rid => rawRunVerdictById.get(rid)).filter(x => x && x !== 'unknown'))
-        v = mergeVerdictSet(rSet)
+      const rids = [s.runId, s.worker?.runId, ...(Array.isArray(s.linkRunIds) ? s.linkRunIds : [])].filter(Boolean)
+      if (projectScopeActive) {
+        let v = classifyProjectSignal({ projectId: s.projectId, repo: s.repo, worktree: s.cwd })
+        if (v === 'unknown') {
+          const rSet = new Set(rids.map(rid => rawRunVerdictById.get(rid)).filter(x => x && x !== 'unknown'))
+          v = mergeVerdictSet(rSet)
+        }
+        addRawSessionVerdict(s.sessionId, v)
       }
-      addRawSessionVerdict(s.sessionId, v)
+      if (worktreeScopeActive) {
+        let wv = classifyWorktreePaths({ worktree: s.cwd || s.worktree })
+        if (wv === 'unknown') {
+          const rSet = new Set(rids.map(rid => rawWtRunVerdictById.get(rid)).filter(x => x && x !== 'unknown'))
+          wv = mergeVerdictSet(rSet)
+        }
+        addVerdictEntry(rawWtSessionVerdictsById, s.sessionId, wv)
+      }
     }
     for (const req of Array.isArray(bundle?.requests) ? bundle.requests : []) {
       if (!req?.sessionId) continue
-      const v = classifyProjectSignal({ projectId: req.projectId, repo: req.repo, deliveryKey: req.deliveryKey ? canonDeliveryKey(req.deliveryKey) : null, worktree: req.worktree || req.cwd })
-      addRawSessionVerdict(req.sessionId, v)
+      if (projectScopeActive) {
+        const v = classifyProjectSignal({ projectId: req.projectId, repo: req.repo, deliveryKey: req.deliveryKey ? canonDeliveryKey(req.deliveryKey) : null, worktree: req.worktree || req.cwd })
+        addRawSessionVerdict(req.sessionId, v)
+      }
+      if (worktreeScopeActive) {
+        const wv = classifyWorktreePaths({ worktree: req.worktree || req.cwd })
+        addVerdictEntry(rawWtSessionVerdictsById, req.sessionId, wv)
+      }
     }
+  }
+
+  const classifyRequestWtVerdict = req => {
+    if (!worktreeScopeActive) return 'allow'
+    const direct = classifyWorktreePaths({ worktree: req?.worktree || req?.cwd })
+    if (direct !== 'unknown') return direct
+    const dKey = req?.deliveryKey ? canonDeliveryKey(req.deliveryKey) : (req?.repo && req?.prNumber ? canonDeliveryKey(null, req.repo, req.prNumber) : null)
+    if (dKey && rawWtDeliveryVerdictByKey.has(dKey) && rawWtDeliveryVerdictByKey.get(dKey) !== 'unknown') {
+      return rawWtDeliveryVerdictByKey.get(dKey)
+    }
+    if (req?.runId && rawWtRunVerdictById.has(req.runId) && rawWtRunVerdictById.get(req.runId) !== 'unknown') {
+      return rawWtRunVerdictById.get(req.runId)
+    }
+    if (req?.sessionId && rawWtSessionVerdictsById.has(req.sessionId)) {
+      return mergeVerdictSet(rawWtSessionVerdictsById.get(req.sessionId))
+    }
+    return 'unknown'
   }
 
   const classifyRequestVerdict = req => {
@@ -3051,7 +3386,10 @@ export function evaluateFromBundle({
   // --- 1. Load & deduplicate requests (A03, P02, P10) ---
   const hasRequestLevel = Array.isArray(bundle?.requests)
   const projectFilteredRequests = hasRequestLevel
-    ? (projectScopeActive ? bundle.requests.filter(r => acceptProjectVerdict(classifyRequestVerdict(r))) : bundle.requests)
+    ? bundle.requests.filter(r =>
+      (!projectScopeActive || acceptProjectVerdict(classifyRequestVerdict(r))) &&
+      (!worktreeScopeActive || acceptWorktreeVerdict(classifyRequestWtVerdict(r)))
+    )
     : []
   const dedupedReqInfo = hasRequestLevel
     ? dedupeRequests(projectFilteredRequests)
@@ -3064,8 +3402,16 @@ export function evaluateFromBundle({
   // --- 2. Load Runs & Sessions (keeping W2 R1/R2 twin & closure safety) ---
   const runRetrosObj = bundle?.runRetros || {}
   const rawRunsList = Array.isArray(bundle?.runs?.runs) ? bundle.runs.runs : []
-  const projectFilteredRunsList = projectScopeActive
-    ? rawRunsList.filter(r => acceptProjectVerdict(rawRunVerdictById.get(r?.runId) || classifyProjectSignal({ projectId: r?.projectId, repo: r?.repo, workspacePaths: r?.workspacePaths })))
+  const projectFilteredRunsList = (projectScopeActive || worktreeScopeActive)
+    ? rawRunsList.filter(r => {
+      if (projectScopeActive && !acceptProjectVerdict(rawRunVerdictById.get(r?.runId) || classifyProjectSignal({ projectId: r?.projectId, repo: r?.repo, workspacePaths: r?.workspacePaths }))) {
+        return false
+      }
+      if (worktreeScopeActive && !acceptWorktreeVerdict(rawWtRunVerdictById.get(r?.runId) || classifyWorktreePaths({ worktree: r?.worktree, workspacePaths: r?.workspacePaths }))) {
+        return false
+      }
+      return true
+    })
     : rawRunsList
   const runsIndex = new Map(projectFilteredRunsList.map(r => [r.runId, r]))
   let droppedInvalidTimestampRuns = 0
@@ -3073,6 +3419,9 @@ export function evaluateFromBundle({
     if (!report?.subject?.id) return false
     if (targetRunId && report.subject.id !== targetRunId) return false
     if (projectScopeActive && !acceptProjectVerdict(rawRunVerdictById.get(report.subject.id) || classifyProjectSignal({ projectId: report.subject?.projectId, repo: report.subject?.repo, workspacePaths: report.subject?.workspacePaths }))) {
+      return false
+    }
+    if (worktreeScopeActive && !acceptWorktreeVerdict(rawWtRunVerdictById.get(report.subject.id) || classifyWorktreePaths({ workspacePaths: report.subject?.workspacePaths }))) {
       return false
     }
     if (!strictWin) return true
@@ -3089,13 +3438,20 @@ export function evaluateFromBundle({
   })
 
   const rawSessItemsAll = Array.isArray(bundle?.sessions?.items) ? bundle.sessions.items : []
-  const rawSessItems = projectScopeActive
+  const rawSessItems = (projectScopeActive || worktreeScopeActive)
     ? rawSessItemsAll.filter(item => {
       if (!item?.sessionId) return false
-      const direct = classifyProjectSignal({ projectId: item.projectId, repo: item.repo, worktree: item.cwd })
-      if (direct !== 'unknown') return acceptProjectVerdict(direct)
-      const sv = mergeVerdictSet(rawSessionVerdictsById.get(item.sessionId))
-      return acceptProjectVerdict(sv)
+      if (projectScopeActive) {
+        const direct = classifyProjectSignal({ projectId: item.projectId, repo: item.repo, worktree: item.cwd })
+        const pv = direct !== 'unknown' ? direct : mergeVerdictSet(rawSessionVerdictsById.get(item.sessionId))
+        if (!acceptProjectVerdict(pv)) return false
+      }
+      if (worktreeScopeActive) {
+        const wtDirect = classifyWorktreePaths({ worktree: item.cwd || item.worktree })
+        const wv = wtDirect !== 'unknown' ? wtDirect : mergeVerdictSet(rawWtSessionVerdictsById.get(item.sessionId))
+        if (!acceptWorktreeVerdict(wv)) return false
+      }
+      return true
     })
     : rawSessItemsAll
   let droppedInvalidTimestampSessions = 0
@@ -3409,21 +3765,26 @@ export function evaluateFromBundle({
     ...(Array.isArray(bundle?.events) ? bundle.events : []),
     ...(mergedAnnotations.events || [])
   ]
-  const rawCombinedEvents = projectScopeActive
+  const rawCombinedEvents = (projectScopeActive || worktreeScopeActive)
     ? rawCombinedEventsAll.filter(ev => {
       if (!ev || typeof ev !== 'object') return false
       const dKey = ev.deliveryKey ? canonDeliveryKey(ev.deliveryKey) : (ev.repo && (ev.prNumber ?? ev.pr) ? canonDeliveryKey(null, ev.repo, ev.prNumber ?? ev.pr) : null)
-      const direct = classifyProjectSignal({ projectId: ev.projectId, repo: ev.repo, deliveryKey: dKey, worktree: ev.worktree })
-      if (direct !== 'unknown') return acceptProjectVerdict(direct)
-      if (ev.runId && rawRunVerdictById.has(ev.runId)) {
-        const rv = rawRunVerdictById.get(ev.runId)
-        if (rv !== 'unknown') return acceptProjectVerdict(rv)
-      }
       const evSid = ev.sessionId || (ev.sessionKey ? sessionKeyToId.get(ev.sessionKey) : null) || null
-      if (evSid && rawSessionVerdictsById.has(evSid)) {
-        return acceptProjectVerdict(mergeVerdictSet(rawSessionVerdictsById.get(evSid)))
+      if (projectScopeActive) {
+        const direct = classifyProjectSignal({ projectId: ev.projectId, repo: ev.repo, deliveryKey: dKey, worktree: ev.worktree })
+        let pv = direct
+        if (pv === 'unknown' && ev.runId && rawRunVerdictById.has(ev.runId)) pv = rawRunVerdictById.get(ev.runId)
+        if (pv === 'unknown' && evSid && rawSessionVerdictsById.has(evSid)) pv = mergeVerdictSet(rawSessionVerdictsById.get(evSid))
+        if (!acceptProjectVerdict(pv)) return false
       }
-      return acceptProjectVerdict('unknown')
+      if (worktreeScopeActive) {
+        let wv = classifyWorktreePaths({ worktree: ev.worktree })
+        if (wv === 'unknown' && dKey && rawWtDeliveryVerdictByKey.has(dKey)) wv = rawWtDeliveryVerdictByKey.get(dKey)
+        if (wv === 'unknown' && ev.runId && rawWtRunVerdictById.has(ev.runId)) wv = rawWtRunVerdictById.get(ev.runId)
+        if (wv === 'unknown' && evSid && rawWtSessionVerdictsById.has(evSid)) wv = mergeVerdictSet(rawWtSessionVerdictsById.get(evSid))
+        if (!acceptWorktreeVerdict(wv)) return false
+      }
+      return true
     })
     : rawCombinedEventsAll
   const defaultEventRepo = (!Array.isArray(target?.projects) || target.projects.length <= 1) && target?.project && target.project !== 'all'
@@ -3452,6 +3813,15 @@ export function evaluateFromBundle({
     if (projectScopeActive) {
       const dv = classifyProjectSignal({ projectId: raw.projectId, repo, deliveryKey: key, worktree: raw.worktree, workspacePaths: raw.worktrees })
       if (!acceptProjectVerdict(dv)) return
+    }
+    if (worktreeScopeActive) {
+      let wv = classifyWorktreePaths({ worktree: raw.worktree, workspacePaths: raw.worktrees })
+      if (wv === 'unknown' && rawWtDeliveryVerdictByKey.has(key)) wv = rawWtDeliveryVerdictByKey.get(key)
+      if (wv === 'unknown' && Array.isArray(raw.sessionIds)) {
+        const sSet = new Set(raw.sessionIds.map(sid => mergeVerdictSet(rawWtSessionVerdictsById.get(sid))).filter(v => v !== 'unknown'))
+        wv = mergeVerdictSet(sSet)
+      }
+      if (!acceptWorktreeVerdict(wv)) return
     }
     const incomingSha = normSha40(raw.mergeCommitSha) || raw.mergeCommitSha || null
     const incomingSha40 = normSha40(raw.mergeCommitSha)
@@ -3604,33 +3974,59 @@ export function evaluateFromBundle({
     allDeliveries.push(d)
   }
 
-  // --- 5b. Filter shared agentKitEvents against unified [winStartMs, winEndMs) window (R8) ---
+  // --- 5b. Filter shared agentKitEvents & delivery chain issues against unified [winStartMs, winEndMs) window (R8) ---
   // Pre-window events traceable to an in-window delivery remain as evidence without triggering new alerts.
-  // Out-of-window unlinked events (e.g. 2024 P0 incidents) and future events are excluded.
+  // Out-of-window unlinked events (e.g. 2024 P0 incidents), right-edge, and future events are excluded.
   // Missing-timestamp events are recorded as blind spots and NEVER trigger fake alerts.
   const inWindowDeliveryKeys = new Set(allDeliveries.map(d => d.key))
   let missingTimestampEventCount = 0
+  const eventWindowById = new Map()
   const agentKitEvents = []
   for (const ev of rawAgentKitEvents) {
-    if (!strictWin) {
-      agentKitEvents.push({ ...ev, windowRelation: 'in_window', triggersAlert: true })
-      continue
-    }
     const isLinkedToWindowDelivery = Boolean(ev.deliveryKey && inWindowDeliveryKeys.has(ev.deliveryKey))
-    if (ev.tsMs === null) {
-      missingTimestampEventCount++
-      if (isLinkedToWindowDelivery) {
-        agentKitEvents.push({ ...ev, windowRelation: 'linked_missing_timestamp', timestampMissing: true, triggersAlert: false })
+    const rel = classifyEventWindowRelation(ev.tsMs, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery })
+    if (ev.eventId) {
+      const prevRel = eventWindowById.get(ev.eventId)
+      if (!prevRel || (prevRel.triggersAlert && !rel.triggersAlert)) {
+        eventWindowById.set(ev.eventId, rel)
       }
-      continue
     }
-    if (isInTimeWindow(ev.tsMs, winStartMs, winEndMs)) {
-      agentKitEvents.push({ ...ev, windowRelation: 'in_window', triggersAlert: true })
-      continue
+    if (rel.timestampMissing) missingTimestampEventCount++
+    if (!rel.include) continue
+    agentKitEvents.push({
+      ...ev,
+      windowRelation: rel.windowRelation,
+      ...(rel.timestampMissing ? { timestampMissing: true } : {}),
+      triggersAlert: rel.triggersAlert
+    })
+  }
+  for (const d of allDeliveries) {
+    if (!d.chain || !Array.isArray(d.chain.issues) || !d.chain.issues.length) continue
+    const normalizedIssues = []
+    for (const issue of d.chain.issues) {
+      if (!issue || typeof issue !== 'object') continue
+      const matchedEvRel = issue.eventId && eventWindowById.has(issue.eventId) ? eventWindowById.get(issue.eventId) : null
+      const hasOwnTs = issue.ts !== undefined && issue.ts !== null || issue.timestampMs !== undefined && issue.timestampMs !== null || issue.timestamp !== undefined && issue.timestamp !== null
+      let rel
+      if (!hasOwnTs && matchedEvRel) {
+        rel = matchedEvRel
+      } else {
+        const issueTsRaw = issue.ts ?? issue.timestampMs ?? issue.timestamp ?? d.mergedAt ?? null
+        rel = classifyEventWindowRelation(issueTsRaw, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery: true })
+        if (matchedEvRel && !matchedEvRel.triggersAlert && rel.triggersAlert) {
+          rel = matchedEvRel
+        }
+        if (rel.timestampMissing) missingTimestampEventCount++
+      }
+      if (!rel.include) continue
+      normalizedIssues.push({
+        ...issue,
+        windowRelation: rel.windowRelation,
+        ...(rel.timestampMissing ? { timestampMissing: true } : {}),
+        triggersAlert: rel.triggersAlert
+      })
     }
-    if (winStartMs !== null && ev.tsMs < winStartMs && isLinkedToWindowDelivery) {
-      agentKitEvents.push({ ...ev, windowRelation: 'pre_window_traced', triggersAlert: false })
-    }
+    d.chain = { ...d.chain, issues: normalizedIssues }
   }
   const mergeGateRecords = agentKitEvents.filter(e => e.kind === 'merge_gate' && e.mergeGate).map(e => ({
     ...e.mergeGate,
@@ -3696,17 +4092,7 @@ export function evaluateFromBundle({
 
   for (const d of allDeliveries) {
     const assigned = requestsByDeliveryAndPhase.get(d.key)
-    const deltaKind = typeof d.review?.postReviewDelta?.kind === 'string'
-      ? d.review.postReviewDelta.kind.trim().toLowerCase()
-      : null
-    const hasRevisionSignal = Boolean(
-      d.effort?.hasRework === true ||
-      d.effort?.rework ||
-      (Array.isArray(d.review?.reviewRounds) && d.review.reviewRounds.length > 1) ||
-      (Array.isArray(d.reworkChains) && d.reworkChains.length > 0) ||
-      (Array.isArray(d.review?.reworkChains) && d.review.reworkChains.length > 0) ||
-      deltaKind === 'substantive'
-    )
+    const hasRevisionSignal = v2DetectSubstantiveRevision(d)
     if (assigned && (assigned.initial.length || assigned.rework.length)) {
       const nextEffort = { ...(d.effort || {}) }
       if (!nextEffort.initial && assigned.initial.length) nextEffort.initial = { requests: assigned.initial }
@@ -3868,6 +4254,17 @@ export function evaluateFromBundle({
       }
     }
   }
+  for (const u of allUnits) {
+    const uRepo = u.kind === 'session'
+      ? resolveSessionRepo(u.sessionId)
+      : canonRepo(runsIndex.get(u.id)?.repo || (u.sessionIds?.length ? resolveSessionRepo(u.sessionIds[0]) : null) || target?.project || null)
+    for (const wt of u.workspacePaths || []) {
+      const wi = ensureWorktreeItem(uRepo, wt)
+      if (wi) {
+        for (const sid of u.sessionIds || []) wi.sessionIds.add(sid)
+      }
+    }
+  }
 
   const reqsBySessionId = new Map()
   for (const req of windowAllRequests) {
@@ -3992,7 +4389,7 @@ export function evaluateFromBundle({
           resolvedIds.push(sel)
           continue
         }
-        const matches = scopeWorktrees.filter(w => w.worktreePath === sel || basename(w.worktreePath) === sel).map(w => w.id)
+        const matches = scopeWorktrees.filter(w => resolve(w.worktreePath) === resolve(sel) || w.worktreePath === sel || basename(w.worktreePath) === sel).map(w => w.id)
         if (matches.length > 1) {
           throw new Error(`Worktree 选择项 "${sel}" 存在重名，请使用完整主键: ${matches.join(', ')}`)
         }
@@ -4004,6 +4401,29 @@ export function evaluateFromBundle({
     }
   } else if (targetRunId) {
     selectedSet = new Set([targetRunId])
+  } else if (worktreeScopeActive && effectiveScopeKind === 'worktree') {
+    const matched = scopeWorktrees.filter(w => resolve(w.worktreePath) === targetWorktree)
+    const wtRepo = worktreeCatalogWs
+      ? (() => {
+        const proj = catalogProjects.find(p => p.id === worktreeCatalogWs.projectId)
+        return proj ? canonRepo(proj.repo || proj.name || proj.id) : null
+      })()
+      : (target?.projectId
+        ? (() => {
+          const proj = catalogProjects.find(p => p.id === target.projectId)
+          return proj ? canonRepo(proj.repo || proj.name || proj.id) : null
+        })()
+        : (target?.project && target.project !== 'all' ? canonRepo(target.project) : null))
+    if (matched.length === 1) {
+      selectedSet = new Set([matched[0].id])
+    } else if (matched.length > 1) {
+      const byRepo = wtRepo ? matched.filter(w => w.repo === wtRepo) : []
+      const slashRepos = matched.filter(w => typeof w.repo === 'string' && w.repo.includes('/'))
+      const chosen = byRepo.length ? byRepo : (slashRepos.length === 1 ? slashRepos : matched)
+      selectedSet = new Set(chosen.map(w => w.id))
+    } else {
+      selectedSet = new Set([`${wtRepo || 'unknown'}::${targetWorktree}`])
+    }
   }
 
   const canonicalSelectedIds = selectedSet !== null ? [...selectedSet].sort() : null
@@ -4013,7 +4433,7 @@ export function evaluateFromBundle({
   let scopedUnits = allUnits
   let excludedFromSelection = { unboundSessions: 0, conflictSessions: 0 }
 
-  if (selectedSet !== null) {
+  if (selectedSet !== null && !(worktreeScopeActive && !explicitSelection && !hasCompetingWorktreeScope)) {
     if (isEmptyExplicitSelection) {
       scopedSessionIds = new Set()
       scopedDeliveries = []
@@ -4040,8 +4460,11 @@ export function evaluateFromBundle({
     } else if (effectiveScopeKind === 'worktree') {
       const matchedWts = scopeWorktrees.filter(w => selectedSet.has(w.id))
       scopedSessionIds = new Set(matchedWts.flatMap(w => w.sessionIds))
-      scopedDeliveries = allDeliveries.filter(d => d.worktrees.some(wt => matchedWts.some(w => w.repo === d.repo && w.worktreePath === wt)))
-      scopedUnits = allUnits.filter(u => u.workspacePaths?.some(wt => matchedWts.some(w => w.worktreePath === wt)))
+      scopedDeliveries = allDeliveries.filter(d => d.worktrees.some(wt => matchedWts.some(w => w.repo === d.repo && resolve(w.worktreePath) === resolve(wt))))
+      scopedUnits = allUnits.filter(u =>
+        u.workspacePaths?.some(wt => matchedWts.some(w => resolve(w.worktreePath) === resolve(wt))) ||
+        u.sessionIds?.some(sid => scopedSessionIds.has(sid))
+      )
     } else if (effectiveScopeKind === 'pr') {
       scopedDeliveries = allDeliveries.filter(d => selectedSet.has(d.key))
       scopedSessionIds = new Set(scopedDeliveries.flatMap(d => d.sessionIds))
@@ -4109,11 +4532,24 @@ export function evaluateFromBundle({
     const add = item => {
       if (!item) return
       const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
-      if (!map.has(key)) map.set(key, {
+      const normalized = {
         eventId: key,
         ...item,
         ...(item.deliveryKey ? { deliveryKey: canonDeliveryKey(item.deliveryKey) } : {})
-      })
+      }
+      const prev = map.get(key)
+      if (!prev) {
+        map.set(key, normalized)
+      } else if (prev.triggersAlert === true && normalized.triggersAlert === false) {
+        // Never allow a duplicate record to promote a non-alerting/pre-window/undated event to alerting;
+        // if the duplicate proves non-alerting time attribution, downgrade cleanly.
+        map.set(key, {
+          ...prev,
+          triggersAlert: false,
+          windowRelation: normalized.windowRelation || prev.windowRelation,
+          ...(normalized.timestampMissing ? { timestampMissing: true } : {})
+        })
+      }
     }
     for (const e of evList) {
       if (e.isMajorRisk) {
@@ -4140,6 +4576,11 @@ export function evaluateFromBundle({
       for (const issue of d.chain?.issues || []) {
         const k = String(issue?.kind || '').toLowerCase()
         if (MAJOR_RISK_KINDS.has(k) || issue?.severity === 'P0' || issue?.major === true) {
+          const issueTsRaw = issue.ts ?? issue.timestampMs ?? issue.timestamp ?? d.mergedAt ?? null
+          const rel = classifyEventWindowRelation(issueTsRaw, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery: true })
+          if (!rel.include) continue
+          const triggersAlert = issue.triggersAlert === false ? false : rel.triggersAlert
+          const windowRelation = issue.windowRelation || rel.windowRelation
           add({
             eventId: issue.eventId || `chain_${sha256(`${d.key}|${k}|${issue.detail || ''}`).slice(0, 16)}`,
             ts: issue.ts || d.mergedAt || null,
@@ -4150,7 +4591,10 @@ export function evaluateFromBundle({
             runId: issue.runId || d.runIds[0] || null,
             sessionId: issue.sessionId || null,
             detail: issue.detail || issue.summary || k,
-            refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || [])
+            refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || []),
+            windowRelation,
+            ...(rel.timestampMissing || issue.timestampMissing ? { timestampMissing: true } : {}),
+            triggersAlert
           })
         }
       }
@@ -4160,15 +4604,17 @@ export function evaluateFromBundle({
       const meKey = me.deliveryKey ? canonDeliveryKey(me.deliveryKey) : null
       if (projectScopeActive) {
         const direct = classifyProjectSignal({ projectId: me.projectId, repo: me.repo, deliveryKey: meKey, worktree: me.worktree })
-        if (direct !== 'unknown') {
-          if (!acceptProjectVerdict(direct)) continue
-        } else if (me.runId && rawRunVerdictById.has(me.runId) && rawRunVerdictById.get(me.runId) !== 'unknown') {
-          if (!acceptProjectVerdict(rawRunVerdictById.get(me.runId))) continue
-        } else if (me.sessionId && rawSessionVerdictsById.has(me.sessionId)) {
-          if (!acceptProjectVerdict(mergeVerdictSet(rawSessionVerdictsById.get(me.sessionId)))) continue
-        } else if (!acceptProjectVerdict('unknown')) {
-          continue
-        }
+        let pv = direct
+        if (pv === 'unknown' && me.runId && rawRunVerdictById.has(me.runId)) pv = rawRunVerdictById.get(me.runId)
+        if (pv === 'unknown' && me.sessionId && rawSessionVerdictsById.has(me.sessionId)) pv = mergeVerdictSet(rawSessionVerdictsById.get(me.sessionId))
+        if (!acceptProjectVerdict(pv)) continue
+      }
+      if (worktreeScopeActive) {
+        let wv = classifyWorktreePaths({ worktree: me.worktree })
+        if (wv === 'unknown' && meKey && rawWtDeliveryVerdictByKey.has(meKey)) wv = rawWtDeliveryVerdictByKey.get(meKey)
+        if (wv === 'unknown' && me.runId && rawWtRunVerdictById.has(me.runId)) wv = rawWtRunVerdictById.get(me.runId)
+        if (wv === 'unknown' && me.sessionId && rawWtSessionVerdictsById.has(me.sessionId)) wv = mergeVerdictSet(rawWtSessionVerdictsById.get(me.sessionId))
+        if (!acceptWorktreeVerdict(wv)) continue
       }
       if (filterSet !== null) {
         const matches = (meKey && delivList.some(d => d.key === meKey)) ||
@@ -4176,28 +4622,10 @@ export function evaluateFromBundle({
           (me.sessionId && scopedSessionIds.has(me.sessionId))
         if (!matches) continue
       }
-      let meWindowRelation = 'in_window'
-      let meTriggersAlert = true
-      let meTimestampMissing = false
-      if (strictWin) {
-        const meTs = parseTimestampMs(me.ts ?? me.timestampMs ?? me.timestamp)
-        const linkedToWindow = Boolean(meKey && inWindowDeliveryKeys.has(meKey))
-        if (meTs === null) {
-          missingTimestampEventCount++
-          if (!linkedToWindow) continue
-          meWindowRelation = 'linked_missing_timestamp'
-          meTimestampMissing = true
-          meTriggersAlert = false
-        } else if (isInTimeWindow(meTs, winStartMs, winEndMs)) {
-          meWindowRelation = 'in_window'
-          meTriggersAlert = true
-        } else if (winStartMs !== null && meTs < winStartMs && linkedToWindow) {
-          meWindowRelation = 'pre_window_traced'
-          meTriggersAlert = false
-        } else {
-          continue
-        }
-      }
+      const linkedToWindow = Boolean(meKey && inWindowDeliveryKeys.has(meKey))
+      const rel = classifyEventWindowRelation(me.ts ?? me.timestampMs ?? me.timestamp, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery: linkedToWindow })
+      if (rel.timestampMissing) missingTimestampEventCount++
+      if (!rel.include) continue
       add({
         eventId: me.eventId,
         ts: me.ts || null,
@@ -4209,17 +4637,20 @@ export function evaluateFromBundle({
         sessionId: me.sessionId || null,
         detail: me.detail || me.summary || me.kind || 'major event',
         refs: Array.isArray(me.refs) ? me.refs : [],
-        windowRelation: meWindowRelation,
-        ...(meTimestampMissing ? { timestampMissing: true } : {}),
-        triggersAlert: meTriggersAlert
+        windowRelation: rel.windowRelation,
+        ...(rel.timestampMissing ? { timestampMissing: true } : {}),
+        triggersAlert: rel.triggersAlert
       })
     }
     for (const u of unitList) {
       for (const a of u.anomalies || []) {
         if (a.severity === 'P0') {
+          const uTsRaw = a.ts ?? u.endedAt ?? u.startedAt ?? null
+          const rel = classifyEventWindowRelation(uTsRaw, { strictWin, winStartMs, winEndMs, isLinkedToWindowDelivery: true })
+          if (!rel.include) continue
           add({
             eventId: `unit_${sha256(`${u.id}|${a.code}`).slice(0, 16)}`,
-            ts: null,
+            ts: uTsRaw !== null ? (parseTimestampMs(uTsRaw) !== null ? new Date(parseTimestampMs(uTsRaw)).toISOString() : uTsRaw) : null,
             severity: 'P0',
             kind: a.code,
             source: 'diagnostic_unit',
@@ -4227,7 +4658,10 @@ export function evaluateFromBundle({
             runId: u.kind === 'run' ? u.id : null,
             sessionId: u.kind === 'session' ? u.sessionId : null,
             detail: a.detail,
-            refs: a.evidence || []
+            refs: a.evidence || [],
+            windowRelation: rel.windowRelation,
+            ...(rel.timestampMissing ? { timestampMissing: true } : {}),
+            triggersAlert: rel.triggersAlert
           })
         }
       }
@@ -4494,6 +4928,7 @@ export function evaluateFromBundle({
   if (bundleDuplicateDeliveryKeys.length > 0) pushBlindSpot(`duplicate_delivery_keys:${bundleDuplicateDeliveryKeys.join(',')}`)
   if (attributionSummary.conflictSessions > 0) pushBlindSpot(`attribution_conflicts:${attributionSummary.conflictSessions}`)
   if (allSourceErrors.length > 0) pushBlindSpot(`source_errors:${allSourceErrors.length}`)
+  if (allSourceErrors.some(e => e.startsWith('corrupt_ledger_skipped_readonly'))) pushBlindSpot('corrupt_ledger_skipped_readonly')
   if (missingTimestampEventCount > 0) pushBlindSpot(`events_missing_timestamp:${missingTimestampEventCount}`)
   for (const u of scopedUnits) for (const bs of u.blindSpots || []) pushBlindSpot(bs)
 
@@ -5446,7 +5881,13 @@ async function main() {
   const outDir = values.out ? resolve(values.out) : defaultOutDir(projectLabel)
   const ledgerDir = values['ledger-dir'] ? resolve(values['ledger-dir']) : outDir
   const ledgerPath = join(ledgerDir, 'ledger.jsonl')
-  const priorLedgerEntries = readJsonlLines(ledgerPath, { strict: true })
+  let priorLedgerEntries = []
+  try {
+    priorLedgerEntries = readJsonlLines(ledgerPath, { strict: true })
+  } catch (err) {
+    if (!values['no-ledger']) throw err
+    sourceErrors.push(`corrupt_ledger_skipped_readonly:${err?.message || err}`)
+  }
 
   const target = {
     scope: values.run ? 'run' : values.worktree ? 'worktree' : 'project',

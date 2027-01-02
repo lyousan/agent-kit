@@ -59,7 +59,7 @@ export function extractV2EngineSource() {
     .slice(startIdx + V2_START_MARKER.length, endIdx)
     .replace(/^export\s+/gm, '')
     .replace(/<\/script/gi, '<\\/script')
-  cachedV2EngineSource = `const V2 = (function(FORMULA_VERSION){\n${body}\nreturn {\n  FORMULA_VERSION,\n  DEFAULT_PROXY_GAP_MS,\n  PROXY_SENSITIVITY_GAPS_MS,\n  PHASE_PRIORITY,\n  V2_DIMENSIONS,\n  V2_METRICS,\n  computeProxyHours,\n  computeProxySensitivity,\n  splitTimelinePhases,\n  computeWaitConcurrency,\n  scoreDeliveries,\n  renderV2MarkdownReport\n};\n})(${serializeSafeJson(FORMULA_VERSION)});`
+  cachedV2EngineSource = `const V2 = (function(FORMULA_VERSION){\n${body}\nreturn {\n  FORMULA_VERSION,\n  DEFAULT_PROXY_GAP_MS,\n  PROXY_SENSITIVITY_GAPS_MS,\n  PHASE_PRIORITY,\n  V2_DIMENSIONS,\n  V2_METRICS,\n  computeProxyHours,\n  computeProxySensitivity,\n  splitTimelinePhases,\n  computeWaitConcurrency,\n  v2DetectSubstantiveRevision,\n  scoreDeliveries,\n  renderV2MarkdownReport\n};\n})(${serializeSafeJson(FORMULA_VERSION)});`
   return cachedV2EngineSource
 }
 
@@ -827,15 +827,35 @@ function summarizeRequests(reqs, sessRoleMap) {
   };
 }
 
-function resolveProvenLoadedHashClient(rec) {
-  if (!rec || typeof rec !== 'object') return null;
+function extractSkillEvidencePairClient(rec) {
+  if (!rec || typeof rec !== 'object') {
+    return { sessionLoadedHash: null, sessionLoadedSource: null, repoLockHash: null };
+  }
   const src = typeof rec.skillVersionSource === 'string' ? rec.skillVersionSource.trim().toLowerCase() : '';
-  const explicitLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null;
-  const skillHash = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null;
-  if (src === 'repo_lock') return null;
-  if (src === 'runtime_loaded' || src === 'annotation_loaded') return explicitLoaded || skillHash;
-  if (explicitLoaded) return explicitLoaded;
-  return null;
+  const rawLoaded = typeof rec.sessionLoadedHash === 'string' && rec.sessionLoadedHash.trim() ? rec.sessionLoadedHash.trim() : null;
+  const rawSkill = typeof rec.skillHash === 'string' && rec.skillHash.trim() ? rec.skillHash.trim() : null;
+  let repoLockHash = typeof rec.repoLockHash === 'string' && rec.repoLockHash.trim() ? rec.repoLockHash.trim() : null;
+  let sessionLoadedHash = null;
+  let sessionLoadedSource = typeof rec.sessionLoadedSource === 'string' && rec.sessionLoadedSource.trim()
+    ? rec.sessionLoadedSource.trim().toLowerCase()
+    : null;
+  if (src === 'repo_lock') {
+    if (!repoLockHash && rawSkill) repoLockHash = rawSkill;
+    if (rawLoaded) {
+      sessionLoadedHash = rawLoaded;
+      sessionLoadedSource = sessionLoadedSource || 'runtime_loaded';
+    }
+  } else if (src === 'runtime_loaded' || src === 'annotation_loaded') {
+    const h = rawLoaded || rawSkill;
+    if (h) {
+      sessionLoadedHash = h;
+      sessionLoadedSource = src;
+    }
+  } else if (rawLoaded) {
+    sessionLoadedHash = rawLoaded;
+    sessionLoadedSource = sessionLoadedSource || src || 'runtime_loaded';
+  }
+  return { sessionLoadedHash: sessionLoadedHash, sessionLoadedSource: sessionLoadedSource, repoLockHash: repoLockHash };
 }
 
 function computeScopedVersionEvidence(baseVe, scopedSessionIds, scopedEvents) {
@@ -874,10 +894,9 @@ function computeScopedVersionEvidence(baseVe, scopedSessionIds, scopedEvents) {
   }
   (scopedEvents || []).forEach(function(ev) {
     if (!ev || typeof ev !== 'object') return;
-    const src = typeof ev.skillVersionSource === 'string' ? ev.skillVersionSource.trim().toLowerCase() : '';
-    const proven = resolveProvenLoadedHashClient(ev);
-    if (proven) addLoaded(proven, ev.sessionId, src || 'runtime_loaded');
-    else if (src === 'repo_lock' && ev.skillHash) addRepoLock(ev.skillHash, 'repo_lock');
+    const se = extractSkillEvidencePairClient(ev);
+    if (se.sessionLoadedHash) addLoaded(se.sessionLoadedHash, ev.sessionId, se.sessionLoadedSource || 'runtime_loaded');
+    if (se.repoLockHash) addRepoLock(se.repoLockHash, 'repo_lock');
   });
 
   const known = new Set();

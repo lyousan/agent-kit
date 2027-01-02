@@ -2,9 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const script = join(process.cwd(), 'skills/jsk-retro/scripts/eval-flow.mjs')
 const sha256 = s => createHash('sha256').update(s).digest('hex')
@@ -3169,4 +3170,549 @@ test('R13: CLI JSON and Markdown retain originalBlockers, newRegressions, review
   assert.match(md, /\[新增回归 N1\] new_regression/)
   assert.match(md, /核销者：codex-r2/)
   assert.match(md, /\[返修链 independent_fixer\]/)
+})
+
+test('R2-r2: live lock is never reclaimed by age (incl. SIGSTOP/SIGCONT holder), corrupt lock obeys grace period', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r2-live-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ledgerPath = join(dir, 'ledger.jsonl')
+  const lockPath = `${ledgerPath}.lock`
+  const v1Lines = Array.from({ length: 50 }, (_, i) =>
+    JSON.stringify({ ts: '2026-12-01T00:00:00.000Z', formulaVersion: '1.0.0', primaryScore: 90, seq: i, target: { project: 'alpha' } })
+  )
+  writeFileSync(ledgerPath, v1Lines.join('\n') + '\n')
+  const bundleFile = join(dir, 'b.json')
+  writeFileSync(bundleFile, JSON.stringify({
+    catalog: { projects: [{ id: 'p1', name: 'alpha', repo: 'org/alpha', path: dir }], workspaces: [] },
+    runs: { runs: [{ runId: 'r0', endedAt: '2026-12-31T21:00:00Z' }, { runId: 'r1', endedAt: '2026-12-31T21:00:00Z' }] },
+    sessions: { items: [] },
+    requests: [],
+    deliveries: [],
+    runRetros: {
+      r0: { subject: { id: 'r0', endedAt: '2026-12-31T21:00:00Z' }, facts: {} },
+      r1: { subject: { id: 'r1', endedAt: '2026-12-31T21:00:00Z' }, facts: {} }
+    }
+  }))
+
+  // 1) Live PID lock file aged 1h must NOT be stolen even with tiny JSK_LEDGER_LOCK_STALE_MS
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'live-holder-tok', ts: Date.now() - 3600_000 }))
+  const agedLiveRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r1', '--json'
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, JSK_LEDGER_LOCK_TIMEOUT_MS: '250', JSK_LEDGER_LOCK_STALE_MS: '50' }
+  })
+  assert.equal(agedLiveRes.status, 1)
+  assert.match(agedLiveRes.stderr, /获取账本锁超时/)
+  assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).token, 'live-holder-tok')
+  rmSync(lockPath, { force: true })
+
+  // 2) Real SIGSTOP/SIGCONT child holding withFileLockSync: competitor times out without stealing, resumed child writes cleanly (0 dropped rows)
+  const releaseFile = join(dir, 'release')
+  const holderScript = `
+    import { existsSync, readFileSync } from 'node:fs'
+    import { withFileLockSync, writeFileAtomic } from ${JSON.stringify(pathToFileURL(script).href)}
+    const sab = new Int32Array(new SharedArrayBuffer(4))
+    withFileLockSync(${JSON.stringify(lockPath)}, () => {
+      process.stdout.write('LOCKED\\n')
+      while (!existsSync(${JSON.stringify(releaseFile)})) {
+        Atomics.wait(sab, 0, 0, 20)
+      }
+      const prev = readFileSync(${JSON.stringify(ledgerPath)}, 'utf8')
+      const r0 = JSON.stringify({ ts: ${JSON.stringify(REVIEWER_SNAP)}, formulaVersion: '2.0.0', dedupeKey: 'holder-r0', target: { project: 'alpha' } })
+      writeFileAtomic(${JSON.stringify(ledgerPath)}, prev + r0 + '\\n')
+    }, { timeoutMs: 5000, corruptGraceMs: 50 })
+  `
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], { stdio: ['ignore', 'pipe', 'pipe'] })
+  await new Promise((resolveReady, rejectReady) => {
+    let out = ''
+    let err = ''
+    holder.stdout.setEncoding('utf8')
+    holder.stderr.setEncoding('utf8')
+    holder.stdout.on('data', chunk => {
+      out += chunk
+      if (out.includes('LOCKED')) resolveReady()
+    })
+    holder.stderr.on('data', chunk => { err += chunk })
+    holder.once('exit', code => rejectReady(new Error(`holder exited early (${code}): ${err}`)))
+  })
+  const origLockToken = JSON.parse(readFileSync(lockPath, 'utf8')).token
+  holder.kill('SIGSTOP')
+  try {
+    await new Promise(r => setTimeout(r, 120))
+    const competitor = await new Promise((resolveComp, rejectComp) => {
+      const c = spawn(process.execPath, [
+        script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+        '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r1', '--json'
+      ], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, JSK_LEDGER_LOCK_TIMEOUT_MS: '250', JSK_LEDGER_LOCK_STALE_MS: '50' }
+      })
+      let stderr = ''
+      c.stderr.setEncoding('utf8')
+      c.stderr.on('data', d => { stderr += d })
+      c.once('error', rejectComp)
+      c.once('close', status => resolveComp({ status, stderr }))
+    })
+    assert.equal(competitor.status, 1)
+    assert.match(competitor.stderr, /获取账本锁超时/)
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).token, origLockToken, 'competitor must NOT delete live SIGSTOP lock')
+    assert.equal(readFileSync(ledgerPath, 'utf8').trim().split('\n').length, 50)
+  } finally {
+    writeFileSync(releaseFile, 'go')
+    holder.kill('SIGCONT')
+  }
+  const holderExit = await new Promise(r => holder.once('close', r))
+  assert.equal(holderExit, 0)
+  assert.equal(existsSync(lockPath), false)
+
+  const afterResumeRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r1', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(afterResumeRes.status, 0, afterResumeRes.stderr)
+  const finalLines = readFileSync(ledgerPath, 'utf8').trim().split('\n')
+  assert.equal(finalLines.length, 52, '50 v1 + holder-r0 + r1 must all survive')
+  assert.ok(finalLines.some(l => JSON.parse(l).dedupeKey === 'holder-r0'))
+
+  // 3) Corrupt lock file: fresh (< grace) is NOT reclaimed; expired (> grace) IS reclaimed via tombstone
+  writeFileSync(lockPath, '{broken')
+  const freshCorrupt = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r1', '--json'
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, JSK_LEDGER_LOCK_TIMEOUT_MS: '150', JSK_LEDGER_LOCK_STALE_MS: '5000' }
+  })
+  assert.equal(freshCorrupt.status, 1)
+  assert.match(freshCorrupt.stderr, /获取账本锁超时/)
+
+  const past = new Date(Date.now() - 10_000)
+  utimesSync(lockPath, past, past)
+  const staleCorrupt = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', dir, '--no-gh', '--select', 'r1', '--json'
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, JSK_LEDGER_LOCK_TIMEOUT_MS: '1000', JSK_LEDGER_LOCK_STALE_MS: '5000' }
+  })
+  assert.equal(staleCorrupt.status, 0, staleCorrupt.stderr)
+  assert.equal(existsSync(lockPath), false)
+})
+
+test('R5-r2: real merge-gate.mjs single/watch PASS (with hardFail:false), drift->PASS, timeout, and waiting end-to-end into eval-flow.mjs', t => {
+  const mgScript = join(process.cwd(), 'skills/jsk-pr/scripts/merge-gate.mjs')
+  const cwd = mkdtempSync(join(tmpdir(), 'jsk-r5-e2e-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  assert.equal(spawnSync('git', ['init'], { cwd }).status, 0)
+  assert.equal(spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/org/sample-app.git'], { cwd }).status, 0)
+
+  const BASE = '1111111111111111111111111111111111111111'
+  const HEAD = '2222222222222222222222222222222222222222'
+  const MERGE = '3333333333333333333333333333333333333333'
+  const TREE = '4444444444444444444444444444444444444444'
+  const MOVED = '5555555555555555555555555555555555555555'
+  const eventsFile = join(cwd, '.git', 'jsk-sessions', 'events.jsonl')
+  const stateFile = join(cwd, 'gh-state.json')
+  writeFileSync(join(cwd, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs')
+const apiPath = process.argv[3] || ''
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+if (apiPath.endsWith('/pulls/99')) {
+  console.log(JSON.stringify({ number: 99, state: 'open', draft: false, mergeable: true, base: { ref: 'main', sha: ${JSON.stringify(BASE)} }, head: { sha: ${JSON.stringify(HEAD)} }, merge_commit_sha: ${JSON.stringify(MERGE)} }))
+  process.exit(0)
+}
+if (apiPath.includes('/git/ref/heads/')) {
+  console.log(JSON.stringify({ object: { sha: state.mode === 'drift' ? ${JSON.stringify(MOVED)} : ${JSON.stringify(BASE)} } }))
+  process.exit(0)
+}
+if (apiPath.includes('/commits/' + ${JSON.stringify(MERGE)}) && !apiPath.includes('/check-runs')) {
+  console.log(JSON.stringify({ sha: ${JSON.stringify(MERGE)}, parents: [{ sha: ${JSON.stringify(BASE)} }, { sha: ${JSON.stringify(HEAD)} }], commit: { tree: { sha: ${JSON.stringify(TREE)} } } }))
+  process.exit(0)
+}
+if (apiPath.includes('/check-runs')) {
+  const run = state.mode === 'timeout'
+    ? { id: 1, name: 'ci/build', status: 'in_progress', conclusion: null }
+    : { id: 1, name: 'ci/build', status: 'completed', conclusion: 'success' }
+  console.log(JSON.stringify([{ check_runs: [run] }]))
+  process.exit(0)
+}
+if (apiPath.includes('/statuses')) {
+  console.log(JSON.stringify([[]]))
+  process.exit(0)
+}
+process.exit(1)
+`, { mode: 0o755 })
+
+  const env = { ...process.env, PATH: `${cwd}:${process.env.PATH}`, CODEX_SESSION_ID: 'mg-r5', JSK_HOOK_NO_RECORD: '' }
+  delete env.ORCA_ACP_DIRECT_MCP_AGENT
+  const emitGate = (mode, args) => {
+    writeFileSync(stateFile, JSON.stringify({ mode }))
+    const res = spawnSync(process.execPath, [mgScript, '99', '--remote-only', ...args], { cwd, encoding: 'utf8', env })
+    const lines = readFileSync(eventsFile, 'utf8').trim().split('\n').filter(Boolean)
+    return { res, event: JSON.parse(lines[lines.length - 1]) }
+  }
+  const singlePass = emitGate('pass', ['--json'])
+  assert.equal(singlePass.res.status, 0, singlePass.res.stderr)
+  assert.equal(singlePass.event.hardFail, false)
+  assert.equal(singlePass.event.result, 'pass')
+
+  const watchPass = emitGate('pass', ['--watch', '--interval', '5', '--timeout', '15'])
+  assert.equal(watchPass.res.status, 0, watchPass.res.stderr)
+  assert.equal(watchPass.event.hardFail, false)
+  assert.equal(watchPass.event.mode, 'watch')
+
+  const watchDrift = emitGate('drift', ['--watch', '--interval', '5', '--timeout', '15'])
+  assert.equal(watchDrift.res.status, 2)
+
+  const watchTimeout = emitGate('timeout', ['--watch', '--interval', '5', '--timeout', '1'])
+  assert.equal(watchTimeout.res.status, 1)
+
+  const evalOutDir = mkdtempSync(join(tmpdir(), 'jsk-r5-eval-'))
+  t.after(() => rmSync(evalOutDir, { recursive: true, force: true }))
+  const evalWithEvents = evList => {
+    const bf = join(evalOutDir, `b-${Math.random().toString(36).slice(2)}.json`)
+    writeFileSync(bf, JSON.stringify({
+      catalog: { projects: [{ id: 'p1', name: 'sample-app', repo: 'org/sample-app', path: evalOutDir }], workspaces: [] },
+      runs: { runs: [] },
+      sessions: { items: [] },
+      requests: [],
+      deliveries: [{
+        repo: 'org/sample-app',
+        prNumber: 99,
+        mergedAt: '2027-01-02T12:00:00Z',
+        mergeTreeSha: TREE,
+        mergeCommitSha: MERGE,
+        review: { firstVerdict: 'APPROVE', reviewTreeSha: TREE, lastReviewReceipt: 'verified' },
+        effort: { initial: { addedTokens: 100, proxyMs: 1000 } },
+        owner: { reviewed: true, rounds: [] },
+        chain: { status: 'continuous' }
+      }],
+      events: evList,
+      runRetros: {}
+    }))
+    const res = spawnSync(process.execPath, [
+      script, '--projects', 'all', '--range', '7d', '--snapshot-at', '2027-01-03T00:00:00Z',
+      '--bundle', bf, '--out', evalOutDir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    return JSON.parse(res.stdout)
+  }
+
+  const stamp = (ev, ts) => ({ ...ev, ts })
+  // Single PASS & watch PASS both score M05=pass (1/1, 100)
+  for (const passEv of [singlePass.event, watchPass.event]) {
+    const j = evalWithEvents([stamp(passEv, '2027-01-02T11:00:00Z')])
+    assert.equal(j.deliveries[0].m05.status, 'pass')
+    assert.equal(j.commonCount, 1)
+    assert.equal(j.score, 100)
+  }
+  // Drift followed by real PASS -> M05=pass (1/1, 100)
+  const jDriftPass = evalWithEvents([
+    stamp(watchDrift.event, '2027-01-02T10:00:00Z'),
+    stamp(watchPass.event, '2027-01-02T11:00:00Z')
+  ])
+  assert.equal(jDriftPass.deliveries[0].m05.status, 'pass')
+  assert.equal(jDriftPass.commonCount, 1)
+  assert.equal(jDriftPass.score, 100)
+
+  // Only timeout -> 0/1 missing_m05_gate_tree
+  const jTimeout = evalWithEvents([stamp(watchTimeout.event, '2027-01-02T11:00:00Z')])
+  assert.equal(jTimeout.commonCount, 0)
+  assert.ok(jTimeout.excluded[0].reasons.includes('missing_m05_gate_tree'))
+
+  // Explicit waiting/pending -> 0/1, waiting
+  const jWaiting = evalWithEvents([{
+    kind: 'merge_gate', mode: 'single', repo: 'org/sample-app', prNumber: 99,
+    ts: '2027-01-02T11:00:00Z', outcome: 'pending', result: 'pending', pending: true, waiting: true, hardFail: false
+  }])
+  assert.equal(jWaiting.commonCount, 0)
+  assert.equal(jWaiting.mergeGateRecords[0].classification, 'waiting')
+})
+
+test('R6-r2: review.lastRoundKind substantive/fix kinds exclude deliveries missing rework effort via shared v2DetectSubstantiveRevision', t => {
+  const runEval = d => {
+    const b = makeReviewerBench(t, { deliveries: [d] })
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    return JSON.parse(res.stdout)
+  }
+
+  for (const roundKind of ['substantive', 'ci_fix', 'test_fix', 'feature_fix', 'bugfix']) {
+    for (const receipt of ['verified', 'pending_receipt']) {
+      const j = runEval(makeBenchDelivery({
+        review: { firstVerdict: 'APPROVE', reviewTreeSha: A40, lastRoundKind: roundKind, lastReviewReceipt: receipt }
+      }))
+      assert.equal(j.commonCount, 0, `${roundKind}/${receipt} must be excluded`)
+      assert.ok(j.excluded[0].reasons.includes('missing_m06_tokens'))
+      assert.ok(j.excluded[0].reasons.includes('missing_m07_proxy_hours'))
+    }
+  }
+  // Supplying rework tokens + proxyMs makes substantive revision scorable: 100 - (12.5*20/120 + 12.5*500/1500) = 93.8
+  const jValid = runEval(makeBenchDelivery({
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: A40, lastRoundKind: 'substantive', lastReviewReceipt: 'verified' },
+    effort: { initial: { addedTokens: 100, proxyMs: 1000 }, rework: { addedTokens: 20, proxyMs: 500 } }
+  }))
+  assert.equal(jValid.commonCount, 1)
+  assert.equal(jValid.score, 93.8)
+
+  // Controls: mechanical_sync, coord_authorized, pure same_tree_rerun reworkChain, and truly no revision stay in sample
+  const jMech = runEval(makeBenchDelivery({
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: A40, lastRoundKind: 'mechanical_sync', lastReviewReceipt: 'verified' }
+  }))
+  assert.equal(jMech.commonCount, 1)
+  assert.equal(jMech.score, 100)
+
+  const jCoord = runEval(makeBenchDelivery({
+    review: { firstVerdict: 'APPROVE', reviewTreeSha: A40, lastRoundKind: 'no_rework', lastReviewReceipt: 'coord_authorized' }
+  }))
+  assert.equal(jCoord.commonCount, 1)
+  assert.equal(jCoord.metrics.M09.status, 'scored')
+  assert.equal(jCoord.metrics.M09.numerator, 0)
+
+  const jNoRev = runEval(makeBenchDelivery({
+    reworkChains: [{ kind: 'same_tree_rerun', status: 'closed' }]
+  }))
+  assert.equal(jNoRev.commonCount, 1)
+  assert.equal(jNoRev.score, 100)
+})
+
+test('R8-r2: delivery.chain.issues obeys unified time-window attribution and same-eventId merge never promotes pre-window to alert', t => {
+  const runChainAt = ts => {
+    const b = makeReviewerBench(t, {
+      deliveries: [makeBenchDelivery({
+        chain: { status: 'disrupted', issues: [{ eventId: 'ch_1', kind: 'wrong_env', severity: 'P0', ts, detail: 'wrong stack' }] }
+      })]
+    })
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    return { status: res.status, json: JSON.parse(res.stdout), stderr: res.stderr }
+  }
+
+  const pre = runChainAt('2024-01-01T00:00:00Z')
+  assert.equal(pre.status, 0, pre.stderr)
+  assert.equal(pre.json.deliveries[0].m08.status, 'fail')
+  assert.equal(pre.json.majorEvents.length, 1)
+  assert.equal(pre.json.majorEvents[0].windowRelation, 'pre_window_traced')
+  assert.equal(pre.json.majorEvents[0].triggersAlert, false)
+
+  const inWin = runChainAt('2026-12-31T21:00:00Z')
+  assert.equal(inWin.status, 2, inWin.stderr)
+  assert.equal(inWin.json.deliveries[0].m08.status, 'fail')
+  assert.equal(inWin.json.majorEvents[0].triggersAlert, true)
+
+  const rightEdge = runChainAt(REVIEWER_SNAP)
+  assert.equal(rightEdge.status, 0, rightEdge.stderr)
+  assert.equal(rightEdge.json.majorEvents.length, 0)
+
+  // Duplicate eventId across pre-window event and undated delivery.chain.issue must stay non-alerting
+  const bDup = makeReviewerBench(t, {
+    deliveries: [makeBenchDelivery({
+      chain: { status: 'disrupted', issues: [{ eventId: 'dup_p0', kind: 'wrong_env', severity: 'P0', detail: 'chain dup' }] }
+    })],
+    events: [{ eventId: 'dup_p0', ts: '2024-01-01T00:00:00Z', kind: 'wrong_env', severity: 'P0', repo: 'org/alpha', prNumber: 1, detail: 'old dup' }]
+  })
+  const rDup = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', bDup.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bDup.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rDup.status, 0, rDup.stderr)
+  const jDup = JSON.parse(rDup.stdout)
+  assert.equal(jDup.majorEvents[0].windowRelation, 'pre_window_traced')
+  assert.equal(jDup.majorEvents[0].triggersAlert, false)
+})
+
+test('R9-r2: --worktree strictly isolates snapshot and sets canonical initialSelection (incl. deleted worktree fallback)', t => {
+  const dirBeta = mkdtempSync(join(tmpdir(), 'jsk-r9r2-beta-'))
+  t.after(() => rmSync(dirBeta, { recursive: true, force: true }))
+  const waPath = join(dirBeta, 'wt-alpha')
+  const wa2Path = join(dirBeta, 'wt-alpha-2')
+  const wbPath = join(dirBeta, 'wt-beta')
+  const b = makeReviewerBench(t, {
+    extraProjects: [{ id: 'p2', name: 'beta', repo: 'org/beta', path: dirBeta }],
+    extraOpts: {
+      workspaces: [
+        { id: 'wa', projectId: 'p1', path: waPath },
+        { id: 'wa2', projectId: 'p1', path: wa2Path },
+        { id: 'wb', projectId: 'p2', path: wbPath }
+      ]
+    },
+    sessions: [
+      { sessionId: 'sa', repo: 'org/alpha', cwd: waPath, endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'sa2', repo: 'org/alpha', cwd: wa2Path, endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'sb', repo: 'org/beta', cwd: wbPath, endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'su', endedAt: '2026-12-31T21:00:00Z' }
+    ],
+    requests: [
+      { requestId: 'ra', sessionId: 'sa', cwd: waPath, timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 1, outputTokens: 0 },
+      { requestId: 'ra2', sessionId: 'sa2', cwd: wa2Path, timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 100, outputTokens: 0 },
+      { requestId: 'rb', sessionId: 'sb', cwd: wbPath, timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 1000, outputTokens: 0 }
+    ],
+    deliveries: [
+      makeBenchDelivery({ repo: 'org/alpha', prNumber: 1, mergeCommitSha: C40, worktree: waPath, sessionIds: ['sa'] }),
+      makeBenchDelivery({ repo: 'org/alpha', prNumber: 2, mergeCommitSha: B40, worktree: wa2Path, sessionIds: ['sa2'] }),
+      makeBenchDelivery({ repo: 'org/beta', prNumber: 1, mergeCommitSha: D40, worktree: wbPath, sessionIds: ['sb'] })
+    ]
+  })
+  const rWt = spawnSync(process.execPath, [
+    script, '--worktree', waPath, '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--html', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rWt.status, 0, rWt.stderr)
+  const jWt = JSON.parse(rWt.stdout)
+  assert.equal(jWt.totalMerged, 1)
+  assert.deepEqual(jWt.deliveries.map(d => d.key), ['org/alpha#1'])
+  assert.equal(jWt.windowResources.tokens.addedTokens, 1)
+  assert.equal(jWt.initialSelection.scopeKind, 'worktree')
+  assert.deepEqual(jWt.initialSelection.selectedIds, [`org/alpha::${waPath}`])
+  const html = readFileSync(jWt.paths.html, 'utf8')
+  const embedded = JSON.parse(html.match(/<script type="application\/json" id="retro-data">([\s\S]*?)<\/script>/)[1])
+  assert.equal(embedded.factSet.deliveries.length, 1)
+  assert.equal(embedded.factSet.requests.length, 1)
+  assert.equal(embedded.factSet.initialSelection.scopeKind, 'worktree')
+  assert.deepEqual(embedded.factSet.initialSelection.selectedIds, [`org/alpha::${waPath}`])
+
+  // Deleted worktree NOT registered in catalog.workspaces still isolates cleanly without basename trap
+  const delParent = mkdtempSync(join(tmpdir(), 'jsk-r9r2-del-'))
+  t.after(() => rmSync(delParent, { recursive: true, force: true }))
+  const delWt = join(delParent, 'deleted-wt-99')
+  const bDel = makeReviewerBench(t, {
+    extraProjects: [{ id: 'p2', name: 'beta', repo: 'org/beta', path: dirBeta }],
+    sessions: [
+      { sessionId: 'sd', repo: 'org/alpha', cwd: delWt, endedAt: '2026-12-31T21:00:00Z' },
+      { sessionId: 'sb', repo: 'org/beta', cwd: wbPath, endedAt: '2026-12-31T21:00:00Z' }
+    ],
+    requests: [
+      { requestId: 'rd', sessionId: 'sd', cwd: delWt, timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 7, outputTokens: 0 },
+      { requestId: 'rb', sessionId: 'sb', cwd: wbPath, timestampMs: Date.parse('2026-12-31T20:00:00Z'), inputTokens: 1000, outputTokens: 0 }
+    ],
+    deliveries: [
+      makeBenchDelivery({ repo: 'org/alpha', prNumber: 5, worktree: delWt, sessionIds: ['sd'] }),
+      makeBenchDelivery({ repo: 'org/beta', prNumber: 1, worktree: wbPath, sessionIds: ['sb'] })
+    ]
+  })
+  const rDel = spawnSync(process.execPath, [
+    script, '--worktree', delWt, '--bundle', bDel.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bDel.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rDel.status, 0, rDel.stderr)
+  const jDel = JSON.parse(rDel.stdout)
+  assert.equal(jDel.totalMerged, 1)
+  assert.equal(jDel.windowResources.tokens.addedTokens, 7)
+  assert.equal(jDel.initialSelection.scopeKind, 'worktree')
+  assert.equal(jDel.initialSelection.selectedIds.length, 1)
+
+  // --projects all retains all deliveries and unbound sessions
+  const rAll = spawnSync(process.execPath, [
+    script, '--projects', 'all', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rAll.status, 0, rAll.stderr)
+  const jAll = JSON.parse(rAll.stdout)
+  assert.equal(jAll.totalMerged, 3)
+  assert.equal(jAll.windowResources.tokens.addedTokens, 1101)
+  assert.equal(jAll.attributionSummary.unboundSessions, 4)
+})
+
+test('R11-r2: duplicate eventId pairs (source, hash) order-independently and empty explicit scope yields knownSessionCount=0', t => {
+  const lockEv = { eventId: 'b1', ts: '2026-12-31T21:00:00Z', kind: 'bind', sessionId: 's1', skillHash: 'abcd', skillVersionSource: 'repo_lock' }
+  const runtimeEv = { eventId: 'b1', ts: '2026-12-31T21:00:00Z', kind: 'bind', sessionId: 's1', skillHash: 'ef01', skillVersionSource: 'runtime_loaded' }
+  for (const [label, events] of [['lock_first', [lockEv, runtimeEv]], ['runtime_first', [runtimeEv, lockEv]]]) {
+    const b = makeReviewerBench(t, {
+      sessions: [{ sessionId: 's1', endedAt: '2026-12-31T21:00:00Z' }],
+      events
+    })
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+      '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`)
+    const j = JSON.parse(res.stdout)
+    assert.equal(j.versionEvidence.knownSessionCount, 1, label)
+    assert.equal(j.versionEvidence.unknownSessionCount, 0, label)
+    assert.deepEqual(Object.keys(j.versionEvidence.sessionLoadedHashes), ['ef01'], label)
+    assert.equal(j.versionEvidence.repoTimeLock.primaryHash, 'abcd', label)
+  }
+
+  const bEmpty = makeReviewerBench(t, {
+    sessions: [{ sessionId: 'sa', endedAt: '2026-12-31T21:00:00Z' }],
+    extraOpts: { versionEvidence: { sessionLoadedHashes: { sa: 'ef01' } } }
+  })
+  const rEmpty = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--scope-kind', 'session', '--select', 'nope',
+    '--bundle', bEmpty.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', bEmpty.dir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rEmpty.status, 0, rEmpty.stderr)
+  const jEmpty = JSON.parse(rEmpty.stdout)
+  assert.equal(jEmpty.versionEvidence.knownSessionCount, 0)
+  assert.deepEqual(jEmpty.versionEvidence.sessionLoadedHashes, {})
+})
+
+test('R12-r2: validates inner work-data containers and rejects metadata-only bundles', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-r12r2-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mk = (name, obj) => {
+    const p = join(dir, name)
+    writeFileSync(p, JSON.stringify(obj))
+    return p
+  }
+  const badSessions = mk('bad-sessions.json', { sessions: { items: 42 } })
+  const badSessionsWithReq = mk('bad-sessions-ok-req.json', { sessions: { items: 42 }, requests: [] })
+  const badRuns = mk('bad-runs.json', { runs: { runs: 'oops' } })
+  const badRetroVal = mk('bad-retros.json', { runRetros: { r1: 123 } })
+  const metaOnly = mk('meta-only.json', { versionEvidence: {} })
+  const metaDir = join(dir, 'meta-dir')
+  mkdirSync(metaDir)
+  writeFileSync(join(metaDir, 'catalog.json'), '{}')
+  writeFileSync(join(metaDir, 'requests.json'), '{corrupt')
+
+  for (const target of [badSessions, badRuns, badRetroVal, metaOnly, metaDir]) {
+    const res = spawnSync(process.execPath, [
+      script, '--project', 'demo', '--bundle', target, '--no-gh', '--no-ledger', '--json'
+    ], { encoding: 'utf8' })
+    assert.equal(res.status, 1, `expected exit 1 for ${target}, got ${res.status}`)
+    assert.match(res.stderr, /all_required_sources_failed/)
+  }
+
+  const partRes = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', badSessionsWithReq, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(partRes.status, 0, partRes.stderr)
+  const jPart = JSON.parse(partRes.stdout)
+  assert.ok(jPart.coverage.sourceErrors.includes('bundle_invalid_shape:sessions.items'))
+  assert.ok(jPart.confidence.blindSpots.some(bs => bs.startsWith('source_errors:')))
+})
+
+test('R15: --no-ledger tolerates corrupt ledger.jsonl with blind spot while write mode aborts untouched', t => {
+  const b = makeReviewerBench(t, { deliveries: [makeBenchDelivery()] })
+  const ledgerDir = join(b.dir, 'ledger-corrupt')
+  mkdirSync(ledgerDir)
+  const ledgerPath = join(ledgerDir, 'ledger.jsonl')
+  const raw = '{bad\n'
+  writeFileSync(ledgerPath, raw)
+
+  const roRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--ledger-dir', ledgerDir,
+    '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(roRes.status, 0, roRes.stderr)
+  const jRo = JSON.parse(roRes.stdout)
+  assert.ok(jRo.confidence.blindSpots.includes('corrupt_ledger_skipped_readonly'))
+  assert.equal(readFileSync(ledgerPath, 'utf8'), raw)
+
+  const rwRes = spawnSync(process.execPath, [
+    script, '--project', 'alpha', '--bundle', b.bundleFile, '--snapshot-at', REVIEWER_SNAP,
+    '--since-hours', '24', '--until-hours', '0', '--out', b.dir, '--ledger-dir', ledgerDir,
+    '--no-gh', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(rwRes.status, 1)
+  assert.equal(readFileSync(ledgerPath, 'utf8'), raw)
 })

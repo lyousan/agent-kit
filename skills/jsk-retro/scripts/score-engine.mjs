@@ -1253,6 +1253,15 @@ const V2_DISRUPTING_CHAIN_KINDS = new Set([
   'interrupt_reattach',
   'interrupted'
 ])
+const V2_SUBSTANTIVE_ROUND_KINDS = new Set([
+  'substantive',
+  'ci_fix',
+  'test_fix',
+  'feature_fix',
+  'bugfix',
+  'hotfix',
+  'rework'
+])
 
 function v2Round1(value) {
   return Math.round(value * 10) / 10
@@ -1817,17 +1826,42 @@ function v2GetRawReworkChains(delivery) {
   return []
 }
 
-function v2DetectSubstantiveRevision(delivery, m01Status) {
+function v2ResolveM01Status(review) {
+  const taskVerdicts = Array.isArray(review?.firstTaskVerdicts) && review.firstTaskVerdicts.length ? review.firstTaskVerdicts : null
+  if (taskVerdicts) {
+    const norm = taskVerdicts.map(v => String(v || '').trim().toUpperCase())
+    if (norm.some(v => !V2_APPROVE_VERDICTS.has(v) && !V2_REJECT_VERDICTS.has(v))) return 'pending'
+    return norm.every(v => V2_APPROVE_VERDICTS.has(v)) ? 'pass' : 'fail'
+  }
+  if (typeof review?.firstVerdict === 'string') {
+    const v = review.firstVerdict.trim().toUpperCase()
+    if (V2_APPROVE_VERDICTS.has(v)) return 'pass'
+    if (V2_REJECT_VERDICTS.has(v)) return 'fail'
+  }
+  return 'pending'
+}
+
+export function v2DetectSubstantiveRevision(delivery, m01Status) {
   const review = delivery?.review || {}
   const effort = delivery?.effort || {}
+  const effectiveM01 = m01Status !== undefined ? m01Status : v2ResolveM01Status(review)
+  const lastRoundKind = typeof review.lastRoundKind === 'string'
+    ? review.lastRoundKind.trim().toLowerCase()
+    : null
+  const isSubstantiveRoundKind = Boolean(lastRoundKind && V2_SUBSTANTIVE_ROUND_KINDS.has(lastRoundKind))
   const postReviewDelta = v2NormalizePostReviewDelta(review.postReviewDelta)
   const postReviewDeltaKind = postReviewDelta?.kind || null
   const reviewRounds = Array.isArray(review.reviewRounds) ? review.reviewRounds.filter(r => r && typeof r === 'object') : []
-  const reworkChains = v2GetRawReworkChains(delivery).filter(c => c && typeof c === 'object')
+  const reworkChains = v2GetRawReworkChains(delivery).filter(c => {
+    if (!c || typeof c !== 'object') return false
+    const ck = typeof c.kind === 'string' ? c.kind.trim().toLowerCase() : ''
+    return ck !== 'same_tree_rerun'
+  })
   return Boolean(
     effort.hasRework === true ||
     effort.unquantifiableRework ||
-    m01Status === 'fail' ||
+    effectiveM01 === 'fail' ||
+    isSubstantiveRoundKind ||
     reviewRounds.length > 1 ||
     v2HasAnyReworkSignal(effort.rework) ||
     postReviewDeltaKind === 'substantive' ||
@@ -1898,18 +1932,7 @@ function v2EvaluateDelivery(delivery, gapMs) {
   if (!repo || prNumber === null || prNumber === undefined) exclusionReasons.push('missing_repo_identity')
 
   // M01: First formal independent review
-  let m01Status = 'pending'
-  const taskVerdicts = Array.isArray(review.firstTaskVerdicts) && review.firstTaskVerdicts.length ? review.firstTaskVerdicts : null
-  if (taskVerdicts) {
-    const norm = taskVerdicts.map(v => String(v || '').trim().toUpperCase())
-    if (norm.some(v => !V2_APPROVE_VERDICTS.has(v) && !V2_REJECT_VERDICTS.has(v))) m01Status = 'pending'
-    else if (norm.every(v => V2_APPROVE_VERDICTS.has(v))) m01Status = 'pass'
-    else m01Status = 'fail'
-  } else if (typeof review.firstVerdict === 'string') {
-    const v = review.firstVerdict.trim().toUpperCase()
-    if (V2_APPROVE_VERDICTS.has(v)) m01Status = 'pass'
-    else if (V2_REJECT_VERDICTS.has(v)) m01Status = 'fail'
-  }
+  const m01Status = v2ResolveM01Status(review)
   if (m01Status === 'pending') exclusionReasons.push('missing_m01_first_review')
 
   // M02: First fix closes original blocking counterexamples
@@ -2420,10 +2443,23 @@ export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, wi
     note: rawGuardDeniedCount > 0 ? '仅凭拦截次数不生成正向背书，须逐条核实真拦/误拦/待核。' : null
   }
 
+  // Window bounds (used for both risk-event filtering and request summaries)
+  const rawWindowRequests = Array.isArray(factSet?.requests) ? factSet.requests : null
+  const winStartNum = v2ParseMs(windowStartMs)
+  const winEndNum = v2ParseMs(windowEndMs)
+
   // Collect explicit P0 risk events (e.g. wrong_env writes, hard policy violations)
   const riskEvents = []
   for (const d of evaluated) {
     for (const issue of d.m08.issues) {
+      if (issue?.triggersAlert === false) continue
+      if (winStartNum !== null || winEndNum !== null) {
+        const issueTs = v2ParseMs(issue?.ts ?? issue?.timestampMs ?? issue?.timestamp)
+        if (issueTs !== null) {
+          if (winStartNum !== null && issueTs < winStartNum) continue
+          if (winEndNum !== null && issueTs >= winEndNum) continue
+        }
+      }
       if (String(issue?.kind || '').toLowerCase() === 'wrong_env' || issue?.severity === 'P0') {
         riskEvents.push({
           severity: 'P0',
@@ -2446,9 +2482,6 @@ export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, wi
   }
 
   // Window-level resources & proxy sensitivity (if requests provided)
-  const rawWindowRequests = Array.isArray(factSet?.requests) ? factSet.requests : null
-  const winStartNum = v2ParseMs(windowStartMs)
-  const winEndNum = v2ParseMs(windowEndMs)
   const filteredWindowRequests = rawWindowRequests
     ? rawWindowRequests.filter(req => {
         if (winStartNum === null && winEndNum === null) return true
