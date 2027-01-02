@@ -169,6 +169,72 @@ function hasFinding(findings, idSubstr) {
   return (findings || []).some(f => String(f?.id || '').includes(idSubstr))
 }
 
+function isErrorStreakLoop(loop) {
+  if (!loop || typeof loop !== 'object') return false
+  const kind = String(loop.kind || '').toLowerCase()
+  if (kind === 'internal_error_streak' || kind === 'error' || kind === 'tool_error_streak') return true
+  return /^loop_err_/i.test(String(loop.id || loop.loopId || ''))
+}
+
+/**
+ * Resolves real rework/ping-pong loop count from Event Graph telemetry,
+ * excluding pure tool-error streaks (`internal_error_streak`) so they are
+ * not double-penalized alongside `rework.tool_error_loop`.
+ * Backward-compatible with legacy fixtures that only provide numeric `loopCount`.
+ */
+export function resolveReworkLoopCounts(eg, findings = []) {
+  const pingPongHit = hasFinding(findings, 'ping_pong_loop')
+  if (Array.isArray(eg?.loops)) {
+    const reworkKeys = new Set()
+    const errorKeys = new Set()
+    eg.loops.forEach((loop, idx) => {
+      if (!loop || typeof loop !== 'object') return
+      const kind = String(loop.kind || 'loop').toLowerCase()
+      const key = loop.sessionId
+        ? `${kind}:sid:${loop.sessionId}`
+        : (loop.id || loop.loopId ? `id:${loop.id || loop.loopId}` : `idx:${idx}`)
+      if (isErrorStreakLoop(loop)) errorKeys.add(key)
+      else reworkKeys.add(key)
+    })
+    const reworkLoopCount = reworkKeys.size > 0
+      ? reworkKeys.size
+      : (errorKeys.size === 0 && pingPongHit ? 1 : 0)
+    return { reworkLoopCount, excludedErrorLoopCount: errorKeys.size }
+  }
+
+  const rawLoopCount = num(eg?.loopCount)
+  const topIssues = Array.isArray(eg?.topIssues) ? eg.topIssues : []
+  if (rawLoopCount > 0 && topIssues.length > 0) {
+    const errorIds = new Set()
+    const reworkIds = new Set()
+    for (const issue of topIssues) {
+      if (!issue || typeof issue !== 'object') continue
+      const key = issue.loopId || issue.nodeId
+      if (!key) continue
+      if (issue.kind === 'error' || /^loop_err_/i.test(String(issue.loopId || ''))) {
+        errorIds.add(key)
+      } else if (issue.kind === 'loop' || /^loop_(?:pp|rw)_/i.test(String(issue.loopId || ''))) {
+        reworkIds.add(key)
+      }
+    }
+    if (errorIds.size > 0) {
+      if (!pingPongHit && reworkIds.size === 0) {
+        return { reworkLoopCount: 0, excludedErrorLoopCount: rawLoopCount }
+      }
+      const excluded = Math.min(rawLoopCount, errorIds.size)
+      return {
+        reworkLoopCount: Math.max(reworkIds.size, rawLoopCount - excluded),
+        excludedErrorLoopCount: excluded
+      }
+    }
+  }
+
+  return {
+    reworkLoopCount: rawLoopCount > 0 ? rawLoopCount : (pingPongHit ? 1 : 0),
+    excludedErrorLoopCount: 0
+  }
+}
+
 /**
  * Splits units into `run` vs `session` cohorts and flags trivial Q&A sessions
  * so non-engineering chatter never dilutes health scores.
@@ -253,7 +319,7 @@ export function scoreUnit(unit) {
   const consecutiveToolErrorMax = num(m.consecutiveToolErrorMax)
   const errorSessionCount = num(m.errorSessionCount)
   const abortedCount = num(m.abortedCount)
-  const loopCount = num(eg?.loopCount)
+  const { reworkLoopCount: effLoops, excludedErrorLoopCount } = resolveReworkLoopCounts(eg, findings)
 
   if (reworkTotal >= 2) {
     const denom = Math.max(1, cohort === 'run' ? dispatchCount : 2)
@@ -273,8 +339,6 @@ export function scoreUnit(unit) {
     }
   }
 
-  const pingPongHit = hasFinding(findings, 'ping_pong_loop')
-  const effLoops = loopCount > 0 ? loopCount : (pingPongHit ? 1 : 0)
   if (effLoops > 0) {
     deduct(reworkAcc, 'rework.ping_pong_loop', 'rework', 'loopCount', effLoops, 0, Math.min(25, effLoops * 12))
     addAnomaly(
@@ -706,6 +770,7 @@ export function scoreUnit(unit) {
       reworkTotal,
       maxChainDepth,
       loopCount: effLoops,
+      excludedErrorLoopCount,
       toolErrorCount,
       consecutiveToolErrorMax,
       errorSessionCount,

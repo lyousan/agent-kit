@@ -1133,3 +1133,266 @@ console.log(JSON.stringify({
     assert.match(res.stderr, /主仓重试拉取 Run 复盘失败/)
   }
 })
+
+test('v1.1 Gain 2a: deduplicates coordinator twin session:* run and promotes stronger committed codeOutput onto parent Orca Run', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const parentRun = structuredClone(base.runRetros.run_test_1)
+  parentRun.subject.id = 'run_hybrid_parent'
+  parentRun.subject.workspacePaths = [root]
+  parentRun.subject.coordinatorLink = { sessionId: 'coord-hybrid-1', status: 'bound_exact', compactionCount: 0 }
+  parentRun.facts.totalTokens = 60_000_000
+  parentRun.facts.estimatedCostUsd = 29.42
+  parentRun.codeOutput = {
+    attribution: 'uncommitted_only',
+    commitsCount: 0,
+    filesChanged: 7,
+    insertions: 199,
+    deletions: 0,
+    costPer100LinesUsd: 14.78
+  }
+
+  const coordTwin = structuredClone(base.runRetros.run_test_1)
+  coordTwin.subject.id = 'session:coord-hybrid-1'
+  coordTwin.subject.workspacePaths = [root]
+  delete coordTwin.subject.coordinatorLink
+  coordTwin.facts.totalTokens = 68_000_000
+  coordTwin.facts.estimatedCostUsd = 26.93
+  coordTwin.codeOutput = {
+    attribution: 'worktree_window',
+    commitsCount: 1,
+    filesChanged: 69,
+    insertions: 7394,
+    deletions: 9089,
+    committed: { commitsCount: 1, filesChanged: 62, insertions: 7195, deletions: 9089 },
+    costPer100LinesUsd: 0.16
+  }
+
+  const independentSessRun = structuredClone(base.runRetros.run_test_1)
+  independentSessRun.subject.id = 'session:independent-subagent-tree'
+  independentSessRun.subject.workspacePaths = [root]
+  delete independentSessRun.subject.coordinatorLink
+  independentSessRun.breakdowns.topSessions = [{ sessionId: 'independent-subagent-tree', sharePct: 100 }]
+  independentSessRun.breakdowns.bottlenecks = []
+  independentSessRun.codeOutput = {
+    attribution: 'worktree_window',
+    commitsCount: 1,
+    filesChanged: 3,
+    insertions: 80,
+    deletions: 20,
+    costPer100LinesUsd: 0.5
+  }
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 3,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_hybrid_parent', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:coord-hybrid-1', source: 'session', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:independent-subagent-tree', source: 'session', workspacePaths: [root] }
+      ]
+    },
+    sessions: {
+      items: [
+        { sessionId: 'coord-hybrid-1', runId: 'run_hybrid_parent', childSessionIds: ['native-sub-1'], totalTokens: 5_000_000 },
+        { ...base.sessions.items[1], sessionId: 'native-sub-1', parentSessionId: 'coord-hybrid-1' },
+        { ...base.sessions.items[1], sessionId: 'solo-unrelated-1' }
+      ],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: {
+      run_hybrid_parent: parentRun,
+      'session:coord-hybrid-1': coordTwin,
+      'session:independent-subagent-tree': independentSessRun
+    }
+  }
+  const bundleFile = join(outDir, 'v11-coord-twin.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  const ids = data.units.map(u => u.id).sort()
+  assert.deepEqual(ids, ['run_hybrid_parent', 'session:independent-subagent-tree', 'session:solo-unrelated-1'])
+
+  const parentUnit = data.units.find(u => u.id === 'run_hybrid_parent')
+  assert.equal(parentUnit.dimensions.roi, 100)
+  assert.equal(parentUnit.rawMetrics.codeAttribution, 'worktree_window')
+  assert.equal(parentUnit.rawMetrics.filesChanged, 69)
+  assert.equal(parentUnit.rawMetrics.totalChangedLines, 16483)
+  assert.equal(parentUnit.rawMetrics.costPer100LinesUsd, 0.18)
+  assert.ok(!parentUnit.deductions.some(d => d.id === 'roi.cost_per_100_lines'))
+})
+
+test('v1.1 Gain 2b: deduplicates child worker session:* runs and nested parentSessionId subagents without dropping independent sessions', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const base = makeBundle(root, root, { badRun: false })
+  const parentRun = structuredClone(base.runRetros.run_test_1)
+  parentRun.subject.id = 'run_parent_wave'
+  parentRun.subject.workspacePaths = [root]
+  parentRun.subject.coordinatorLink = { sessionId: 'coord-w6', status: 'bound_exact', compactionCount: 0 }
+  parentRun.breakdowns.topSessions = [{ sessionId: 'worker-top', sharePct: 40 }]
+  parentRun.dispatches = [{ dispatchId: 'd2', sessionId: 'worker-dispatch' }]
+  parentRun.codeOutput = {
+    attribution: 'worktree_window',
+    commitsCount: 5,
+    filesChanged: 20,
+    insertions: 600,
+    deletions: 100,
+    costPer100LinesUsd: 0.74
+  }
+
+  const mkChildWorkerRun = sid => {
+    const r = structuredClone(base.runRetros.run_test_1)
+    r.subject.id = `session:${sid}`
+    r.subject.workspacePaths = [root]
+    delete r.subject.coordinatorLink
+    r.facts.totalTokens = 12_000_000
+    r.breakdowns.topSessions = [{ sessionId: sid, sharePct: 100 }]
+    r.breakdowns.bottlenecks = []
+    r.codeOutput = { attribution: 'worktree_window', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 }
+    return r
+  }
+
+  const bundle = {
+    catalog: base.catalog,
+    runs: {
+      totalRunsCount: 4,
+      runs: [
+        { ...base.runs.runs[0], runId: 'run_parent_wave', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:worker-top', source: 'session', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:worker-dispatch', source: 'session', workspacePaths: [root] },
+        { ...base.runs.runs[0], runId: 'session:worker-linked', source: 'session', workspacePaths: [root] }
+      ]
+    },
+    sessions: {
+      items: [
+        { ...base.sessions.items[1], sessionId: 'worker-linked', worker: { runId: 'run_parent_wave' } },
+        { ...base.sessions.items[1], sessionId: 'nested-sub-of-dispatch', parentSessionId: 'worker-dispatch' },
+        { ...base.sessions.items[1], sessionId: 'solo-keep-me' }
+      ],
+      linkCoverage: { orcaSourceStatus: 'available' }
+    },
+    scopeRetro: null,
+    runRetros: {
+      run_parent_wave: parentRun,
+      'session:worker-top': mkChildWorkerRun('worker-top'),
+      'session:worker-dispatch': mkChildWorkerRun('worker-dispatch'),
+      'session:worker-linked': mkChildWorkerRun('worker-linked')
+    }
+  }
+  const bundleFile = join(outDir, 'v11-child-workers.json')
+  writeFileSync(bundleFile, JSON.stringify(bundle))
+
+  const res = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--bundle', bundleFile, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  const data = JSON.parse(res.stdout)
+  assert.deepEqual(data.units.map(u => u.id).sort(), ['run_parent_wave', 'session:solo-keep-me'])
+  assert.equal(data.flowCohort.count, 1)
+  assert.equal(data.standaloneCohort.count, 1)
+  assert.ok(!data.anomalies.some(a => a.code === 'high_spend_low_yield'))
+})
+
+test('v1.1 Gain 1 & 2 live enrichment: fetches run detail for truncated topIssues loops and hidden dispatches in scope & --run modes', t => {
+  const { root, outDir } = makeFixtureRepo(t)
+  const now = Date.now()
+  const fakeBin = join(outDir, 'fake-insighter-v11.mjs')
+  writeFileSync(fakeBin, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const now = ${now}
+if (args[0] === 'catalog') {
+  console.log(JSON.stringify({ projects: [{ id: 'proj-1', name: 'demo', path: ${JSON.stringify(root)} }], workspaces: [] }))
+  process.exit(0)
+}
+if (args[0] === 'runs') {
+  console.log(JSON.stringify({
+    totalRunsCount: 2,
+    runs: [
+      { runId: 'run_live_v11', source: 'orca', startedAt: now - 300_000, endedAt: now - 60_000, workerCount: 12, exactCount: 12, workspacePaths: [${JSON.stringify(root)}] },
+      { runId: 'session:worker-hidden-11', source: 'session', startedAt: now - 200_000, endedAt: now - 100_000, workerCount: 2, subagentCount: 1, exactCount: 2, workspacePaths: [${JSON.stringify(root)}] }
+    ]
+  }))
+  process.exit(0)
+}
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({ totalMatched: 0, items: [], linkCoverage: { orcaSourceStatus: 'available' } }))
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'run_live_v11') {
+  console.log(JSON.stringify({
+    run: { id: 'run_live_v11', coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact' } },
+    dispatches: [{ dispatchId: 'd11', sessionId: 'worker-hidden-11' }],
+    eventGraph: {
+      loops: [
+        { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_2', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_rw_3', kind: 'cross_agent_rework', rounds: 2 }
+      ]
+    }
+  }))
+  process.exit(0)
+}
+if (args[0] === 'retro' && args.includes('--run')) {
+  const rid = args[args.indexOf('--run') + 1]
+  if (rid === 'session:worker-hidden-11') {
+    console.log(JSON.stringify({
+      subject: { id: rid, label: 'Hidden worker', startedAt: now - 200_000, endedAt: now - 100_000, workspacePaths: [${JSON.stringify(root)}], linkCounts: { exact: 2, inferred: 0, unlinked: 0 } },
+      facts: { totalTokens: 10_000_000, estimatedCostUsd: 4.0, costCoveragePct: 100, wallMs: 100_000, llmMs: 60_000, toolMs: 40_000, waitMs: 0, sessionCount: 2, requestCount: 20, taskCount: 1, dispatchCount: 1, reworkTotal: 0, cacheHitRate: 0.9 },
+      breakdowns: { byRole: [], bottlenecks: [], topSessions: [{ sessionId: 'worker-hidden-11', sharePct: 100 }] },
+      eventGraphSummary: { loopCount: 0, coverage: { inboxAvailable: false, hasLegacyV6Files: false, truncated: false } },
+      findings: [],
+      codeOutput: { attribution: 'worktree_window', commitsCount: 0, filesChanged: 0, insertions: 0, deletions: 0 },
+      contextSamples: []
+    }))
+    process.exit(0)
+  }
+  console.log(JSON.stringify({
+    subject: { id: 'run_live_v11', label: 'Live v11 Run', startedAt: now - 300_000, endedAt: now - 60_000, workspacePaths: [${JSON.stringify(root)}], linkCounts: { exact: 12, inferred: 0, unlinked: 0 }, coordinatorLink: { sessionId: 'coord-1', status: 'bound_exact', compactionCount: 0 } },
+    facts: { totalTokens: 200_000, estimatedCostUsd: 1.0, costCoveragePct: 100, wallMs: 200_000, llmMs: 120_000, toolMs: 60_000, waitMs: 20_000, sessionCount: 12, requestCount: 20, taskCount: 4, dispatchCount: 12, reworkTotal: 2, followUpCount: 2, maxChainDepth: 2, toolErrorCount: 4, consecutiveToolErrorMax: 3, cacheHitRate: 0.9, parallelismRatio: 1.8 },
+    breakdowns: { byRole: [{ key: 'implementer', dispatches: 12 }], bottlenecks: [], topSessions: [{ sessionId: 'coord-1', sharePct: 50 }] },
+    eventGraphSummary: {
+      loopCount: 4,
+      topIssues: [
+        { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: '3x' },
+        { nodeId: 'e1', loopId: 'loop_err_1', kind: 'error', label: '3x' },
+        { nodeId: 'e2', loopId: 'loop_err_2', kind: 'error', label: '3x' }
+      ],
+      coverage: { inboxAvailable: true, hasLegacyV6Files: false, truncated: false }
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }, { id: 'rework_errors.tool_error_loop' }],
+    codeOutput: { attribution: 'worktree_window', commitsCount: 2, filesChanged: 5, insertions: 200, deletions: 20, costPer100LinesUsd: 0.45 },
+    contextSamples: []
+  }))
+  process.exit(0)
+}
+console.log('{}')
+`, { mode: 0o755 })
+
+  // Scope mode: hidden worker deduped + loops resolved to 1 rework (P1, exit 0)
+  const scopeRes = spawnSync(process.execPath, [
+    script, '--project', 'demo', '--since-hours', '24', '--until-hours', '0',
+    '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(scopeRes.status, 0, scopeRes.stderr)
+  const scopeData = JSON.parse(scopeRes.stdout)
+  assert.deepEqual(scopeData.units.map(u => u.id), ['run_live_v11'])
+  assert.equal(scopeData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(scopeData.units[0].rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(scopeData.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+
+  // Single --run mode also resolves loops accurately
+  const runRes = spawnSync(process.execPath, [
+    script, '--run', 'run_live_v11', '--insighter-bin', fakeBin, '--out', outDir, '--no-gh', '--no-ledger', '--json'
+  ], { encoding: 'utf8' })
+  assert.equal(runRes.status, 0, runRes.stderr)
+  const runData = JSON.parse(runRes.stdout)
+  assert.equal(runData.units[0].rawMetrics.loopCount, 1)
+  assert.equal(runData.units[0].rawMetrics.excludedErrorLoopCount, 3)
+})

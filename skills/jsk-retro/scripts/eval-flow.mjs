@@ -620,10 +620,22 @@ function selectRunsForDeepFetch(runs, maxRuns) {
   return arr.slice(0, maxRuns)
 }
 
-function collectRunSessionIds(report, extraSessionIds = null) {
+function collectCoordinatorSessionIds(report, runMeta = null) {
   const ids = new Set()
   if (report?.subject?.coordinatorLink?.sessionId) ids.add(report.subject.coordinatorLink.sessionId)
+  if (report?.subject?.coordinatorSessionId) ids.add(report.subject.coordinatorSessionId)
   for (const cl of report?.subject?.coordinatorLinks || []) if (cl?.sessionId) ids.add(cl.sessionId)
+  if (runMeta?.coordinatorSessionId) ids.add(runMeta.coordinatorSessionId)
+  return ids
+}
+
+function collectRunSessionIds(report, extraSessionIds = null, runMeta = null) {
+  const ids = collectCoordinatorSessionIds(report, runMeta)
+  for (const sid of report?.subject?.sessionIds || []) if (sid) ids.add(sid)
+  for (const sid of report?.sessionIds || []) if (sid) ids.add(sid)
+  for (const sid of report?._dispatchSessionIds || []) if (sid) ids.add(sid)
+  for (const d of report?.dispatches || []) if (d?.sessionId) ids.add(d.sessionId)
+  for (const sid of runMeta?.sessionIds || []) if (sid) ids.add(sid)
   for (const row of report?.breakdowns?.topSessions || []) if (row?.sessionId) ids.add(row.sessionId)
   for (const row of report?.breakdowns?.bottlenecks || []) if (row?.sessionId) ids.add(row.sessionId)
   for (const cs of report?.contextSamples || []) if (cs?.sessionId) ids.add(cs.sessionId)
@@ -631,6 +643,92 @@ function collectRunSessionIds(report, extraSessionIds = null) {
     for (const sid of extraSessionIds) if (sid) ids.add(sid)
   }
   return ids
+}
+
+function isStrongerCommittedCodeOutput(parentCode, twinCode) {
+  if (!twinCode || !twinCode.attribution || twinCode.attribution === 'unavailable' || twinCode.attribution === 'uncommitted_only') {
+    return false
+  }
+  const twinCommits = Number(twinCode.committed?.commitsCount ?? twinCode.commitsCount ?? 0)
+  const twinLines = Number(twinCode.insertions || 0) + Number(twinCode.deletions || 0)
+  if (twinCommits <= 0 || twinLines <= 0) return false
+  const parentCommits = Number(parentCode?.committed?.commitsCount ?? parentCode?.commitsCount ?? 0)
+  const parentIsWeak = !parentCode ||
+    !parentCode.attribution ||
+    parentCode.attribution === 'unavailable' ||
+    parentCode.attribution === 'uncommitted_only' ||
+    (parentCommits === 0 && Number(parentCode.filesChanged || 0) === 0)
+  return parentIsWeak
+}
+
+function mergeTwinCodeOutput(parentReport, twinReports) {
+  let best = parentReport.codeOutput || null
+  let bestLines = Number(best?.insertions || 0) + Number(best?.deletions || 0)
+  let mergedFrom = null
+  for (const twin of twinReports || []) {
+    const twinCode = twin?.codeOutput || null
+    if (!isStrongerCommittedCodeOutput(parentReport.codeOutput || null, twinCode)) continue
+    const twinLines = Number(twinCode.insertions || 0) + Number(twinCode.deletions || 0)
+    if (!mergedFrom || twinLines > bestLines) {
+      best = twinCode
+      bestLines = twinLines
+      mergedFrom = String(twin.subject?.id || '').replace(/^session:/, '') || null
+    }
+  }
+  if (!mergedFrom || !best) return parentReport.codeOutput || null
+  const parentCost = typeof parentReport.facts?.estimatedCostUsd === 'number'
+    ? parentReport.facts.estimatedCostUsd
+    : null
+  const costPer100LinesUsd = parentCost !== null && bestLines > 0
+    ? Math.round((parentCost / (bestLines / 100)) * 100) / 100
+    : (typeof best.costPer100LinesUsd === 'number' ? best.costPer100LinesUsd : null)
+  return {
+    ...best,
+    costPer100LinesUsd,
+    mergedFromSessionId: mergedFrom
+  }
+}
+
+function enrichRunReportFromDetail(runner, runId, report, { needLoops = false, needDispatches = false } = {}) {
+  if (!needLoops && !needDispatches) return
+  const args = ['run', runId, ...(needLoops ? ['--detail', 'full', '--include-event-graph'] : []), '--json']
+  const res = callInsighter(runner, args, { timeout: 25_000 })
+  if (!res.ok || !res.data || typeof res.data !== 'object') return
+  const detail = res.data
+  if (Array.isArray(detail.eventGraph?.loops)) {
+    report.eventGraphSummary = {
+      ...(report.eventGraphSummary || {}),
+      loops: detail.eventGraph.loops
+    }
+  }
+  if (Array.isArray(detail.dispatches) && detail.dispatches.length > 0) {
+    const sids = new Set(Array.isArray(report._dispatchSessionIds) ? report._dispatchSessionIds : [])
+    for (const d of detail.dispatches) if (d?.sessionId) sids.add(d.sessionId)
+    if (sids.size > 0) report._dispatchSessionIds = [...sids]
+  }
+  if (detail.run?.coordinatorLink?.sessionId && !report.subject?.coordinatorLink?.sessionId) {
+    report.subject = { ...(report.subject || {}), coordinatorLink: detail.run.coordinatorLink }
+  }
+  if (Array.isArray(detail.run?.coordinatorLinks) && detail.run.coordinatorLinks.length > 0) {
+    const existing = Array.isArray(report.subject?.coordinatorLinks) ? report.subject.coordinatorLinks : []
+    const seen = new Set(existing.map(c => c?.sessionId).filter(Boolean))
+    const merged = [...existing]
+    for (const cl of detail.run.coordinatorLinks) {
+      if (cl?.sessionId && !seen.has(cl.sessionId)) {
+        seen.add(cl.sessionId)
+        merged.push(cl)
+      }
+    }
+    report.subject = { ...(report.subject || {}), coordinatorLinks: merged }
+  }
+}
+
+function needsLoopDetail(report) {
+  const eg = report?.eventGraphSummary
+  if (!eg || !(Number(eg.loopCount || 0) > 0)) return false
+  if (Array.isArray(eg.loops) || Array.isArray(report?.eventGraph?.loops)) return false
+  const topIssues = Array.isArray(eg.topIssues) ? eg.topIssues : []
+  return topIssues.length >= 3 || Number(eg.loopCount) > topIssues.length
 }
 
 function eventMatchesUnitRun(ev, runId) {
@@ -722,14 +820,11 @@ function aggregateJskForSessions(sessionIds, localEvidence, { runId = null, skil
   }
 }
 
-function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false, extraSessionIds = null } = {}) {
+function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { worktreeDeleted = false, extraSessionIds = null, codeOutputOverride = null } = {}) {
   const f = report.facts || {}
   const sub = report.subject || {}
-  const sids = collectRunSessionIds(report, extraSessionIds)
-  const coordSids = new Set([
-    sub.coordinatorLink?.sessionId,
-    ...(sub.coordinatorLinks || []).map(c => c?.sessionId)
-  ].filter(Boolean))
+  const sids = collectRunSessionIds(report, extraSessionIds, runMeta)
+  const coordSids = collectCoordinatorSessionIds(report, runMeta)
 
   const jsk = aggregateJskForSessions(sids, localEvidence, { runId: sub.id || null, skillsLock })
   // Coordinator compaction fallback from orca-insighter link watermark
@@ -794,7 +889,7 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     (wsPaths.length > 0 && wsPaths.some(p => !existsSync(p))) ||
     (runMeta?._recoveredFromSessions && wsPaths.length === 0)
   )
-  let normalizedCodeOutput = report.codeOutput || null
+  let normalizedCodeOutput = codeOutputOverride || report.codeOutput || null
   if (hasMissingWorkspace && normalizedCodeOutput && normalizedCodeOutput.attribution !== 'unavailable') {
     const isDirtyFallbackOnly = normalizedCodeOutput.attribution === 'uncommitted_only'
     const isEmptyFallbackWindow = Number(normalizedCodeOutput.filesChanged || 0) === 0 && Number(normalizedCodeOutput.commitsCount || 0) === 0
@@ -852,7 +947,9 @@ function buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, { wor
     },
     linkCounts,
     coordinatorLink: sub.coordinatorLink || null,
-    eventGraphSummary: report.eventGraphSummary || null,
+    eventGraphSummary: Array.isArray(report.eventGraph?.loops) && !Array.isArray(report.eventGraphSummary?.loops)
+      ? { ...(report.eventGraphSummary || {}), loops: report.eventGraph.loops }
+      : (report.eventGraphSummary || null),
     findings: report.findings || [],
     codeOutput: normalizedCodeOutput,
     jsk: { ...jsk, coordinatorSessionCount: coordSids.size }
@@ -963,30 +1060,158 @@ export function evaluateFromBundle({
     : rawSessItems
 
   const linkedSessionIdsByRunId = new Map()
-  for (const item of sessItems) {
+  const addLinked = (rid, sid) => {
+    if (!rid || !sid) return
+    let s = linkedSessionIdsByRunId.get(rid)
+    if (!s) linkedSessionIdsByRunId.set(rid, s = new Set())
+    s.add(sid)
+  }
+  const sessById = new Map()
+  for (const item of rawSessItems) {
     if (!item?.sessionId) continue
-    const rids = [item.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean)
+    sessById.set(item.sessionId, item)
+    const rids = [item.runId, item.worker?.runId, ...(Array.isArray(item.linkRunIds) ? item.linkRunIds : [])].filter(Boolean)
     for (const rid of rids) {
-      let s = linkedSessionIdsByRunId.get(rid)
-      if (!s) linkedSessionIdsByRunId.set(rid, s = new Set())
-      s.add(item.sessionId)
+      addLinked(rid, item.sessionId)
+      for (const cid of item.childSessionIds || []) addLinked(rid, cid)
     }
   }
 
+  // Deduplicate child/coordinator `session:*` runs against parent Orca Runs in the same window
+  const orcaRunRetros = runRetroList.filter(r => !String(r.subject?.id || '').startsWith('session:'))
+  const sessionRunRetros = runRetroList.filter(r => String(r.subject?.id || '').startsWith('session:'))
+  const orcaRunIds = new Set(orcaRunRetros.map(r => r.subject.id))
+  const orcaOwnedByRunId = new Map()
+  const orcaCoordByRunId = new Map()
+  const orcaOwnerBySessionId = new Map()
+  const registerOrcaSession = (runId, sid) => {
+    if (!runId || !sid) return false
+    let set = orcaOwnedByRunId.get(runId)
+    if (!set) orcaOwnedByRunId.set(runId, set = new Set())
+    const added = !set.has(sid)
+    set.add(sid)
+    if (!orcaOwnerBySessionId.has(sid)) orcaOwnerBySessionId.set(sid, runId)
+    return added
+  }
+
+  for (const report of orcaRunRetros) {
+    const rid = report.subject.id
+    const runMeta = runsIndex.get(rid) || null
+    const coordSet = collectCoordinatorSessionIds(report, runMeta)
+    orcaCoordByRunId.set(rid, coordSet)
+    for (const sid of collectRunSessionIds(report, linkedSessionIdsByRunId.get(rid) || null, runMeta)) {
+      registerOrcaSession(rid, sid)
+    }
+  }
+
+  // Transitive parentSessionId / childSessionIds closure so subagents inherit parent Orca Run ownership
+  let closureChanged = true
+  while (closureChanged) {
+    closureChanged = false
+    for (const item of rawSessItems) {
+      if (!item?.sessionId) continue
+      const parentOwner = item.parentSessionId ? orcaOwnerBySessionId.get(item.parentSessionId) : null
+      if (parentOwner && registerOrcaSession(parentOwner, item.sessionId)) closureChanged = true
+      const selfOwner = orcaOwnerBySessionId.get(item.sessionId)
+      if (selfOwner && Array.isArray(item.childSessionIds)) {
+        for (const cid of item.childSessionIds) {
+          if (registerOrcaSession(selfOwner, cid)) closureChanged = true
+        }
+      }
+    }
+  }
+
+  const coordTwinsByRunId = new Map()
+  const keptSessionRunRetros = []
+  for (const sReport of sessionRunRetros) {
+    const rootSid = String(sReport.subject.id).slice('session:'.length)
+    let ownerRunId = orcaOwnerBySessionId.get(rootSid) || null
+    if (!ownerRunId) {
+      const sItem = sessById.get(rootSid)
+      const directRids = [
+        sReport.subject?.runId,
+        sItem?.runId,
+        sItem?.worker?.runId,
+        ...(Array.isArray(sItem?.linkRunIds) ? sItem.linkRunIds : [])
+      ].filter(Boolean)
+      ownerRunId = directRids.find(rid => orcaRunIds.has(rid)) || null
+      if (!ownerRunId && sReport.subject?.parentSessionId) {
+        ownerRunId = orcaOwnerBySessionId.get(sReport.subject.parentSessionId) || null
+      }
+    }
+    if (ownerRunId && !targetRunId) {
+      registerOrcaSession(ownerRunId, rootSid)
+      for (const sid of collectRunSessionIds(sReport, linkedSessionIdsByRunId.get(sReport.subject.id) || null, runsIndex.get(sReport.subject.id) || null)) {
+        registerOrcaSession(ownerRunId, sid)
+      }
+      if (orcaCoordByRunId.get(ownerRunId)?.has(rootSid)) {
+        let arr = coordTwinsByRunId.get(ownerRunId)
+        if (!arr) coordTwinsByRunId.set(ownerRunId, arr = [])
+        arr.push(sReport)
+      }
+    } else {
+      keptSessionRunRetros.push(sReport)
+    }
+  }
+
+  const activeRunRetros = [...orcaRunRetros, ...keptSessionRunRetros]
   const runSessionIds = new Set()
   const units = []
 
-  for (const report of runRetroList) {
-    const extraSids = linkedSessionIdsByRunId.get(report.subject.id) || null
-    for (const sid of collectRunSessionIds(report, extraSids)) runSessionIds.add(sid)
-    units.push(buildUnitFromRunRetro(report, runsIndex.get(report.subject.id) || null, localEvidence, skillsLock, { worktreeDeleted, extraSessionIds: extraSids }))
+  for (const report of orcaRunRetros) {
+    const rid = report.subject.id
+    const runMeta = runsIndex.get(rid) || null
+    const extraSids = orcaOwnedByRunId.get(rid) || null
+    for (const sid of collectRunSessionIds(report, extraSids, runMeta)) runSessionIds.add(sid)
+    const twins = coordTwinsByRunId.get(rid) || null
+    const promotedCode = twins ? mergeTwinCodeOutput(report, twins) : null
+    units.push(buildUnitFromRunRetro(report, runMeta, localEvidence, skillsLock, {
+      worktreeDeleted,
+      extraSessionIds: extraSids,
+      codeOutputOverride: promotedCode
+    }))
+  }
+
+  for (const sReport of keptSessionRunRetros) {
+    const rid = sReport.subject.id
+    const rootSid = String(rid).slice('session:'.length)
+    const runMeta = runsIndex.get(rid) || null
+    const extraSids = linkedSessionIdsByRunId.get(rid) || null
+    if (rootSid) runSessionIds.add(rootSid)
+    for (const sid of collectRunSessionIds(sReport, extraSids, runMeta)) runSessionIds.add(sid)
+    units.push(buildUnitFromRunRetro(sReport, runMeta, localEvidence, skillsLock, {
+      worktreeDeleted,
+      extraSessionIds: extraSids
+    }))
+  }
+
+  // Propagate parentSessionId / childSessionIds closure onto runSessionIds for standalone filtering
+  let standaloneClosure = true
+  while (standaloneClosure) {
+    standaloneClosure = false
+    for (const item of rawSessItems) {
+      if (!item?.sessionId) continue
+      if (item.parentSessionId && runSessionIds.has(item.parentSessionId) && !runSessionIds.has(item.sessionId)) {
+        runSessionIds.add(item.sessionId)
+        standaloneClosure = true
+      }
+      if (runSessionIds.has(item.sessionId) && Array.isArray(item.childSessionIds)) {
+        for (const cid of item.childSessionIds) {
+          if (cid && !runSessionIds.has(cid)) {
+            runSessionIds.add(cid)
+            standaloneClosure = true
+          }
+        }
+      }
+    }
   }
 
   if (!targetRunId) {
     for (const item of sessItems) {
       if (!item?.sessionId) continue
       if (runSessionIds.has(item.sessionId)) continue
-      if (item.runId || (Array.isArray(item.linkRunIds) && item.linkRunIds.length > 0)) continue
+      if (item.parentSessionId && runSessionIds.has(item.parentSessionId)) continue
+      if (item.runId || item.worker?.runId || (Array.isArray(item.linkRunIds) && item.linkRunIds.length > 0)) continue
       units.push(buildUnitFromStandaloneSession(item, localEvidence, skillsLock))
     }
   }
@@ -1018,14 +1243,13 @@ export function evaluateFromBundle({
   const runUnits = units.filter(u => u.kind === 'run')
   const codeAvailCount = runUnits.filter(u => u.codeOutput && u.codeOutput.attribution && u.codeOutput.attribution !== 'unavailable').length
 
-  const orcaRunRetros = runRetroList.filter(r => !String(r.subject?.id || '').startsWith('session:'))
   const egCov = {
     inboxAvailable: orcaRunRetros.length ? orcaRunRetros.every(r => r.eventGraphSummary?.coverage?.inboxAvailable !== false) : true,
-    hasLegacyV6Files: runRetroList.some(r => Boolean(r.eventGraphSummary?.coverage?.hasLegacyV6Files)),
-    truncated: runRetroList.some(r => Boolean(r.eventGraphSummary?.coverage?.truncated))
+    hasLegacyV6Files: activeRunRetros.some(r => Boolean(r.eventGraphSummary?.coverage?.hasLegacyV6Files)),
+    truncated: activeRunRetros.some(r => Boolean(r.eventGraphSummary?.coverage?.truncated))
   }
 
-  const costCovs = runRetroList.map(r => r.facts?.costCoveragePct).filter(v => typeof v === 'number')
+  const costCovs = activeRunRetros.map(r => r.facts?.costCoveragePct).filter(v => typeof v === 'number')
   let avgCostCov = costCovs.length
     ? costCovs.reduce((s, v) => s + v, 0) / costCovs.length
     : null
@@ -1360,6 +1584,9 @@ function main() {
         }
         report = retry.data
       }
+      if (needsLoopDetail(report)) {
+        enrichRunReportFromDetail(runner, values.run, report, { needLoops: true })
+      }
       bundle = { catalog, runs: { runs: [] }, sessions: { items: [] }, scopeRetro: null, runRetros: { [values.run]: report } }
       runsTotal = 1
       runsSelected = 1
@@ -1514,6 +1741,19 @@ function main() {
         } else {
           const errDetail = !rr.ok ? (rr.error || 'unknown') : `subject.id=${rr.data?.subject?.id || 'missing'}`
           failedRunFetches.push({ runId: r.runId, error: errDetail })
+        }
+      }
+      const hasSessionCandidates = selected.some(r => String(r.runId).startsWith('session:')) || mergedSessions.length > 0
+      for (const [rid, report] of Object.entries(runRetros)) {
+        const isOrcaRun = !String(rid).startsWith('session:')
+        const topCount = Array.isArray(report.breakdowns?.topSessions) ? report.breakdowns.topSessions.length : 0
+        const needLoops = needsLoopDetail(report)
+        const needDispatches = isOrcaRun && hasSessionCandidates && (
+          Number(report.facts?.sessionCount || 0) > topCount ||
+          Number(report.facts?.dispatchCount || 0) > topCount
+        )
+        if (needLoops || needDispatches) {
+          enrichRunReportFromDetail(runner, rid, report, { needLoops, needDispatches })
         }
       }
       if (selected.length > 0 && failedRunFetches.length === selected.length) {

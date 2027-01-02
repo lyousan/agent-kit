@@ -520,3 +520,93 @@ test('R9 Round 3: later 48h window removes ALL overlapping prior daily entries [
   assert.equal(ev.trend.deltaVsBaseline, -3)
   assert.equal(ev.alert.exitCode, 0)
 })
+
+test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping real cross_agent_rework, tool_error_loop, and legacy loopCount', () => {
+  // 1. Mixed loops (3 internal_error_streak + 1 cross_agent_rework, mirrors bodapi run_8b5075f4ccd0)
+  const mixed = scoreUnit(makeHealthyRun({
+    id: 'run_mixed_loops',
+    metrics: { ...makeHealthyRun().metrics, toolErrorCount: 4, consecutiveToolErrorMax: 3 },
+    eventGraphSummary: {
+      loopCount: 4,
+      loops: [
+        { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_2', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_rw_3', kind: 'cross_agent_rework', rounds: 2 }
+      ]
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }, { id: 'rework_errors.tool_error_loop' }]
+  }))
+  assert.equal(mixed.rawMetrics.loopCount, 1)
+  assert.equal(mixed.rawMetrics.excludedErrorLoopCount, 3)
+  assert.equal(mixed.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 12)
+  assert.equal(mixed.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P1')
+  assert.ok(mixed.deductions.some(d => d.id === 'rework.tool_error_loop'))
+  assert.ok(mixed.anomalies.some(a => a.code === 'tool_error_streak'))
+
+  // 2. Only internal_error_streak loops -> 0 ping_pong_loop deduction, tool_error_loop still independent
+  const errorOnly = scoreUnit(makeHealthyRun({
+    id: 'run_err_loops_only',
+    metrics: { ...makeHealthyRun().metrics, toolErrorCount: 3, consecutiveToolErrorMax: 3 },
+    eventGraphSummary: {
+      loopCount: 2,
+      loops: [
+        { id: 'loop_err_0', kind: 'internal_error_streak', rounds: 3 },
+        { id: 'loop_err_1', kind: 'internal_error_streak', rounds: 3 }
+      ]
+    },
+    findings: [{ id: 'rework_errors.tool_error_loop' }]
+  }))
+  assert.equal(errorOnly.rawMetrics.loopCount, 0)
+  assert.equal(errorOnly.rawMetrics.excludedErrorLoopCount, 2)
+  assert.ok(!errorOnly.deductions.some(d => d.id === 'rework.ping_pong_loop'))
+  assert.ok(!errorOnly.anomalies.some(a => a.code === 'review_or_ping_pong_loop'))
+  assert.ok(errorOnly.deductions.some(d => d.id === 'rework.tool_error_loop'))
+
+  // 3. topIssues fallback (when retro DTO lacks loops array)
+  const topIssuesMixed = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 4,
+      topIssues: [
+        { nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: '3 consecutive failures' },
+        { nodeId: 'e1', loopId: 'loop_err_1', kind: 'error', label: '3 consecutive failures' },
+        { nodeId: 'e2', loopId: 'loop_err_2', kind: 'error', label: '3 consecutive failures' }
+      ]
+    },
+    findings: [{ id: 'rework_errors.ping_pong_loop' }]
+  }))
+  assert.equal(topIssuesMixed.rawMetrics.loopCount, 1)
+  assert.equal(topIssuesMixed.rawMetrics.excludedErrorLoopCount, 3)
+
+  const topIssuesErrOnly = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 1,
+      topIssues: [{ nodeId: 'e0', loopId: 'loop_err_0', kind: 'error', label: '3 consecutive failures' }]
+    },
+    findings: []
+  }))
+  assert.equal(topIssuesErrOnly.rawMetrics.loopCount, 0)
+  assert.equal(topIssuesErrOnly.rawMetrics.excludedErrorLoopCount, 1)
+
+  // 4. Duplicate cross-dispatch sessionId on rework loops dedupes cleanly
+  const dupSessionLoop = scoreUnit(makeHealthyRun({
+    eventGraphSummary: {
+      loopCount: 2,
+      loops: [
+        { id: 'loop_rw_0', kind: 'cross_agent_rework', sessionId: 'sess-dup' },
+        { id: 'loop_rw_1', kind: 'cross_agent_rework', sessionId: 'sess-dup' }
+      ]
+    }
+  }))
+  assert.equal(dupSessionLoop.rawMetrics.loopCount, 1)
+
+  // 5. Legacy numeric loopCount without loops/topIssues preserves backward compatibility
+  const legacy = scoreUnit(makeHealthyRun({
+    eventGraphSummary: { loopCount: 2 },
+    findings: []
+  }))
+  assert.equal(legacy.rawMetrics.loopCount, 2)
+  assert.equal(legacy.rawMetrics.excludedErrorLoopCount, 0)
+  assert.equal(legacy.deductions.find(d => d.id === 'rework.ping_pong_loop')?.penalty, 24)
+  assert.equal(legacy.anomalies.find(a => a.code === 'review_or_ping_pong_loop')?.severity, 'P0')
+})
