@@ -1,63 +1,61 @@
-# /jsk-retro 评分公式与归因口径（v1.0.0）
+# /jsk-retro 评分公式与口径契约（v2.0.0）
 
-对应实现：`scripts/score-engine.mjs`（`FORMULA_VERSION = '1.0.0'`，纯确定性、零 I/O）。调整权重或阈值必须递增 `FORMULA_VERSION`，账本保留原始 `rawMetrics` 供未来重算。
+对应实现：`scripts/score-engine.mjs`（`FORMULA_VERSION = '2.0.0'`，纯确定性、零 I/O）。`eval-flow.mjs`（CLI / JSON / Markdown）、`render-html.mjs`（离线交互 HTML 内联复用）与 `ledger.jsonl` 共用同一份评分与时间轴语义。
 
-## 1. 分群与轻问答过滤
+## 1. 五维十项绝对评分契约
 
-- **`run`（jsk 编排主群）**：Orca 编排 Run，或包含 `dispatchCount >= 1` / `subagentCount >= 1` 的会话 Run。
-- **`session`（独立工程会话对照）**：未归属任何 Run 的普通会话；不适用项（无绑定且无 `events.jsonl` 时的 `flow` 维度）标 `N/A` 并对其余维度重归一化。
-- **轻问答过滤**：仅对 `session` 群生效；满足 `(turnCount < 3 && requestCount < 4)` 或 `(totalTokens < 15_000 && filesChanged === 0 && toolMs === 0 && toolErrorCount === 0)` 时单列 `excludedTrivialCount`，不稀释工程分。
-- **投入加权聚合**：`weight = max(1, log10(max(10_000, totalTokens)) + (dispatchCount || 1))`；强制同显 **P25** 与 **最低崩盘单元分**，防止平均数掩盖事故。
+主分衡量选中范围内**已合入交付的过程质量**（主键 `repo#prNumber`，按实际合入时间入窗再向前追溯整笔交付）。先在共同样本内汇总分子与分母：子项得分 `100 × 分子 / 分母`，贡献 `权重 × 分子 / 分母`；维度得分 `100 × 贡献和 / 维权重`；总分取全部贡献之和（未舍入计算后最终保留 1 位小数）。严禁平均已舍入的 PR / Flow / 项目分。
 
-## 2. 五维权重与封顶扣分表（单维 0–100）
+| 维度（权重） | 子项 | 权重 | 分子 / 分母与判定 |
+| --- | --- | ---: | --- |
+| 首次质量与返修（25） | M01 首审通过 | 10 | 首次正式独审获准 PR / 有首审结论 PR（多任务须全部获准） |
+| | M02 首修关闭原阻塞 | 8 | 首次独立复审核销的首审原始反例数 / 首审阻塞总数（部分关闭留在分母；新增回归与既有问题单列） |
+| | M03 二审通过 | 7 | 首轮返修后首次复审获准 PR / 有首次复审 PR |
+| 交付保障（20） | M04 独审与合入同树 | 10 | 最终独审候选 Git tree === 合入 tree 的 PR / 两树已核对 PR |
+| | M05 门禁与合入同树 | 10 | 最终 Merge Gate PASS 的 tree === 合入 tree 的 PR / 两树已核对 PR（仅 CI 绿灯或 PASS 字样均待核） |
+| 执行效率（25） | M06 首版新增 token 占比 | 12.5 | 首版新增 token /（首版 + 返修新增 token） |
+| | M07 首版代理工时占比 | 12.5 | 首版代理工时 /（首版 + 返修代理工时），按毫秒汇总 |
+| 编排质量（15） | M08 协调连续性 | 7.5 | 已核连续 PR / 已复核协调链 PR（串 Run、错误环境、误拦交接、中断人工重接计受阻） |
+| | M09 末轮独审凭证 | 7.5 | 末批功能/测试/CI 修订有独立核销 PR / 适用 PR（纯同步看 M04；获准协调复核单列例外且计未达标） |
+| Owner 负担（15） | M10 追加介入折算 | 15 | 交付数 /（交付数 + 跨 PR 按消息 ID 去重的追加介入轮次） |
 
-| 维度 | 权重 | 核心指标与封顶扣分 |
-| --- | :---: | --- |
-| `rework`（返工与收敛） | 25% | 续派/重试率与链深（`≤-30`）；Event Graph 审修/返工往返循环（`ping_pong_loop`，`≤-25`，不含 `internal_error_streak` 避免与 `tool_error_loop` 双重扣分）；工具报错连续失败/高报错率（`≤-25`）；异常终止/中止会话（`≤-20`） |
-| `context`（上下文与执行卫生） | 20% | 压缩次数与人均压缩（`≤-30`）；峰值水位（`≤-25`）；缓存低命中/悬崖（`≤-25`）；Tool I/O 膨胀（`≤-15`）；初始开销过高（`≤-12`） |
-| `efficiency`（编排与时效） | 20% | 内部等待占比（**剔除 `humanGateMs`**，`≤-30`）+ `failed_preflight`（`≤-25`，合并封顶 `-35`）；Tool 耗时畸高（`≤-15`）；多任务低并行（`≤-15`）；单点关键路径瓶颈（`-8`） |
-| `flow`（Flow 纪律与护栏） | 20% | 护栏成功拦截记**正向背书**仅扣极轻摩擦（`≤-8`）；Coordinator 未交接即压缩（`-18`，P0）；交接失败（`-12`）；技能漂移（`-15`，P0）；Coordinator 失联（`-10`）；缺 `<!-- meta -->` 标注（`≤-15`）；未关联 dispatch（`≤-15`）；checkpoint 冲突 ≥2（`-8`）；Merge Gate 拦截漂移记正向背书（`-2`），硬阻塞 ≥2（`-6`） |
-| `roi`（产出与成本 ROI） | 15% | **Worktree 已删且 `codeOutput.attribution === 'unavailable'` 时跳过产出类扣分**。否则：高消耗零改动（`-25`）；百行成本 ≥$5（`≤-25`）；大改动无测试（`-10`）；小改动重编排（`-10`）；单节点消耗集中（`-8`）；Scout 滥用旗舰模型 >$2（`-10`） |
+### 共同样本、缺失与区间例外
 
-## 3. 独立证据置信度（不混入健康分）
+- **全首审获准**：整个共同样本均首审通过时，M02、M03 不适用，M01 承接该维全部 25 分；混合样本中 M02、M03 仅取适用对象并保留原权重。
+- **共同样本剔除**：缺必需凭证、分母不可确定、时长无有效观测、混合会话无法拆分或已知返修无法量化时，整笔移出共同样本（保留在全量矩阵并标原因）。部分覆盖显示 `样本综合评分 n/N`；零共同样本显示 `待补证`；无合入显示 `无合入`。
+- **单选 Session**：不继承整笔 PR 评分，显示 `会话范围（不继承 PR 评分）` 与会话代理工时排行。
+- **M09 唯一区间例外**：已核最后一批修订仅待补独立复验回执（`pending_receipt`）时保留该 PR，输出上下界区间，差值为 `7.5 × 待补笔数 / 共同样本数`，两端均从未舍入值计算后留 1 位。
+- **成功裁决**：`APPROVE` / `APPROVE_WITH_NOTES` 视为获准；`REQUEST_CHANGES` / `INCOMPLETE` 视为未获准；无回执待核。
 
-满分 100，**`≥80` High / `≥55` Medium / `<55` Low**：
+## 2. 三层计量边界与代理工时估算
 
-- `orcaSourceStatus`（`unavailable -30` / `partial -12`）
-- 精确关联率 `exactLinkRatio`（`<50% -22` / `<80% -10`）
-- 费用定价覆盖率 `costCoveragePct`（`<40% -15` / `<80% -8`）
-- 缺失 `events.jsonl` 埋点（`-12`，平滑回退 `.meta.json`/`.lock`）
-- `run` 单元 `codeOutput` 不可用占比（`<40% -12` / `<80% -6`）
-- Event Graph 盲区（`inboxAvailable=false -8` / `legacyV6 -6` / `truncated -5`）
-- Run 采样触帽（`-5`）；GitHub 增强不可用（`-5`）
+| 读数 | 边界与用途 |
+| --- | --- |
+| 窗内资源 | 按请求发生时刻入窗（含未合入、协调、审查、验证、重试及归属待核），衡量该时间段实际花销 |
+| 交付直接投入 | 窗内合入 PR 回溯首版与返修直接投入（允许跨窗、不增加本窗费用），用于 M06/M07 |
+| 交付历时 | 首版第一条关联请求至 Git 合入（`window` 截窗 / `full` 追溯全程），用于耗时瓶颈定位 |
 
-## 4. 异常签名目录与默认归属桶
+- **Token 口径**：`added = inputTokens + outputTokens + cacheWriteTokens`（`inputTokens` 不含缓存，`reasoningTokens` 已在 `outputTokens` 内）；`cacheReadTokens` 单列不计入新增；禁止自建价格表，缺价请求标 `null`（未知）。
+- **代理工时（须标“估算”）**：同会话按请求时间去重排序，取 `0 < Δ ≤ 120,000 ms`，**先判完整间隔再按窗口边界剪裁**；并集时长去重并行重叠，平均活跃并发 = `totalMs / unionMs`。同步输出剔除段数及 **60 / 120 / 300 秒敏感性复算**（固定共同样本时仅 M07 随上限变化）。
 
-| 异常代码 | 严重度 | 默认归属桶 |
-| --- | :---: | --- |
-| `coordinator_guard_miss_or_compaction` | P0 | `agent-kit 规则/脚本缺陷` |
-| `skill_drift_detected` | P0 | `agent-kit 规则/脚本缺陷` |
-| `handoff_failed` | P1 | `agent-kit 规则/脚本缺陷` |
-| `compaction_spiral` | P0/P1 | `agent-kit 流程过重/错配` |
-| `initial_overhead_bloat` | P1/P2 | `agent-kit 流程过重/错配` |
-| `process_overkill_or_tier_mismatch` | P2 | `agent-kit 流程过重/错配` |
-| `tool_error_streak` | P0/P1 | `目标项目仓规/守卫缺失` |
-| `tool_io_flood` | P1/P2 | `目标项目仓规/守卫缺失` |
-| `cache_cliff_or_low_hit` | P0/P1 | `orca-insighter / Orca 上游` |
-| `preflight_or_internal_wait_block` | P0/P1/P2 | `orca-insighter / Orca 上游` |
-| `errored_or_aborted_session` | P0/P1 | `执行模型能力/偶发` |
-| `rework_chain_elevated` | P0/P1 | `人工派工/需求边界不清` |
-| `review_or_ping_pong_loop` | P0/P1 | `人工派工/需求边界不清` |
-| `meta_attribution_gap` / `high_spend_low_yield` / `low_parallelism_or_bottleneck` | P1/P2 | `人工派工/需求边界不清` |
+## 3. 九阶段耗时优先级与并发峰值
 
-## 5. 定时告警退出码
+同一 PR 切分全部边界，每片仅归入最高优先级阶段（阶段和严格等于行历时）：
 
-- **`0`**：健康正常（已写账本与精简摘要）
-- **`2`**：命中任一即告警：① 主分 `<75`；② 较前 5 期均值骤降 `≥8` 分；③ 存在 `<60` 崩盘单元；④ 命中 `P0` 异常；⑤ 同类异常跨周期复发 `≥2` 次
-- **`1`**：参数或采集失败
+`wait（待回复） > plan（排程停派） > sync（换树复验） > hand（中断接续） > fix（返修） > review（审查） > init（首版） > test（联验与交付） > other（待定位）`
 
-## 6. 精确滑动时间窗与 Worktree 清理影响边界
+- 按半开区间 `[start, end)` 扫描同时处于 `wait` 的不同 PR 数，**同一时刻先结束（-1）再开始（+1）**，保留全部并发峰值与重叠详情。
+- 未结请示（无回复终点）单列不并入已结束等待段。
+- 等待覆盖仅表明存在待决事项，不等同 Owner 阅读用时或可节省工时。
 
-- **精确滑动时间窗**：支持 `--since-hours <h>` / `--until-hours <h>`（默认 `until=0`，须 `since > until >= 0`，与 `--range` 互斥）；向 `orca-insighter` 传覆盖跨度的上游 `--range` 后，在本地严格按半开区间 `[now - sinceHours*3600s, now - untilHours*3600s)` 裁切 `runs`、`sessions`、`events.jsonl`、Git 提交与 PR 指标，并在 JSON / `ledger.jsonl` / Markdown 报告显式记录 `windowLabel`（如 `24h..0h`、`48h..24h`）、`windowStart` 与 `windowEnd`。
-- 会话遥测、Run 编排图、Event Graph（`~/.orca-insighter/`）与 `jsk-sessions/events.jsonl`（主仓 `<git-common-dir>`）**均独立于子 worktree**，删树后 100% 保留。
-- 仅未合入就被删除的 worktree 会失去本地 Git 历史，`eval-flow.mjs` 会自动回退主仓 `--extra-repo` 捞回已合入提交（`--run` 模式也会从 `workspacePaths[0]` 自动反推主仓）；仍为 `unavailable` 时 ROI 跳过零改动扣分并记入 `blindSpots`。
+## 4. 三树核对、三层版本证据与护栏
+
+- **三树核对**：独审候选树（`reviewTreeSha`）、门禁 PASS 树（`passTreeSha`）与主仓合入提交树（`git rev-parse '<sha>^{tree}'`）独立比对；缺失标 `?` / 待核，禁止仅凭 CI 绿灯或“PASS”字样判同树。
+- **三层版本证据**：分列「报告生成时锁」「当时仓库锁」「会话实际加载版本（`skillHash`）」；缺少加载证据明确标未知，防止把历史事件误归现行版本。
+- **护栏不背书**：仅凭 `guard_denied` 次数**不得**生成“护栏成功拦截”正向背书，状态标 `needs_review`，待核实真拦/误拦/待核。
+
+## 5. Ledger v2 隔离与旧阈值挂起
+
+- **Ledger v2**：按 `formulaVersion + scopeKey + [windowStart, windowEnd) + metricMode` 原子去重写入（写临时文件后 rename）；保留全部 v1 历史行字节不动；异口径、异范围或交叠窗严格隔离。
+- **告警退出码**：`0` 正常（含合法空窗）｜`2` 触发告警（明确 P0 高风险事件，或显式 `--alert-threshold <N>`）｜`1` 参数错误或必需采集来源全部失败。
+- **待定兼容项**：旧版 v1 的 **75 / 60 分、骤降 8 分** 阈值已挂起，不得静默套用至 v2 分数；历史均值仅供趋势阅读，不参与当期评分。

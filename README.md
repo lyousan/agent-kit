@@ -55,11 +55,12 @@ skills/
 │       ├── diff-summary.mjs             # 零依赖脚本：PR 变更分布（类型+目录）与增量复审交集现场
 │       └── merge-gate.mjs               # 零依赖脚本：合并门禁与 --watch 阻塞盯梢（零 base 漂移、双父合并树、全检查绿灯）
 ├── jsk-retro/
-│   ├── SKILL.md                         # Flow 健康度量化复盘：确定性评分 + Layer 2 本质归因 + 定时告警退出码
-│   ├── references/rubric.md             # v1.0.0 五维评分公式、置信度、异常签名与 6 类归属桶
+│   ├── SKILL.md                         # v2 工程复盘：先清单选范围、统一算分出 JSON/Markdown/离线 HTML、定向语义复算与退出码
+│   ├── references/rubric.md             # v2.0.0 评分契约：五维十项、共同样本与 M09 区间、代理工时敏感性、9 阶段与 Ledger v2 隔离
 │   └── scripts/
-│       ├── score-engine.mjs             # 零依赖纯计算引擎：分群、封顶扣分、置信度、趋势/复发告警与报告渲染
-│       └── eval-flow.mjs                # 零依赖只读采集器：orca-insighter / --bundle、events.jsonl、主仓回退与账本落盘
+│       ├── score-engine.mjs             # 零依赖唯一评分引擎（v2.0.0）：scoreDeliveries、代理工时与敏感性、时间轴切分、并发峰值与报告渲染
+│       ├── eval-flow.mjs                # 零依赖只读采集器：请求级去重切窗、--list-scope、--annotations、--html、三树与版本证据、Ledger v2 原子写
+│       └── render-html.mjs              # 零依赖离线交互 HTML 生成器：内联唯一评分公式、5 Tab、范围筛选、时间轴下钻与 XSS 安全转义
 └── jsk-tidy-workspace/
     ├── SKILL.md                         # 工作区分级清理与验收
     ├── references/machine-disk-macos.md # macOS 整机磁盘专项巡检

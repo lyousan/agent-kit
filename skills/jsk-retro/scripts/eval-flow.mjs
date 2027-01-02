@@ -2141,6 +2141,160 @@ function buildTrendFromLedger(priorLedgerEntries, { scopeKey, metricMode, dedupe
   }
 }
 
+function compactRequestRow(r, tsMs) {
+  return {
+    requestId: r.requestId ?? null,
+    sessionId: r.sessionId || null,
+    timestampMs: tsMs ?? parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts),
+    model: r.model || null,
+    role: r.role || r.taskRole || null,
+    inputTokens: finiteNum(r.inputTokens),
+    outputTokens: finiteNum(r.outputTokens),
+    cacheWriteTokens: finiteNum(r.cacheWriteTokens),
+    cacheReadTokens: finiteNum(r.cacheReadTokens),
+    reasoningTokens: finiteNum(r.reasoningTokens),
+    addedTokens: finiteNum(r.addedTokens),
+    estimatedCostUsd: finiteNum(r.estimatedCostUsd),
+    deliveryKey: r.deliveryKey || (r.repo && r.prNumber ? `${r.repo}#${r.prNumber}` : null),
+    effortPhase: typeof r.effortPhase === 'string' ? r.effortPhase.trim().toLowerCase() : null,
+    repo: r.repo || null,
+    worktree: r.worktree || r.cwd || null
+  }
+}
+
+function compactEffortBucket(bucket, reqIdxByKey) {
+  if (!bucket || typeof bucket !== 'object') return null
+  const out = { ...bucket }
+  if (Array.isArray(bucket.requests)) {
+    const requestIndices = []
+    const inlineRequests = []
+    for (const r of bucket.requests) {
+      if (!r || typeof r !== 'object') continue
+      const tsMs = parseTimestampMs(r.timestampMs ?? r.timestamp ?? r.ts)
+      const k = tsMs !== null ? requestDedupeKey(r, tsMs) : null
+      if (k !== null && reqIdxByKey.has(k)) requestIndices.push(reqIdxByKey.get(k))
+      else inlineRequests.push(compactRequestRow(r, tsMs))
+    }
+    delete out.requests
+    if (requestIndices.length) out.requestIndices = requestIndices
+    if (inlineRequests.length) out.requests = inlineRequests
+  }
+  return out
+}
+
+function buildFactSetForHtml({
+  dedupedReqInfo,
+  hasRequestLevel,
+  sessRoleById,
+  sessById,
+  scopeSessions,
+  scopeFlows,
+  scopeWorktrees,
+  scopePrs,
+  allDeliveries,
+  agentKitEvents,
+  allMajorEvents,
+  mergeGateRecords,
+  versionEvidence,
+  attributionBySessionId,
+  projectKeys,
+  winStartMs,
+  winEndMs,
+  effectiveGap,
+  effectiveTimelineMode,
+  alertPolicy,
+  shortLabels,
+  effectiveTimezone,
+  effectiveSnapshotAt,
+  effectiveScopeKind,
+  effectiveSelectedIds,
+  target
+}) {
+  const reqIdxByKey = new Map()
+  const requests = []
+  if (hasRequestLevel) {
+    dedupedReqInfo.entries.forEach((entry, idx) => {
+      reqIdxByKey.set(entry.key, idx)
+      const row = compactRequestRow(entry.req, entry.tsMs)
+      if (!row.role && row.sessionId && sessRoleById.has(row.sessionId)) {
+        row.role = sessRoleById.get(row.sessionId)
+      }
+      requests.push(row)
+    })
+  }
+  const deliveries = allDeliveries.map(d => {
+    const effort = d.effort
+      ? {
+        ...d.effort,
+        ...(d.effort.initial ? { initial: compactEffortBucket(d.effort.initial, reqIdxByKey) } : {}),
+        ...(d.effort.rework ? { rework: compactEffortBucket(d.effort.rework, reqIdxByKey) } : {})
+      }
+      : null
+    return {
+      key: d.key,
+      repo: d.repo,
+      prNumber: d.prNumber,
+      title: d.title,
+      mergedAt: d.mergedAt,
+      mergeCommitSha: d.mergeCommitSha,
+      mergeTreeSha: d.mergeTreeSha,
+      mergeKind: d.mergeKind,
+      issues: d.issues || [],
+      runIds: d.runIds || [],
+      sessionIds: d.sessionIds || [],
+      worktree: d.worktree || null,
+      worktrees: d.worktrees || [],
+      review: d.review || {},
+      mergeGate: d.mergeGate || null,
+      mergeGateHistory: d.mergeGateHistory || [],
+      chain: d.chain || null,
+      owner: d.owner || null,
+      effort,
+      taskRoleBySession: d.taskRoleBySession || {},
+      phases: d.phases || null,
+      startMs: d.startMs ?? null,
+      endMs: d.endMs ?? null,
+      evidenceRefs: d.evidenceRefs || [],
+      sources: d.sources || []
+    }
+  })
+  const sessions = scopeSessions.map(s => ({
+    ...s,
+    role: sessRoleById.get(s.id) || 'untagged',
+    worktree: sessById.get(s.id)?.cwd || null
+  }))
+  return {
+    requests,
+    sessions,
+    flows: scopeFlows,
+    worktrees: scopeWorktrees,
+    prs: scopePrs,
+    deliveries,
+    events: agentKitEvents,
+    majorEvents: allMajorEvents,
+    mergeGateRecords,
+    versionEvidence,
+    attributionBySession: [...attributionBySessionId.values()],
+    projects: projectKeys,
+    shortLabels,
+    hasRequestLevel,
+    windowLabel: target?.windowLabel || target?.range || null,
+    windowStart: target?.windowStart || null,
+    windowEnd: target?.windowEnd || null,
+    windowStartMs: winStartMs,
+    windowEndMs: winEndMs,
+    gapMs: effectiveGap,
+    timelineMode: effectiveTimelineMode,
+    alertPolicy,
+    timezone: effectiveTimezone,
+    snapshotAt: effectiveSnapshotAt,
+    initialScope: {
+      scopeKind: effectiveScopeKind,
+      selectedIds: effectiveSelectedIds
+    }
+  }
+}
+
 export function evaluateFromBundle({
   bundle,
   target = {},
@@ -2173,7 +2327,8 @@ export function evaluateFromBundle({
   gapMs = DEFAULT_PROXY_GAP_MS,
   timelineMode = 'window',
   alertPolicy = null,
-  nowIso = null
+  nowIso = null,
+  includeFactSet = false
 }) {
   const effectiveNowIso = nowIso || snapshotAt || new Date().toISOString()
   const effectiveSnapshotAt = snapshotAt || effectiveNowIso
@@ -3080,90 +3235,96 @@ export function evaluateFromBundle({
     (r.sessionKey && scopedSessionIds.has(sessionKeyToId.get(r.sessionKey)))
   )
 
-  const majorEventMap = new Map()
-  const addMajor = item => {
-    if (!item) return
-    const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
-    if (!majorEventMap.has(key)) majorEventMap.set(key, { eventId: key, ...item })
-  }
-  for (const e of scopedAgentKitEvents) {
-    if (e.isMajorRisk) {
-      addMajor({
-        eventId: e.eventId,
-        ts: e.ts,
-        severity: e.severity === 'P0' ? 'P0' : 'P1',
-        kind: e.kind,
-        source: 'event',
-        deliveryKey: e.deliveryKey,
-        runId: e.runId,
-        sessionId: e.sessionId,
-        detail: e.detail || e.outcome || e.kind,
-        verdict: e.verdict,
-        bucket: e.bucket,
-        refs: e.refs
+  const collectMajorEventsForScope = (evList, delivList, unitList, filterSet) => {
+    const map = new Map()
+    const add = item => {
+      if (!item) return
+      const key = item.eventId || `maj_${sha256(`${item.kind}|${item.deliveryKey || ''}|${item.runId || ''}|${item.detail || ''}`).slice(0, 16)}`
+      if (!map.has(key)) map.set(key, { eventId: key, ...item })
+    }
+    for (const e of evList) {
+      if (e.isMajorRisk) {
+        add({
+          eventId: e.eventId,
+          ts: e.ts,
+          severity: e.severity === 'P0' ? 'P0' : 'P1',
+          kind: e.kind,
+          source: 'event',
+          deliveryKey: e.deliveryKey,
+          runId: e.runId,
+          sessionId: e.sessionId,
+          detail: e.detail || e.outcome || e.kind,
+          verdict: e.verdict,
+          bucket: e.bucket,
+          refs: e.refs
+        })
+      }
+    }
+    for (const d of delivList) {
+      for (const issue of d.chain?.issues || []) {
+        const k = String(issue?.kind || '').toLowerCase()
+        if (MAJOR_RISK_KINDS.has(k) || issue?.severity === 'P0' || issue?.major === true) {
+          add({
+            eventId: issue.eventId || `chain_${sha256(`${d.key}|${k}|${issue.detail || ''}`).slice(0, 16)}`,
+            ts: issue.ts || d.mergedAt || null,
+            severity: issue.severity || (k === 'wrong_env' ? 'P0' : 'P1'),
+            kind: k || 'chain_risk',
+            source: 'delivery_chain',
+            deliveryKey: d.key,
+            runId: issue.runId || d.runIds[0] || null,
+            sessionId: issue.sessionId || null,
+            detail: issue.detail || issue.summary || k,
+            refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || [])
+          })
+        }
+      }
+    }
+    for (const me of [...(Array.isArray(bundle?.majorEvents) ? bundle.majorEvents : []), ...(mergedAnnotations.majorEvents || [])]) {
+      if (!me || typeof me !== 'object') continue
+      if (filterSet !== null) {
+        const matches = (me.deliveryKey && delivList.some(d => d.key === me.deliveryKey)) ||
+          (me.runId && filterSet.has(me.runId)) ||
+          (me.sessionId && scopedSessionIds.has(me.sessionId))
+        if (!matches) continue
+      }
+      add({
+        eventId: me.eventId,
+        ts: me.ts || null,
+        severity: me.severity || 'P0',
+        kind: me.kind || 'major_event',
+        source: 'major_event',
+        deliveryKey: me.deliveryKey || null,
+        runId: me.runId || null,
+        sessionId: me.sessionId || null,
+        detail: me.detail || me.summary || me.kind || 'major event',
+        refs: Array.isArray(me.refs) ? me.refs : []
       })
     }
-  }
-  for (const d of scopedDeliveries) {
-    for (const issue of d.chain?.issues || []) {
-      const k = String(issue?.kind || '').toLowerCase()
-      if (MAJOR_RISK_KINDS.has(k) || issue?.severity === 'P0' || issue?.major === true) {
-        addMajor({
-          eventId: issue.eventId || `chain_${sha256(`${d.key}|${k}|${issue.detail || ''}`).slice(0, 16)}`,
-          ts: issue.ts || d.mergedAt || null,
-          severity: issue.severity || (k === 'wrong_env' ? 'P0' : 'P1'),
-          kind: k || 'chain_risk',
-          source: 'delivery_chain',
-          deliveryKey: d.key,
-          runId: issue.runId || d.runIds[0] || null,
-          sessionId: issue.sessionId || null,
-          detail: issue.detail || issue.summary || k,
-          refs: Array.isArray(issue.refs) ? issue.refs : (d.evidenceRefs || [])
-        })
+    for (const u of unitList) {
+      for (const a of u.anomalies || []) {
+        if (a.severity === 'P0') {
+          add({
+            eventId: `unit_${sha256(`${u.id}|${a.code}`).slice(0, 16)}`,
+            ts: null,
+            severity: 'P0',
+            kind: a.code,
+            source: 'diagnostic_unit',
+            deliveryKey: null,
+            runId: u.kind === 'run' ? u.id : null,
+            sessionId: u.kind === 'session' ? u.sessionId : null,
+            detail: a.detail,
+            refs: a.evidence || []
+          })
+        }
       }
     }
+    // UNCAPPED: never slice majorEvents to Top-3!
+    return [...map.values()]
   }
-  for (const me of [...(Array.isArray(bundle?.majorEvents) ? bundle.majorEvents : []), ...(mergedAnnotations.majorEvents || [])]) {
-    if (!me || typeof me !== 'object') continue
-    if (selectedSet !== null) {
-      const matches = (me.deliveryKey && scopedDeliveries.some(d => d.key === me.deliveryKey)) ||
-        (me.runId && selectedSet.has(me.runId)) ||
-        (me.sessionId && scopedSessionIds.has(me.sessionId))
-      if (!matches) continue
-    }
-    addMajor({
-      eventId: me.eventId,
-      ts: me.ts || null,
-      severity: me.severity || 'P0',
-      kind: me.kind || 'major_event',
-      source: 'major_event',
-      deliveryKey: me.deliveryKey || null,
-      runId: me.runId || null,
-      sessionId: me.sessionId || null,
-      detail: me.detail || me.summary || me.kind || 'major event',
-      refs: Array.isArray(me.refs) ? me.refs : []
-    })
-  }
-  for (const u of scopedUnits) {
-    for (const a of u.anomalies || []) {
-      if (a.severity === 'P0') {
-        addMajor({
-          eventId: `unit_${sha256(`${u.id}|${a.code}`).slice(0, 16)}`,
-          ts: null,
-          severity: 'P0',
-          kind: a.code,
-          source: 'diagnostic_unit',
-          deliveryKey: null,
-          runId: u.kind === 'run' ? u.id : null,
-          sessionId: u.kind === 'session' ? u.sessionId : null,
-          detail: a.detail,
-          refs: a.evidence || []
-        })
-      }
-    }
-  }
-  // UNCAPPED: never slice majorEvents to Top-3!
-  const majorEvents = [...majorEventMap.values()]
+  const majorEvents = collectMajorEventsForScope(scopedAgentKitEvents, scopedDeliveries, scopedUnits, selectedSet)
+  const allMajorEvents = includeFactSet
+    ? collectMajorEventsForScope(agentKitEvents, allDeliveries, allUnits, null)
+    : []
 
   // --- 10. Single authoritative v2 scoring via scoreDeliveries (NEVER override scores!) ---
   const p0EventsForScorer = majorEvents
@@ -3577,7 +3738,37 @@ export function evaluateFromBundle({
         windowFiltered: Boolean(ghSummary.windowFiltered),
         prs: ghSummary.prs.slice(0, 20)
       }
-      : null
+      : null,
+    ...(includeFactSet ? {
+      factSet: buildFactSetForHtml({
+        dedupedReqInfo,
+        hasRequestLevel,
+        sessRoleById,
+        sessById,
+        scopeSessions,
+        scopeFlows,
+        scopeWorktrees,
+        scopePrs,
+        allDeliveries,
+        agentKitEvents,
+        allMajorEvents,
+        mergeGateRecords,
+        versionEvidence,
+        attributionBySessionId,
+        projectKeys,
+        winStartMs,
+        winEndMs,
+        effectiveGap,
+        effectiveTimelineMode,
+        alertPolicy: scoreRes.alertPolicy,
+        shortLabels,
+        effectiveTimezone,
+        effectiveSnapshotAt,
+        effectiveScopeKind,
+        effectiveSelectedIds,
+        target
+      })
+    } : {})
   }
 }
 
@@ -4310,11 +4501,13 @@ async function main() {
     gapMs,
     timelineMode: values['timeline-mode'] || 'window',
     alertPolicy,
-    nowIso: snapshotAt
+    nowIso: snapshotAt,
+    includeFactSet: htmlRequested
   })
+  const { factSet: htmlFactSet, ...publicEvaluation } = evaluation
 
   if (values['list-scope']) {
-    const scopeList = buildScopeListOutput(evaluation)
+    const scopeList = buildScopeListOutput(publicEvaluation)
     if (values.json) {
       console.log(JSON.stringify(scopeList, null, 2))
     } else {
@@ -4330,17 +4523,17 @@ async function main() {
 
   const paths = { ledger: null, report: null, html: null }
   if (!values['no-ledger']) {
-    upsertLedgerV2(ledgerPath, buildLedgerEntry(evaluation))
+    upsertLedgerV2(ledgerPath, buildLedgerEntry(publicEvaluation))
     paths.ledger = ledgerPath
   }
 
   const reportsDir = join(outDir, 'reports')
-  const dateTag = evaluation.generatedAt.slice(0, 10)
+  const dateTag = publicEvaluation.generatedAt.slice(0, 10)
   const scopeSlug = slugify(values.run || (values.worktree ? `${basename(resolve(values.worktree))}-${windowSpec.label || 'wt'}` : (windowSpec.label || 'scope')))
-  const wantReport = Boolean(values.report || values['always-report'] || (!values['no-ledger'] && evaluation.alert.triggered))
+  const wantReport = Boolean(values.report || values['always-report'] || (!values['no-ledger'] && publicEvaluation.alert.triggered))
   if (wantReport) {
-    paths.report = join(reportsDir, `${dateTag}-${scopeSlug}-${evaluation.scopeHash}.md`)
-    writeFileAtomic(paths.report, renderEvaluationMarkdown(evaluation))
+    paths.report = join(reportsDir, `${dateTag}-${scopeSlug}-${publicEvaluation.scopeHash}.md`)
+    writeFileAtomic(paths.report, renderEvaluationMarkdown(publicEvaluation))
   }
 
   if (htmlRequested) {
@@ -4352,18 +4545,18 @@ async function main() {
     if (typeof mod.renderHtmlReport !== 'function') {
       throw new Error('render-html.mjs 缺少 renderHtmlReport(reportPayload) 导出')
     }
-    const fullPayload = { ...evaluation, paths }
+    const fullPayload = { ...publicEvaluation, paths, ...(htmlFactSet ? { factSet: htmlFactSet } : {}) }
     const html = await mod.renderHtmlReport(fullPayload)
-    paths.html = explicitHtmlPath ? resolve(explicitHtmlPath) : join(reportsDir, `${dateTag}-${scopeSlug}-${evaluation.scopeHash}.html`)
+    paths.html = explicitHtmlPath ? resolve(explicitHtmlPath) : join(reportsDir, `${dateTag}-${scopeSlug}-${publicEvaluation.scopeHash}.html`)
     writeFileAtomic(paths.html, html)
   }
 
   if (values.json) {
-    console.log(JSON.stringify({ ...evaluation, paths }, null, 2))
+    console.log(JSON.stringify({ ...publicEvaluation, paths }, null, 2))
   } else {
-    console.log(formatCompactSummary(evaluation, paths))
+    console.log(formatCompactSummary(publicEvaluation, paths))
   }
-  process.exitCode = evaluation.alert.exitCode
+  process.exitCode = publicEvaluation.alert.exitCode
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

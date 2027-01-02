@@ -2419,8 +2419,10 @@ test('P14/P15/P16/P17: gate classifications, session scope isolation, ledger v1 
     computeLedgerDedupeKey({ scopeKey: 'a', windowStart: 's', windowEnd: 'e', metricMode: 'gapMs=60000' })
   )
 
-  // Missing ./render-html.mjs produces clear exit 1 error
+  // ./render-html.mjs now produces a self-contained offline HTML report (Stage 3)
   const htmlRes = runCli(['--html'])
-  assert.equal(htmlRes.status, 1)
-  assert.match(htmlRes.stderr, /render-html\.mjs/)
+  assert.equal(htmlRes.status, 0, htmlRes.stderr)
+  const htmlJson = JSON.parse(htmlRes.stdout)
+  assert.ok(htmlJson.paths.html && existsSync(htmlJson.paths.html))
+  assert.match(readFileSync(htmlJson.paths.html, 'utf8'), /<!doctype html>[\s\S]*id="retro-data"/i)
 })
