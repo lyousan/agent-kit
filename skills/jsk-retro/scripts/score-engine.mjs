@@ -5,7 +5,7 @@
  * independent evidence confidence, cohort aggregation, trend/recurrence alerts,
  * and concise Markdown reports.
  */
-export const FORMULA_VERSION = '1.0.0'
+export const FORMULA_VERSION = '2.0.0'
 
 export const DIMENSION_WEIGHTS = Object.freeze({
   rework: 0.25,
@@ -1165,3 +1165,1357 @@ export function renderMarkdownReport(ev) {
 
   return lines.join('\n')
 }
+
+// === JSK-RETRO V2 PURE ENGINE START ===
+
+export const DEFAULT_PROXY_GAP_MS = 120_000
+export const PROXY_SENSITIVITY_GAPS_MS = Object.freeze([60_000, 120_000, 300_000])
+
+export const PHASE_PRIORITY = Object.freeze([
+  'wait',
+  'plan',
+  'sync',
+  'hand',
+  'fix',
+  'review',
+  'init',
+  'test',
+  'other'
+])
+
+export const V2_DIMENSIONS = Object.freeze([
+  Object.freeze({ id: 'firstPassQuality', label: '首次质量与返修', weight: 25, metricIds: Object.freeze(['M01', 'M02', 'M03']) }),
+  Object.freeze({ id: 'deliveryAssurance', label: '交付保障', weight: 20, metricIds: Object.freeze(['M04', 'M05']) }),
+  Object.freeze({ id: 'executionEfficiency', label: '执行效率', weight: 25, metricIds: Object.freeze(['M06', 'M07']) }),
+  Object.freeze({ id: 'orchestrationQuality', label: '编排质量', weight: 15, metricIds: Object.freeze(['M08', 'M09']) }),
+  Object.freeze({ id: 'ownerBurden', label: 'Owner 负担', weight: 15, metricIds: Object.freeze(['M10']) })
+])
+
+export const V2_METRICS = Object.freeze([
+  Object.freeze({ id: 'M01', dimension: 'firstPassQuality', label: '首审通过', weight: 10 }),
+  Object.freeze({ id: 'M02', dimension: 'firstPassQuality', label: '首修关闭原阻塞', weight: 8 }),
+  Object.freeze({ id: 'M03', dimension: 'firstPassQuality', label: '二审通过', weight: 7 }),
+  Object.freeze({ id: 'M04', dimension: 'deliveryAssurance', label: '独审与合入同树', weight: 10 }),
+  Object.freeze({ id: 'M05', dimension: 'deliveryAssurance', label: '门禁与合入同树', weight: 10 }),
+  Object.freeze({ id: 'M06', dimension: 'executionEfficiency', label: '首版新增 token 占比', weight: 12.5 }),
+  Object.freeze({ id: 'M07', dimension: 'executionEfficiency', label: '首版代理工时占比', weight: 12.5 }),
+  Object.freeze({ id: 'M08', dimension: 'orchestrationQuality', label: '协调连续性', weight: 7.5 }),
+  Object.freeze({ id: 'M09', dimension: 'orchestrationQuality', label: '末轮独审凭证', weight: 7.5 }),
+  Object.freeze({ id: 'M10', dimension: 'ownerBurden', label: '追加介入折算', weight: 15 })
+])
+
+const V2_PHASE_RANK = Object.freeze(
+  PHASE_PRIORITY.reduce((acc, name, idx) => { acc[name] = idx; return acc }, {})
+)
+const V2_APPROVE_VERDICTS = new Set(['APPROVE', 'APPROVE_WITH_NOTES'])
+const V2_REJECT_VERDICTS = new Set(['REQUEST_CHANGES', 'INCOMPLETE'])
+const V2_EXCLUDED_OWNER_KINDS = new Set([
+  'routine_merge',
+  'initial_brief',
+  'machine_receipt',
+  'template_forward',
+  'status_query'
+])
+const V2_DISRUPTING_CHAIN_KINDS = new Set([
+  'cross_run',
+  'wrong_env',
+  'false_guard_block',
+  'interrupt_reattach',
+  'interrupted'
+])
+
+function v2Round1(value) {
+  return Math.round(value * 10) / 10
+}
+
+function v2FiniteNum(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function v2ParseMs(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+  if (typeof raw === 'string' && raw.trim()) {
+    const s = raw.trim()
+    if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s)
+      return Number.isFinite(n) ? n : null
+    }
+    const t = Date.parse(s)
+    return Number.isFinite(t) ? t : null
+  }
+  return null
+}
+
+function v2NormSha(raw) {
+  if (typeof raw !== 'string') return null
+  const s = raw.trim().toLowerCase()
+  return s && /^[0-9a-f]{40}$/.test(s) ? s : null
+}
+
+function v2MergeIntervals(intervals) {
+  const valid = intervals
+    .filter(iv => Array.isArray(iv) && iv.length === 2 && Number.isFinite(iv[0]) && Number.isFinite(iv[1]) && iv[1] > iv[0])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const merged = []
+  for (const [s, e] of valid) {
+    const last = merged[merged.length - 1]
+    if (!last || s > last[1]) merged.push([s, e])
+    else if (e > last[1]) last[1] = e
+  }
+  return merged
+}
+
+function v2RequestDedupeKey(req, tsMs) {
+  if (req?.requestId !== undefined && req?.requestId !== null && String(req.requestId).trim() !== '') {
+    return `id:${String(req.requestId).trim()}`
+  }
+  const sid = String(req?.sessionId || '')
+  const model = String(req?.model || '')
+  const inTok = v2FiniteNum(req?.inputTokens) ?? 0
+  const outTok = v2FiniteNum(req?.outputTokens) ?? 0
+  return `fb:${sid}|${tsMs}|${model}|${inTok}|${outTok}`
+}
+
+function v2RequestAddedTokens(req) {
+  const explicit = v2FiniteNum(req?.addedTokens)
+  const hasBreakdown = v2FiniteNum(req?.inputTokens) !== null || v2FiniteNum(req?.outputTokens) !== null || v2FiniteNum(req?.cacheWriteTokens) !== null
+  if (hasBreakdown) {
+    // inputTokens excludes cacheRead/cacheWrite; reasoningTokens is already inside outputTokens.
+    return (v2FiniteNum(req?.inputTokens) ?? 0) +
+      (v2FiniteNum(req?.outputTokens) ?? 0) +
+      (v2FiniteNum(req?.cacheWriteTokens) ?? 0)
+  }
+  return explicit ?? 0
+}
+
+function v2DedupeRequests(requests) {
+  const seen = new Set()
+  const unique = []
+  let duplicateCount = 0
+  let invalidTimestampCount = 0
+  for (const req of Array.isArray(requests) ? requests : []) {
+    if (!req || typeof req !== 'object') continue
+    const tsMs = v2ParseMs(req.timestampMs ?? req.timestamp ?? req.ts)
+    if (tsMs === null) {
+      invalidTimestampCount++
+      continue
+    }
+    const key = v2RequestDedupeKey(req, tsMs)
+    if (seen.has(key)) {
+      duplicateCount++
+      continue
+    }
+    seen.add(key)
+    unique.push({ req, tsMs, key })
+  }
+  return { unique, duplicateCount, invalidTimestampCount }
+}
+
+function v2SummarizeTokenBucket(requests) {
+  const { unique, duplicateCount, invalidTimestampCount } = v2DedupeRequests(requests)
+  let addedTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  let reasoningTokens = 0
+  let costSum = 0
+  let pricedCount = 0
+  let unpricedCount = 0
+  const missingPriceModels = new Set()
+
+  for (const { req } of unique) {
+    const inTok = v2FiniteNum(req.inputTokens) ?? 0
+    const outTok = v2FiniteNum(req.outputTokens) ?? 0
+    const cwTok = v2FiniteNum(req.cacheWriteTokens) ?? 0
+    const crTok = v2FiniteNum(req.cacheReadTokens) ?? 0
+    const rTok = v2FiniteNum(req.reasoningTokens) ?? 0
+    inputTokens += inTok
+    outputTokens += outTok
+    cacheWriteTokens += cwTok
+    cacheReadTokens += crTok
+    reasoningTokens += rTok
+    addedTokens += v2RequestAddedTokens(req)
+    const cost = v2FiniteNum(req.estimatedCostUsd)
+    if (cost !== null) {
+      costSum += cost
+      pricedCount++
+    } else {
+      unpricedCount++
+      if (req.model) missingPriceModels.add(String(req.model))
+    }
+  }
+
+  return {
+    requestCount: unique.length,
+    duplicateCount,
+    invalidTimestampCount,
+    inputTokens,
+    outputTokens,
+    cacheWriteTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    addedTokens,
+    totalWithCacheReadTokens: addedTokens + cacheReadTokens,
+    estimatedCostUsd: pricedCount > 0 ? costSum : null,
+    costStatus: unique.length === 0 ? 'empty' : unpricedCount === 0 ? 'complete' : pricedCount > 0 ? 'partial' : 'unknown',
+    pricingCoverage: {
+      priced: pricedCount,
+      unpriced: unpricedCount,
+      total: unique.length,
+      pct: unique.length > 0 ? v2Round1((pricedCount / unique.length) * 100) : null
+    },
+    missingPriceModels: [...missingPriceModels].sort()
+  }
+}
+
+export function computeProxyHours(requests, { startMs, endMs, gapMs = DEFAULT_PROXY_GAP_MS } = {}) {
+  const effectiveGap = Number.isFinite(gapMs) && gapMs > 0 ? gapMs : DEFAULT_PROXY_GAP_MS
+  const winStart = v2ParseMs(startMs)
+  const winEnd = v2ParseMs(endMs)
+  const { unique, duplicateCount, invalidTimestampCount } = v2DedupeRequests(requests)
+  const bySession = new Map()
+  let missingSessionCount = 0
+
+  for (const item of unique) {
+    const sid = typeof item.req.sessionId === 'string' && item.req.sessionId.trim()
+      ? item.req.sessionId.trim()
+      : null
+    if (!sid) {
+      missingSessionCount++
+      continue
+    }
+    let list = bySession.get(sid)
+    if (!list) {
+      list = []
+      bySession.set(sid, list)
+    }
+    list.push(item)
+  }
+
+  let totalMs = 0
+  let includedCount = 0
+  let droppedCount = 0
+  let unobservableSessions = 0
+  const rawIntervals = []
+  const perSession = {}
+
+  for (const [sid, list] of bySession) {
+    list.sort((a, b) => a.tsMs - b.tsMs)
+    if (list.length <= 1) {
+      unobservableSessions++
+      perSession[sid] = 0
+      continue
+    }
+    let sessionMs = 0
+    for (let i = 1; i < list.length; i++) {
+      const prevTs = list[i - 1].tsMs
+      const currTs = list[i].tsMs
+      const delta = currTs - prevTs
+      if (delta <= 0) continue
+      const overlapsWindow = (winStart === null || currTs > winStart) && (winEnd === null || prevTs < winEnd)
+      // Check the FULL inter-request gap before clipping to [startMs, endMs).
+      if (delta > effectiveGap) {
+        if (overlapsWindow) droppedCount++
+        continue
+      }
+      const segStart = winStart !== null ? Math.max(prevTs, winStart) : prevTs
+      const segEnd = winEnd !== null ? Math.min(currTs, winEnd) : currTs
+      if (segEnd > segStart) {
+        const dur = segEnd - segStart
+        rawIntervals.push([segStart, segEnd])
+        sessionMs += dur
+        totalMs += dur
+        includedCount++
+      }
+    }
+    perSession[sid] = sessionMs
+  }
+
+  const intervals = v2MergeIntervals(rawIntervals)
+  const unionMs = intervals.reduce((sum, [s, e]) => sum + (e - s), 0)
+  return {
+    gapMs: effectiveGap,
+    totalMs,
+    unionMs,
+    avgConcurrency: unionMs > 0 ? totalMs / unionMs : 0,
+    includedCount,
+    droppedCount,
+    dedupedCount: unique.length,
+    duplicateCount,
+    invalidTimestampCount,
+    missingSessionCount,
+    unobservableSessions,
+    sessionCount: bySession.size,
+    perSession,
+    intervals,
+    isEstimate: true
+  }
+}
+
+export function computeProxySensitivity(requests, opts = {}) {
+  const byGapMs = {}
+  const items = []
+  for (const gapMs of PROXY_SENSITIVITY_GAPS_MS) {
+    const res = computeProxyHours(requests, { ...opts, gapMs })
+    byGapMs[gapMs] = res
+    items.push(res)
+  }
+  return { byGapMs, items }
+}
+
+function v2NormalizePhaseName(raw) {
+  const name = String(raw || 'other').trim().toLowerCase()
+  return Object.prototype.hasOwnProperty.call(V2_PHASE_RANK, name) ? name : 'other'
+}
+
+function v2DeliveryKey(delivery) {
+  const pr = delivery?.prNumber ?? delivery?.pr
+  const repo = typeof delivery?.repo === 'string' && delivery.repo.trim() ? delivery.repo.trim() : null
+  if (repo && pr !== undefined && pr !== null) return `${repo}#${pr}`
+  if (delivery?.key && typeof delivery.key === 'string' && delivery.key.trim()) return delivery.key.trim()
+  return `unknown#${pr ?? 'unknown'}`
+}
+
+export function splitTimelinePhases(delivery, { windowStartMs, windowEndMs, mode = 'window' } = {}) {
+  const winStart = v2ParseMs(windowStartMs)
+  const winEnd = v2ParseMs(windowEndMs)
+  const deliveryKey = v2DeliveryKey(delivery)
+  const rawPhases = Array.isArray(delivery?.phases) ? delivery.phases : []
+  const unresolvedWaits = []
+  const validRaw = []
+
+  for (const p of rawPhases) {
+    if (!p || typeof p !== 'object') continue
+    const phase = v2NormalizePhaseName(p.phase ?? p.kind)
+    const s = v2ParseMs(p.startMs ?? p.start)
+    const e = v2ParseMs(p.endMs ?? p.end)
+    if (phase === 'wait' && (p.open === true || e === null)) {
+      unresolvedWaits.push({ deliveryKey, startMs: s, label: p.label || null, reason: p.reason || null, ref: p.ref || null })
+      continue
+    }
+    if (s === null || e === null || e <= s) continue
+    validRaw.push({
+      phase,
+      startMs: s,
+      endMs: e,
+      label: p.label || null,
+      reason: p.reason || null,
+      ref: p.ref || null
+    })
+  }
+
+  let rawStart = v2ParseMs(delivery?.startMs ?? delivery?.startedAt)
+  let rawEnd = v2ParseMs(delivery?.endMs ?? delivery?.mergedAt)
+  if (rawStart === null && validRaw.length) rawStart = Math.min(...validRaw.map(p => p.startMs))
+  if (rawEnd === null && validRaw.length) rawEnd = Math.max(...validRaw.map(p => p.endMs))
+
+  const hasSpan = rawStart !== null && rawEnd !== null && rawEnd > rawStart
+  const crossWindow = Boolean(hasSpan && winStart !== null && rawStart < winStart)
+  const effStart = !hasSpan ? (rawStart ?? null) : (mode === 'window' && winStart !== null ? Math.max(rawStart, winStart) : rawStart)
+  const effEnd = !hasSpan ? (rawEnd ?? null) : (mode === 'window' && winEnd !== null ? Math.min(rawEnd, winEnd) : rawEnd)
+  const rowDurationMs = effStart !== null && effEnd !== null && effEnd > effStart ? effEnd - effStart : 0
+
+  if (rowDurationMs === 0) {
+    return {
+      deliveryKey,
+      repo: delivery?.repo || null,
+      prNumber: delivery?.prNumber ?? delivery?.pr ?? null,
+      mode,
+      crossWindow,
+      rawStartMs: rawStart,
+      rawEndMs: rawEnd,
+      startMs: effStart,
+      endMs: effEnd,
+      rowDurationMs: 0,
+      segments: [],
+      byPhaseMs: {},
+      rawCoverageByPhaseMs: {},
+      unresolvedWaits
+    }
+  }
+
+  const clipped = []
+  const rawByPhase = {}
+  const boundaries = new Set([effStart, effEnd])
+
+  for (const p of validRaw) {
+    const cs = Math.max(p.startMs, effStart)
+    const ce = Math.min(p.endMs, effEnd)
+    if (ce <= cs) continue
+    const item = { ...p, startMs: cs, endMs: ce }
+    clipped.push(item)
+    boundaries.add(cs)
+    boundaries.add(ce)
+    if (!rawByPhase[p.phase]) rawByPhase[p.phase] = []
+    rawByPhase[p.phase].push([cs, ce])
+  }
+
+  const sortedBounds = [...boundaries].sort((a, b) => a - b)
+  const atomic = []
+  for (let i = 1; i < sortedBounds.length; i++) {
+    const s = sortedBounds[i - 1]
+    const e = sortedBounds[i]
+    if (e <= s) continue
+    const covering = clipped
+      .filter(p => p.startMs <= s && p.endMs >= e)
+      .sort((a, b) => V2_PHASE_RANK[a.phase] - V2_PHASE_RANK[b.phase])
+    const winner = covering.length ? covering[0].phase : 'other'
+    atomic.push({
+      deliveryKey,
+      phase: winner,
+      startMs: s,
+      endMs: e,
+      durationMs: e - s,
+      unlocated: covering.length === 0,
+      overlaps: covering.map(c => ({
+        phase: c.phase,
+        startMs: c.startMs,
+        endMs: c.endMs,
+        label: c.label,
+        reason: c.reason,
+        ref: c.ref
+      }))
+    })
+  }
+
+  const overlapKey = list => list.map(o => `${o.phase}:${o.startMs}:${o.endMs}:${o.ref || ''}`).join('|')
+  const segments = []
+  for (const seg of atomic) {
+    const prev = segments[segments.length - 1]
+    if (prev && prev.phase === seg.phase && prev.endMs === seg.startMs && prev.unlocated === seg.unlocated && overlapKey(prev.overlaps) === overlapKey(seg.overlaps)) {
+      prev.endMs = seg.endMs
+      prev.durationMs += seg.durationMs
+    } else {
+      segments.push(seg)
+    }
+  }
+
+  const byPhaseMs = {}
+  for (const seg of segments) {
+    byPhaseMs[seg.phase] = (byPhaseMs[seg.phase] || 0) + seg.durationMs
+  }
+
+  const rawCoverageByPhaseMs = {}
+  for (const [phase, ivs] of Object.entries(rawByPhase)) {
+    rawCoverageByPhaseMs[phase] = v2MergeIntervals(ivs).reduce((sum, [s, e]) => sum + (e - s), 0)
+  }
+
+  return {
+    deliveryKey,
+    repo: delivery?.repo || null,
+    prNumber: delivery?.prNumber ?? delivery?.pr ?? null,
+    mode,
+    crossWindow,
+    rawStartMs: rawStart,
+    rawEndMs: rawEnd,
+    startMs: effStart,
+    endMs: effEnd,
+    rowDurationMs,
+    segments,
+    byPhaseMs,
+    rawCoverageByPhaseMs,
+    unresolvedWaits
+  }
+}
+
+export function computeWaitConcurrency(timelines) {
+  const events = []
+  for (const tl of Array.isArray(timelines) ? timelines : []) {
+    const deliveryKey = tl?.deliveryKey || v2DeliveryKey(tl)
+    for (const seg of Array.isArray(tl?.segments) ? tl.segments : []) {
+      if (seg?.phase !== 'wait') continue
+      const s = v2ParseMs(seg.startMs)
+      const e = v2ParseMs(seg.endMs)
+      if (s === null || e === null || e <= s) continue
+      const item = {
+        deliveryKey,
+        startMs: s,
+        endMs: e,
+        label: seg.overlaps?.find(o => o.phase === 'wait')?.label || null,
+        reason: seg.overlaps?.find(o => o.phase === 'wait')?.reason || null,
+        ref: seg.overlaps?.find(o => o.phase === 'wait')?.ref || null
+      }
+      events.push({ t: s, delta: 1, deliveryKey, item })
+      events.push({ t: e, delta: -1, deliveryKey, item })
+    }
+  }
+
+  // Half-open [s, e): process end (-1) strictly before start (+1) at identical timestamps.
+  events.sort((a, b) => a.t - b.t || a.delta - b.delta)
+
+  const active = new Map()
+  const trajectory = []
+  let idx = 0
+
+  while (idx < events.length) {
+    const t = events[idx].t
+    while (idx < events.length && events[idx].t === t) {
+      const ev = events[idx]
+      let list = active.get(ev.deliveryKey)
+      if (ev.delta < 0) {
+        if (list) {
+          const pos = list.indexOf(ev.item)
+          if (pos >= 0) list.splice(pos, 1)
+          if (!list.length) active.delete(ev.deliveryKey)
+        }
+      } else {
+        if (!list) {
+          list = []
+          active.set(ev.deliveryKey, list)
+        }
+        list.push(ev.item)
+      }
+      idx++
+    }
+    const nextT = idx < events.length ? events[idx].t : null
+    if (nextT !== null && nextT > t && active.size > 0) {
+      const deliveryKeys = [...active.keys()].sort()
+      const items = [...active.values()].flat()
+      const prev = trajectory[trajectory.length - 1]
+      const sameSet = prev && prev.endMs === t && prev.count === deliveryKeys.length && prev.deliveryKeys.every((k, i) => k === deliveryKeys[i])
+      if (sameSet) {
+        prev.endMs = nextT
+        prev.durationMs += nextT - t
+        for (const it of items) if (!prev.items.includes(it)) prev.items.push(it)
+      } else {
+        trajectory.push({ startMs: t, endMs: nextT, durationMs: nextT - t, count: deliveryKeys.length, deliveryKeys, items })
+      }
+    }
+  }
+
+  const unionMs = trajectory.reduce((sum, seg) => sum + seg.durationMs, 0)
+  const peakCount = trajectory.reduce((max, seg) => Math.max(max, seg.count), 0)
+  const peaks = peakCount > 0 ? trajectory.filter(seg => seg.count === peakCount) : []
+  return { unionMs, peakCount, peaks, trajectory }
+}
+
+function v2ResolveEffortBucket(bucket, gapMs) {
+  if (!bucket || typeof bucket !== 'object') {
+    return { addedTokens: null, cacheReadTokens: null, reasoningTokens: null, proxyMs: null, hasRequests: false, costSummary: null }
+  }
+  const hasReqs = Array.isArray(bucket.requests)
+  let addedTokens = null
+  let cacheReadTokens = null
+  let reasoningTokens = null
+  let costSummary = null
+  if (hasReqs && bucket.requests.length > 0) {
+    const tok = v2SummarizeTokenBucket(bucket.requests)
+    addedTokens = tok.addedTokens
+    cacheReadTokens = tok.cacheReadTokens
+    reasoningTokens = tok.reasoningTokens
+    costSummary = tok
+  } else {
+    const hasBreakdown = v2FiniteNum(bucket.inputTokens) !== null || v2FiniteNum(bucket.outputTokens) !== null || v2FiniteNum(bucket.cacheWriteTokens) !== null
+    if (hasBreakdown) {
+      addedTokens = (v2FiniteNum(bucket.inputTokens) ?? 0) + (v2FiniteNum(bucket.outputTokens) ?? 0) + (v2FiniteNum(bucket.cacheWriteTokens) ?? 0)
+      cacheReadTokens = v2FiniteNum(bucket.cacheReadTokens) ?? 0
+      reasoningTokens = v2FiniteNum(bucket.reasoningTokens) ?? 0
+    } else if (v2FiniteNum(bucket.addedTokens) !== null) {
+      addedTokens = v2FiniteNum(bucket.addedTokens)
+      cacheReadTokens = v2FiniteNum(bucket.cacheReadTokens) ?? 0
+      reasoningTokens = v2FiniteNum(bucket.reasoningTokens) ?? 0
+    }
+  }
+
+  let proxyMs = null
+  if (hasReqs && bucket.requests.length > 0) {
+    proxyMs = computeProxyHours(bucket.requests, { gapMs }).totalMs
+  } else if (bucket.proxyMsByGap && v2FiniteNum(bucket.proxyMsByGap[gapMs]) !== null) {
+    proxyMs = v2FiniteNum(bucket.proxyMsByGap[gapMs])
+  } else if (v2FiniteNum(bucket.proxyMs) !== null) {
+    proxyMs = v2FiniteNum(bucket.proxyMs)
+  }
+
+  return { addedTokens, cacheReadTokens, reasoningTokens, proxyMs, hasRequests: hasReqs, costSummary }
+}
+
+function v2EvaluateDelivery(delivery, gapMs) {
+  const key = v2DeliveryKey(delivery)
+  const repo = typeof delivery?.repo === 'string' && delivery.repo.trim() ? delivery.repo.trim() : null
+  const prNumber = delivery?.prNumber ?? delivery?.pr ?? null
+  const mergeTreeSha = v2NormSha(delivery?.mergeTreeSha)
+  const mergeCommitSha = v2NormSha(delivery?.mergeCommitSha)
+  const review = delivery?.review || {}
+  const gate = delivery?.mergeGate || {}
+  const chain = delivery?.chain || null
+  const owner = delivery?.owner || null
+  const effort = delivery?.effort || {}
+  const exclusionReasons = []
+
+  if (!repo || prNumber === null || prNumber === undefined) exclusionReasons.push('missing_repo_identity')
+
+  // M01: First formal independent review
+  let m01Status = 'pending'
+  const taskVerdicts = Array.isArray(review.firstTaskVerdicts) && review.firstTaskVerdicts.length ? review.firstTaskVerdicts : null
+  if (taskVerdicts) {
+    const norm = taskVerdicts.map(v => String(v || '').trim().toUpperCase())
+    if (norm.some(v => !V2_APPROVE_VERDICTS.has(v) && !V2_REJECT_VERDICTS.has(v))) m01Status = 'pending'
+    else if (norm.every(v => V2_APPROVE_VERDICTS.has(v))) m01Status = 'pass'
+    else m01Status = 'fail'
+  } else if (typeof review.firstVerdict === 'string') {
+    const v = review.firstVerdict.trim().toUpperCase()
+    if (V2_APPROVE_VERDICTS.has(v)) m01Status = 'pass'
+    else if (V2_REJECT_VERDICTS.has(v)) m01Status = 'fail'
+  }
+  if (m01Status === 'pending') exclusionReasons.push('missing_m01_first_review')
+
+  // M02: First fix closes original blocking counterexamples
+  let m02Status = 'pending'
+  let m02Closed = 0
+  let m02Total = 0
+  const m02Breakdown = { closed: 0, open: 0, partial: 0, reopened: 0, newRegressions: 0, preExisting: 0, sameTreeReruns: 0 }
+  const newRegressions = Array.isArray(review.newRegressions) ? [...review.newRegressions] : []
+  const preExisting = Array.isArray(review.preExisting) ? [...review.preExisting] : []
+  const sameTreeReruns = Array.isArray(review.sameTreeReruns) ? [...review.sameTreeReruns] : []
+  m02Breakdown.sameTreeReruns = sameTreeReruns.length
+
+  if (m01Status === 'pass') {
+    m02Status = 'not_applicable'
+  } else if (m01Status === 'fail') {
+    if (Array.isArray(review.originalBlockers)) {
+      const seen = new Set()
+      let hasPending = false
+      for (const b of review.originalBlockers) {
+        if (!b || typeof b !== 'object') continue
+        const st = String(b.status || '').trim().toLowerCase()
+        if (st === 'new_regression') {
+          newRegressions.push(b)
+          continue
+        }
+        if (st === 'pre_existing') {
+          preExisting.push(b)
+          continue
+        }
+        const dedupeId = b.counterexampleId
+          ? `ce:${String(b.counterexampleId).trim()}`
+          : `${b.taskId || ''}:${String(b.id || '').trim()}`
+        if (dedupeId && dedupeId !== ':' && seen.has(dedupeId)) continue
+        if (dedupeId && dedupeId !== ':') seen.add(dedupeId)
+        if (st === 'closed' || (b.closed === true && !b.partial && st !== 'partial' && st !== 'open' && st !== 'reopened')) {
+          m02Closed++
+          m02Total++
+          m02Breakdown.closed++
+        } else if (st === 'partial' || b.partial === true) {
+          m02Total++
+          m02Breakdown.partial++
+        } else if (st === 'reopened') {
+          m02Total++
+          m02Breakdown.reopened++
+        } else if (st === 'open' || b.closed === false) {
+          m02Total++
+          m02Breakdown.open++
+        } else {
+          hasPending = true
+        }
+      }
+      if (!hasPending && m02Total > 0) m02Status = 'scored'
+      else m02Status = 'pending'
+    } else if (v2FiniteNum(review.m02TotalCount) !== null && v2FiniteNum(review.m02TotalCount) > 0 && v2FiniteNum(review.m02ClosedCount) !== null) {
+      m02Total = review.m02TotalCount
+      m02Closed = Math.max(0, Math.min(m02Total, review.m02ClosedCount))
+      m02Breakdown.closed = m02Closed
+      m02Breakdown.open = m02Total - m02Closed
+      m02Status = 'scored'
+    }
+    if (m02Status === 'pending') exclusionReasons.push('missing_m02_verification')
+  }
+  m02Breakdown.newRegressions = newRegressions.length
+  m02Breakdown.preExisting = preExisting.length
+
+  // M03: Second review pass
+  let m03Status = 'pending'
+  if (m01Status === 'pass') {
+    m03Status = 'not_applicable'
+  } else if (m01Status === 'fail' && typeof review.secondVerdict === 'string') {
+    const v = review.secondVerdict.trim().toUpperCase()
+    if (V2_APPROVE_VERDICTS.has(v)) m03Status = 'pass'
+    else if (V2_REJECT_VERDICTS.has(v)) m03Status = 'fail'
+  }
+  if (m01Status === 'fail' && m03Status === 'pending') exclusionReasons.push('missing_m03_second_review')
+
+  // M04: Independent review candidate tree === merge tree
+  const reviewTreeSha = v2NormSha(review.reviewTreeSha)
+  const reviewKind = review.reviewKind || null
+  let m04Status = 'pending'
+  if (reviewTreeSha && mergeTreeSha) {
+    m04Status = reviewTreeSha === mergeTreeSha ? 'pass' : 'fail'
+  }
+  if (m04Status === 'pending') exclusionReasons.push('missing_m04_tree')
+
+  // M05: Merge Gate PASS tree === merge tree
+  const passTreeSha = v2NormSha(gate.passTreeSha ?? gate.treeSha)
+  const gateStatus = typeof gate.status === 'string' ? gate.status.trim().toLowerCase() : null
+  const gateOnlyCiOrText = Boolean(gate.onlyCiGreen || gate.onlyPassText || gateStatus === 'ci_only')
+  let m05Status = 'pending'
+  if (gateOnlyCiOrText || !gateStatus || gateStatus === 'pending' || gateStatus === 'missing') {
+    m05Status = 'pending'
+  } else if (gateStatus === 'pass') {
+    m05Status = passTreeSha && mergeTreeSha ? (passTreeSha === mergeTreeSha ? 'pass' : 'fail') : 'pending'
+  } else if (gateStatus === 'fail' || gateStatus === 'drift' || gateStatus === 'timeout') {
+    m05Status = 'fail'
+  }
+  if (m05Status === 'pending') exclusionReasons.push('missing_m05_gate_tree')
+
+  // M06 & M07: Direct effort (initial + rework)
+  const initialEffort = v2ResolveEffortBucket(effort.initial, gapMs)
+  const hasRework = effort.hasRework !== undefined ? Boolean(effort.hasRework) : (m01Status === 'fail')
+  const reworkEffort = effort.rework ? v2ResolveEffortBucket(effort.rework, gapMs) : (hasRework ? null : { addedTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, proxyMs: 0 })
+
+  const m06InitTok = initialEffort.addedTokens
+  const m06ReworkTok = reworkEffort ? reworkEffort.addedTokens : null
+  let m06Status = 'pending'
+  if (effort.unquantifiableRework || effort.mixedSessionUnresolved) {
+    exclusionReasons.push(effort.unquantifiableRework ? 'unquantifiable_rework_effort' : 'mixed_session_unresolved')
+  } else if (m06InitTok !== null && m06ReworkTok !== null && (m06InitTok + m06ReworkTok) > 0) {
+    m06Status = 'scored'
+  } else {
+    exclusionReasons.push('missing_m06_tokens')
+  }
+
+  const m07InitMs = initialEffort.proxyMs
+  const m07ReworkMs = reworkEffort ? reworkEffort.proxyMs : null
+  let m07Status = 'pending'
+  if (effort.unquantifiableRework || effort.mixedSessionUnresolved) {
+    // Reason already recorded above.
+  } else if (m07InitMs !== null && m07ReworkMs !== null && (m07InitMs + m07ReworkMs) > 0) {
+    m07Status = 'scored'
+  } else {
+    exclusionReasons.push('missing_m07_proxy_hours')
+  }
+
+  // M08: Orchestration continuity
+  let m08Status = 'pending'
+  const chainIssues = Array.isArray(chain?.issues) ? chain.issues : []
+  const hasDisruptingIssue = chainIssues.some(i => V2_DISRUPTING_CHAIN_KINDS.has(String(i?.kind || '').toLowerCase()))
+  if (chain && chain.reviewed !== false) {
+    const cs = String(chain.status || '').trim().toLowerCase()
+    if (cs === 'disrupted' || hasDisruptingIssue) m08Status = 'fail'
+    else if (cs === 'continuous') m08Status = 'pass'
+  }
+  if (m08Status === 'pending') exclusionReasons.push('missing_m08_chain')
+
+  // M09: Last-round independent review receipt (unique range exception: pending_receipt)
+  const receipt = typeof review.lastReviewReceipt === 'string' ? review.lastReviewReceipt.trim().toLowerCase() : null
+  const lastRoundKind = typeof review.lastRoundKind === 'string'
+    ? review.lastRoundKind.trim().toLowerCase()
+    : (typeof review.postReviewDelta?.kind === 'string' ? review.postReviewDelta.kind.trim().toLowerCase() : null)
+  let m09Status = 'pending'
+  let m09Exception = null
+  if (receipt === 'verified') {
+    m09Status = 'pass'
+  } else if (receipt === 'coord_authorized') {
+    m09Status = 'fail'
+    m09Exception = 'coord_authorized'
+  } else if (receipt === 'pending_receipt') {
+    m09Status = 'pending_receipt'
+    m09Exception = 'pending_receipt'
+  } else if (lastRoundKind === 'no_rework' && m01Status === 'pass') {
+    m09Status = 'pass'
+  } else if (lastRoundKind === 'mechanical_sync') {
+    m09Status = m04Status === 'pending' ? 'pending' : 'pass'
+    m09Exception = 'mechanical_sync'
+  }
+  if (m09Status === 'pending') exclusionReasons.push('missing_m09_receipt')
+
+  // M10: Owner additional intervention rounds
+  let m10Status = 'pending'
+  const countedOwnerRounds = []
+  const excludedOwnerRounds = []
+  if (owner && owner.status !== 'pending' && owner.reviewed !== false) {
+    m10Status = 'scored'
+    const rounds = Array.isArray(owner.rounds) ? owner.rounds : []
+    for (let i = 0; i < rounds.length; i++) {
+      const r = rounds[i]
+      if (!r || typeof r !== 'object') continue
+      const kind = String(r.kind || '').trim().toLowerCase()
+      const msgKey = typeof r.messageId === 'string' && r.messageId.trim()
+        ? `msg:${r.messageId.trim()}`
+        : `row:${key}:${i}`
+      const isExcluded = r.countsAsIntervention === false || V2_EXCLUDED_OWNER_KINDS.has(kind)
+      const entry = { messageKey: msgKey, messageId: r.messageId || null, kind, inWindow: r.inWindow !== false, summary: r.summary || null, deliveryKey: key }
+      if (isExcluded) excludedOwnerRounds.push(entry)
+      else countedOwnerRounds.push(entry)
+    }
+  } else {
+    exclusionReasons.push('missing_m10_owner')
+  }
+
+  return {
+    key,
+    repo,
+    prNumber,
+    title: delivery?.title || null,
+    mergedAt: delivery?.mergedAt || null,
+    mergeCommitSha,
+    mergeTreeSha,
+    reviewTreeSha,
+    reviewKind,
+    passTreeSha,
+    gateStatus,
+    gateOnlyCiOrText,
+    m01: { status: m01Status },
+    m02: { status: m02Status, closed: m02Closed, total: m02Total, breakdown: m02Breakdown },
+    m03: { status: m03Status },
+    m04: { status: m04Status, reviewKind, matched: m04Status === 'pass', reviewTreeSha, mergeTreeSha },
+    m05: { status: m05Status, matched: m05Status === 'pass', passTreeSha, mergeTreeSha, onlyCiOrText: gateOnlyCiOrText },
+    m06: { status: m06Status, initialTokens: m06InitTok, reworkTokens: m06ReworkTok, totalTokens: m06Status === 'scored' ? m06InitTok + m06ReworkTok : null },
+    m07: { status: m07Status, initialMs: m07InitMs, reworkMs: m07ReworkMs, totalMs: m07Status === 'scored' ? m07InitMs + m07ReworkMs : null },
+    m08: { status: m08Status, issues: chainIssues },
+    m09: { status: m09Status, exception: m09Exception, lastRoundKind },
+    m10: { status: m10Status, countedRounds: countedOwnerRounds, excludedRounds: excludedOwnerRounds },
+    newRegressions,
+    preExisting,
+    sameTreeReruns,
+    inCommonSample: exclusionReasons.length === 0,
+    exclusionReasons
+  }
+}
+
+function v2ComputeMetricsForSample(sample, { allowPartial = false } = {}) {
+  const mkEmpty = def => ({
+    id: def.id,
+    dimension: def.dimension,
+    label: def.label,
+    weight: def.weight,
+    effectiveWeight: def.weight,
+    status: 'pending',
+    numerator: 0,
+    denominator: 0,
+    numeratorHigh: 0,
+    score: null,
+    scoreLow: null,
+    scoreHigh: null,
+    contribution: null,
+    contributionLow: null,
+    contributionHigh: null,
+    isRange: false,
+    pendingCount: 0,
+    notApplicableCount: 0
+  })
+
+  const out = {}
+  for (const def of V2_METRICS) out[def.id] = mkEmpty(def)
+
+  // M01
+  const m01Items = sample.filter(d => d.m01.status === 'pass' || d.m01.status === 'fail')
+  out.M01.denominator = m01Items.length
+  out.M01.numerator = m01Items.filter(d => d.m01.status === 'pass').length
+  out.M01.numeratorHigh = out.M01.numerator
+  out.M01.pendingCount = sample.filter(d => d.m01.status === 'pending').length
+
+  const allFirstPass = out.M01.denominator > 0 && out.M01.numerator === out.M01.denominator && !allowPartial
+  if (allFirstPass) {
+    out.M01.effectiveWeight = 25
+    out.M02.effectiveWeight = 0
+    out.M03.effectiveWeight = 0
+    out.M02.status = 'not_applicable'
+    out.M03.status = 'not_applicable'
+    out.M02.notApplicableCount = sample.length
+    out.M03.notApplicableCount = sample.length
+  } else {
+    // M02
+    const m02Items = sample.filter(d => d.m02.status === 'scored')
+    out.M02.notApplicableCount = sample.filter(d => d.m02.status === 'not_applicable').length
+    out.M02.pendingCount = sample.filter(d => d.m02.status === 'pending').length
+    out.M02.numerator = m02Items.reduce((s, d) => s + d.m02.closed, 0)
+    out.M02.denominator = m02Items.reduce((s, d) => s + d.m02.total, 0)
+    out.M02.numeratorHigh = out.M02.numerator
+
+    // M03
+    const m03Items = sample.filter(d => d.m03.status === 'pass' || d.m03.status === 'fail')
+    out.M03.notApplicableCount = sample.filter(d => d.m03.status === 'not_applicable').length
+    out.M03.pendingCount = sample.filter(d => d.m03.status === 'pending').length
+    out.M03.numerator = m03Items.filter(d => d.m03.status === 'pass').length
+    out.M03.denominator = m03Items.length
+    out.M03.numeratorHigh = out.M03.numerator
+  }
+
+  // M04
+  const m04Items = sample.filter(d => d.m04.status === 'pass' || d.m04.status === 'fail')
+  out.M04.denominator = m04Items.length
+  out.M04.numerator = m04Items.filter(d => d.m04.status === 'pass').length
+  out.M04.numeratorHigh = out.M04.numerator
+  out.M04.pendingCount = sample.filter(d => d.m04.status === 'pending').length
+
+  // M05
+  const m05Items = sample.filter(d => d.m05.status === 'pass' || d.m05.status === 'fail')
+  out.M05.denominator = m05Items.length
+  out.M05.numerator = m05Items.filter(d => d.m05.status === 'pass').length
+  out.M05.numeratorHigh = out.M05.numerator
+  out.M05.pendingCount = sample.filter(d => d.m05.status === 'pending').length
+
+  // M06
+  const m06Items = sample.filter(d => d.m06.status === 'scored')
+  out.M06.numerator = m06Items.reduce((s, d) => s + d.m06.initialTokens, 0)
+  out.M06.denominator = m06Items.reduce((s, d) => s + d.m06.totalTokens, 0)
+  out.M06.numeratorHigh = out.M06.numerator
+  out.M06.pendingCount = sample.filter(d => d.m06.status === 'pending').length
+
+  // M07
+  const m07Items = sample.filter(d => d.m07.status === 'scored')
+  out.M07.numerator = m07Items.reduce((s, d) => s + d.m07.initialMs, 0)
+  out.M07.denominator = m07Items.reduce((s, d) => s + d.m07.totalMs, 0)
+  out.M07.numeratorHigh = out.M07.numerator
+  out.M07.pendingCount = sample.filter(d => d.m07.status === 'pending').length
+
+  // M08
+  const m08Items = sample.filter(d => d.m08.status === 'pass' || d.m08.status === 'fail')
+  out.M08.denominator = m08Items.length
+  out.M08.numerator = m08Items.filter(d => d.m08.status === 'pass').length
+  out.M08.numeratorHigh = out.M08.numerator
+  out.M08.pendingCount = sample.filter(d => d.m08.status === 'pending').length
+
+  // M09 (unique range exception: pending_receipt)
+  const m09Items = sample.filter(d => d.m09.status === 'pass' || d.m09.status === 'fail' || d.m09.status === 'pending_receipt')
+  const m09Pass = m09Items.filter(d => d.m09.status === 'pass').length
+  const m09PendingReceipt = m09Items.filter(d => d.m09.status === 'pending_receipt').length
+  out.M09.denominator = m09Items.length
+  out.M09.numerator = m09Pass
+  out.M09.numeratorHigh = m09Pass + m09PendingReceipt
+  out.M09.pendingCount = m09PendingReceipt + sample.filter(d => d.m09.status === 'pending').length
+  out.M09.isRange = m09PendingReceipt > 0
+  out.M09.pendingReceiptCount = m09PendingReceipt
+
+  // M10 (cross-PR unique Owner intervention rounds)
+  const m10Items = sample.filter(d => d.m10.status === 'scored')
+  const uniqueRoundKeys = new Set()
+  const uniqueInWindowKeys = new Set()
+  for (const d of m10Items) {
+    for (const r of d.m10.countedRounds) {
+      uniqueRoundKeys.add(r.messageKey)
+      if (r.inWindow) uniqueInWindowKeys.add(r.messageKey)
+    }
+  }
+  out.M10.numerator = m10Items.length
+  out.M10.denominator = m10Items.length + uniqueRoundKeys.size
+  out.M10.numeratorHigh = out.M10.numerator
+  out.M10.dedupedRoundCount = uniqueRoundKeys.size
+  out.M10.dedupedInWindowRoundCount = uniqueInWindowKeys.size
+  out.M10.pendingCount = sample.filter(d => d.m10.status === 'pending').length
+
+  // Raw contributions (unrounded!)
+  for (const def of V2_METRICS) {
+    const m = out[def.id]
+    if (m.status === 'not_applicable') continue
+    if (m.denominator > 0) {
+      m.status = m.isRange ? 'range' : 'scored'
+      m.rawScoreLow = (100 * m.numerator) / m.denominator
+      m.rawScoreHigh = (100 * m.numeratorHigh) / m.denominator
+      m.rawContributionLow = (m.effectiveWeight * m.numerator) / m.denominator
+      m.rawContributionHigh = (m.effectiveWeight * m.numeratorHigh) / m.denominator
+      m.scoreLow = v2Round1(m.rawScoreLow)
+      m.scoreHigh = v2Round1(m.rawScoreHigh)
+      m.score = m.isRange ? null : m.scoreLow
+      m.contributionLow = v2Round1(m.rawContributionLow)
+      m.contributionHigh = v2Round1(m.rawContributionHigh)
+      m.contribution = m.isRange ? null : m.contributionLow
+    } else {
+      m.status = 'pending'
+    }
+  }
+
+  return { metrics: out, allFirstPass }
+}
+
+function v2ComputeDimensions(metrics) {
+  const dimensions = {}
+  for (const dim of V2_DIMENSIONS) {
+    const ms = dim.metricIds.map(id => metrics[id])
+    const active = ms.filter(m => m.status !== 'not_applicable')
+    const hasUnscored = active.some(m => m.status === 'pending')
+    if (!active.length || hasUnscored) {
+      dimensions[dim.id] = {
+        id: dim.id,
+        label: dim.label,
+        weight: dim.weight,
+        status: 'pending',
+        score: null,
+        scoreLow: null,
+        scoreHigh: null,
+        contribution: null,
+        contributionLow: null,
+        contributionHigh: null,
+        isRange: false
+      }
+      continue
+    }
+    const rawLow = active.reduce((s, m) => s + (m.rawContributionLow ?? 0), 0)
+    const rawHigh = active.reduce((s, m) => s + (m.rawContributionHigh ?? 0), 0)
+    const isRange = active.some(m => m.isRange)
+    dimensions[dim.id] = {
+      id: dim.id,
+      label: dim.label,
+      weight: dim.weight,
+      status: isRange ? 'range' : 'scored',
+      rawContributionLow: rawLow,
+      rawContributionHigh: rawHigh,
+      scoreLow: v2Round1((100 * rawLow) / dim.weight),
+      scoreHigh: v2Round1((100 * rawHigh) / dim.weight),
+      score: isRange ? null : v2Round1((100 * rawLow) / dim.weight),
+      contributionLow: v2Round1(rawLow),
+      contributionHigh: v2Round1(rawHigh),
+      contribution: isRange ? null : v2Round1(rawLow),
+      isRange
+    }
+  }
+  return dimensions
+}
+
+function v2StripRaw(metrics, dimensions) {
+  const cleanMetrics = {}
+  for (const [k, m] of Object.entries(metrics)) {
+    const { rawScoreLow: _a, rawScoreHigh: _b, rawContributionLow: _c, rawContributionHigh: _d, ...rest } = m
+    cleanMetrics[k] = rest
+  }
+  const cleanDimensions = {}
+  for (const [k, d] of Object.entries(dimensions)) {
+    const { rawContributionLow: _a, rawContributionHigh: _b, ...rest } = d
+    cleanDimensions[k] = rest
+  }
+  return { metrics: cleanMetrics, dimensions: cleanDimensions }
+}
+
+function v2EvaluateFixedCommonSample(commonEvaluated) {
+  const { metrics, allFirstPass } = v2ComputeMetricsForSample(commonEvaluated)
+  const dimensions = v2ComputeDimensions(metrics)
+  let rawTotalLow = 0
+  let rawTotalHigh = 0
+  for (const def of V2_METRICS) {
+    const m = metrics[def.id]
+    if (m.status === 'not_applicable') continue
+    rawTotalLow += m.rawContributionLow ?? 0
+    rawTotalHigh += m.rawContributionHigh ?? 0
+  }
+  const pendingReceiptCount = metrics.M09.pendingReceiptCount || 0
+  const isRange = pendingReceiptCount > 0
+  const scoreLow = v2Round1(rawTotalLow)
+  const scoreHigh = v2Round1(rawTotalHigh)
+  return {
+    allFirstPass,
+    pendingReceiptCount,
+    isRange,
+    rawTotalLow,
+    rawTotalHigh,
+    scoreLow,
+    scoreHigh,
+    score: isRange ? null : scoreLow,
+    ...v2StripRaw(metrics, dimensions)
+  }
+}
+
+export function scoreDeliveries(factSet = {}, { gapMs = DEFAULT_PROXY_GAP_MS, windowStartMs, windowEndMs, alertPolicy } = {}) {
+  const effectiveGap = Number.isFinite(gapMs) && gapMs > 0 ? gapMs : DEFAULT_PROXY_GAP_MS
+  const rawDeliveries = Array.isArray(factSet?.deliveries) ? factSet.deliveries : []
+
+  // Deduplicate deliveries strictly by repo#prNumber; flag duplicates as conflict.
+  const byKey = new Map()
+  const duplicateDeliveryKeys = []
+  for (const d of rawDeliveries) {
+    const key = v2DeliveryKey(d)
+    if (byKey.has(key)) {
+      duplicateDeliveryKeys.push(key)
+      continue
+    }
+    byKey.set(key, d)
+  }
+
+  const evaluated = [...byKey.values()].map(d => v2EvaluateDelivery(d, effectiveGap))
+  const totalMerged = evaluated.length
+  const commonEvaluated = evaluated.filter(d => d.inCommonSample)
+  const excludedEvaluated = evaluated.filter(d => !d.inCommonSample)
+  const commonCount = commonEvaluated.length
+
+  const events = Array.isArray(factSet?.events) ? factSet.events : []
+  const guardDeniedEvents = events.filter(e => e?.kind === 'guard_denied')
+  const rawGuardDeniedCount = v2FiniteNum(factSet?.guardDeniedCount) ?? guardDeniedEvents.length
+  const guardSummary = {
+    guardDeniedCount: rawGuardDeniedCount,
+    status: rawGuardDeniedCount > 0 ? 'needs_review' : 'none',
+    endorsements: [],
+    note: rawGuardDeniedCount > 0 ? '仅凭拦截次数不生成正向背书，须逐条核实真拦/误拦/待核。' : null
+  }
+
+  // Collect explicit P0 risk events (e.g. wrong_env writes, hard policy violations)
+  const riskEvents = []
+  for (const d of evaluated) {
+    for (const issue of d.m08.issues) {
+      if (String(issue?.kind || '').toLowerCase() === 'wrong_env' || issue?.severity === 'P0') {
+        riskEvents.push({
+          severity: 'P0',
+          kind: issue.kind || 'chain_risk',
+          deliveryKey: d.key,
+          detail: issue.detail || issue.summary || String(issue.kind || 'P0 risk')
+        })
+      }
+    }
+  }
+  for (const ev of events) {
+    if (ev?.severity === 'P0' || ev?.kind === 'wrong_env') {
+      riskEvents.push({
+        severity: 'P0',
+        kind: ev.kind || 'event_risk',
+        deliveryKey: ev.deliveryKey || null,
+        detail: ev.detail || ev.summary || String(ev.kind || 'P0 risk')
+      })
+    }
+  }
+
+  // Window-level resources & proxy sensitivity (if requests provided)
+  const rawWindowRequests = Array.isArray(factSet?.requests) ? factSet.requests : null
+  const winStartNum = v2ParseMs(windowStartMs)
+  const winEndNum = v2ParseMs(windowEndMs)
+  const filteredWindowRequests = rawWindowRequests
+    ? rawWindowRequests.filter(req => {
+        if (winStartNum === null && winEndNum === null) return true
+        const tsMs = v2ParseMs(req?.timestampMs ?? req?.timestamp ?? req?.ts)
+        if (tsMs === null) return false
+        if (winStartNum !== null && tsMs < winStartNum) return false
+        if (winEndNum !== null && tsMs >= winEndNum) return false
+        return true
+      })
+    : null
+  const resourceSummary = rawWindowRequests
+    ? {
+        tokens: v2SummarizeTokenBucket(filteredWindowRequests),
+        proxyHours: computeProxyHours(rawWindowRequests, { startMs: windowStartMs, endMs: windowEndMs, gapMs: effectiveGap }),
+        proxySensitivity: computeProxySensitivity(rawWindowRequests, { startMs: windowStartMs, endMs: windowEndMs })
+      }
+    : null
+
+  let status = 'no_merges'
+  let displayLabel = '无合入'
+  let score = null
+  let scoreLow = null
+  let scoreHigh = null
+  let isRange = false
+  let pendingReceiptCount = 0
+  let allFirstPass = false
+  let metrics = {}
+  let dimensions = {}
+  let partialMetrics = null
+  let sensitivityByGapMs = null
+
+  if (totalMerged === 0) {
+    const empty = v2StripRaw(v2ComputeMetricsForSample([]).metrics, v2ComputeDimensions(v2ComputeMetricsForSample([]).metrics))
+    metrics = empty.metrics
+    dimensions = empty.dimensions
+  } else if (commonCount === 0) {
+    status = 'needs_evidence'
+    displayLabel = '待补证'
+    const emptyRaw = v2ComputeMetricsForSample([])
+    const emptyClean = v2StripRaw(emptyRaw.metrics, v2ComputeDimensions(emptyRaw.metrics))
+    metrics = emptyClean.metrics
+    dimensions = emptyClean.dimensions
+    partialMetrics = v2StripRaw(
+      v2ComputeMetricsForSample(evaluated, { allowPartial: true }).metrics,
+      v2ComputeDimensions(v2ComputeMetricsForSample(evaluated, { allowPartial: true }).metrics)
+    ).metrics
+  } else {
+    status = commonCount < totalMerged ? 'partial_sample' : 'scored'
+    displayLabel = commonCount < totalMerged
+      ? `样本综合评分 ${commonCount}/${totalMerged}`
+      : `综合评分 ${commonCount}/${totalMerged}`
+    const main = v2EvaluateFixedCommonSample(commonEvaluated)
+    allFirstPass = main.allFirstPass
+    pendingReceiptCount = main.pendingReceiptCount
+    isRange = main.isRange
+    scoreLow = main.scoreLow
+    scoreHigh = main.scoreHigh
+    score = main.score
+    metrics = main.metrics
+    dimensions = main.dimensions
+
+    // Sensitivity across 60/120/300s holding the common sample fixed; only M07 changes.
+    sensitivityByGapMs = {}
+    const commonRawMap = new Map(commonEvaluated.map(d => [d.key, byKey.get(d.key)]))
+    for (const g of PROXY_SENSITIVITY_GAPS_MS) {
+      if (g === effectiveGap) {
+        sensitivityByGapMs[g] = {
+          gapMs: g,
+          m07: metrics.M07,
+          score,
+          scoreLow,
+          scoreHigh,
+          isRange
+        }
+        continue
+      }
+      const recomputed = commonEvaluated.map(d => {
+        const raw = commonRawMap.get(d.key)
+        const effort = raw?.effort || {}
+        const init = v2ResolveEffortBucket(effort.initial, g)
+        const hasRework = effort.hasRework !== undefined ? Boolean(effort.hasRework) : (d.m01.status === 'fail')
+        const rework = effort.rework ? v2ResolveEffortBucket(effort.rework, g) : (hasRework ? null : { proxyMs: 0 })
+        const initMs = init.proxyMs
+        const reworkMs = rework ? rework.proxyMs : null
+        const ok = initMs !== null && reworkMs !== null && (initMs + reworkMs) > 0
+        return {
+          ...d,
+          m07: {
+            status: ok ? 'scored' : 'pending',
+            initialMs: initMs,
+            reworkMs,
+            totalMs: ok ? initMs + reworkMs : null
+          }
+        }
+      })
+      const gEval = v2EvaluateFixedCommonSample(recomputed)
+      sensitivityByGapMs[g] = {
+        gapMs: g,
+        m07: gEval.metrics.M07,
+        score: gEval.score,
+        scoreLow: gEval.scoreLow,
+        scoreHigh: gEval.scoreHigh,
+        isRange: gEval.isRange
+      }
+    }
+  }
+
+  // Alert policy: NEVER silently apply legacy v1 75 / 60 / -8 thresholds to v2 scores.
+  const hasCustomThreshold = v2FiniteNum(alertPolicy?.scoreThreshold) !== null
+  const resolvedAlertPolicy = {
+    legacyThresholdsSuspended: true,
+    scoreThreshold: hasCustomThreshold ? alertPolicy.scoreThreshold : null,
+    note: hasCustomThreshold
+      ? `已显式启用 v2 阈值 ${alertPolicy.scoreThreshold}（旧版 75/60/-8 阈值不适用）。`
+      : '旧版 v1 的 75/60/-8 阈值已挂起，仅对明确 P0 高风险事件触发告警。'
+  }
+  const alertReasons = []
+  if (riskEvents.length > 0) {
+    alertReasons.push(`p0_risk_events:${riskEvents.map(r => r.kind).join(',')}`)
+  }
+  if (hasCustomThreshold && scoreLow !== null && scoreLow < alertPolicy.scoreThreshold) {
+    alertReasons.push(`v2_score_below_threshold:${scoreLow}<${alertPolicy.scoreThreshold}`)
+  }
+  const alert = {
+    triggered: alertReasons.length > 0,
+    exitCode: alertReasons.length > 0 ? 2 : 0,
+    reasons: alertReasons
+  }
+
+  const exceptions = {
+    pendingReceipt: evaluated.filter(d => d.m09.status === 'pending_receipt').map(d => d.key),
+    coordAuthorized: evaluated.filter(d => d.m09.exception === 'coord_authorized').map(d => d.key),
+    mechanicalSync: evaluated.filter(d => d.m09.exception === 'mechanical_sync' || d.reviewKind === 'mechanical_sync').map(d => d.key),
+    patchEquivalent: evaluated.filter(d => d.reviewKind === 'patch_equivalent').map(d => d.key),
+    authorizedCarryover: evaluated.filter(d => d.reviewKind === 'authorized_carryover').map(d => d.key),
+    newRegressions: evaluated.flatMap(d => d.newRegressions.map(r => ({ deliveryKey: d.key, ...r }))),
+    sameTreeReruns: evaluated.flatMap(d => d.sameTreeReruns.map(r => ({ deliveryKey: d.key, ...(typeof r === 'object' ? r : { id: r }) })))
+  }
+
+  return {
+    formulaVersion: FORMULA_VERSION,
+    gapMs: effectiveGap,
+    status,
+    displayLabel,
+    totalMerged,
+    commonCount,
+    excludedCount: excludedEvaluated.length,
+    allFirstPass,
+    pendingReceiptCount,
+    isRange,
+    score,
+    scoreLow,
+    scoreHigh,
+    dimensions,
+    metrics,
+    partialMetrics,
+    sensitivityByGapMs,
+    deliveries: evaluated,
+    excluded: excludedEvaluated.map(d => ({ key: d.key, reasons: d.exclusionReasons })),
+    duplicateDeliveryKeys,
+    exceptions,
+    guardSummary,
+    positiveEndorsements: [],
+    riskEvents,
+    alertPolicy: resolvedAlertPolicy,
+    alert,
+    resourceSummary,
+    referenceHistory: factSet?.priorSummary ?? null
+  }
+}
+
+export function renderV2MarkdownReport(ev) {
+  const fmtScore = (obj) => {
+    if (!obj || obj.status === 'not_applicable') return 'N/A'
+    if (obj.status === 'pending') return '待核'
+    if (obj.isRange) return `${obj.scoreLow}–${obj.scoreHigh}`
+    return obj.score !== null && obj.score !== undefined ? String(obj.score) : '待核'
+  }
+  const headline = ev.status === 'no_merges' || ev.status === 'needs_evidence'
+    ? ev.displayLabel
+    : `${ev.displayLabel} · ${ev.isRange ? `${ev.scoreLow}–${ev.scoreHigh}` : ev.score}`
+
+  const lines = [
+    `# /jsk-retro v2 交付过程复盘（${headline}）`,
+    '',
+    `- 公式版本：\`v${ev.formulaVersion}\` · 代理工时上限：\`${ev.gapMs}ms\` · 样本覆盖：\`${ev.commonCount}/${ev.totalMerged}\``,
+    `- 告警状态：${ev.alert.triggered ? `**ALERT (exit 2)** — ${ev.alert.reasons.join('；')}` : 'HEALTHY (exit 0)'}`,
+    `- 告警策略：${ev.alertPolicy.note}`,
+    ''
+  ]
+
+  if (ev.riskEvents?.length) {
+    lines.push('## 高风险事件（P0）', '')
+    for (const r of ev.riskEvents) {
+      lines.push(`- **[${r.severity}] \`${r.kind}\`**${r.deliveryKey ? ` (${r.deliveryKey})` : ''}：${r.detail}`)
+    }
+    lines.push('')
+  }
+
+  lines.push('## 五维评分', '', '| 维度 | 权重 | 得分 | 贡献 | 状态 |', '| --- | ---: | ---: | ---: | --- |')
+  for (const dim of V2_DIMENSIONS) {
+    const d = ev.dimensions[dim.id]
+    const contrib = d?.status === 'pending' ? '—' : d?.isRange ? `${d.contributionLow}–${d.contributionHigh}` : String(d?.contribution ?? '—')
+    lines.push(`| ${dim.label} | ${dim.weight} | ${fmtScore(d)} | ${contrib} | ${d?.status || 'pending'} |`)
+  }
+  lines.push('')
+
+  lines.push('## 十项明细', '', '| 指标 | 维度 | 权重 | 实际权重 | 分子 / 分母 | 得分 | 贡献 | 状态 |', '| --- | --- | ---: | ---: | --- | ---: | ---: | --- |')
+  for (const def of V2_METRICS) {
+    const m = ev.metrics[def.id]
+    const frac = m?.status === 'not_applicable' ? '—' : m?.isRange ? `${m.numerator}–${m.numeratorHigh}/${m.denominator}` : `${m?.numerator ?? 0}/${m?.denominator ?? 0}`
+    const contrib = m?.status === 'not_applicable' || m?.status === 'pending' ? '—' : m?.isRange ? `${m.contributionLow}–${m.contributionHigh}` : String(m?.contribution ?? '—')
+    lines.push(`| ${def.id} ${def.label} | ${def.dimension} | ${def.weight} | ${m?.effectiveWeight ?? def.weight} | ${frac} | ${fmtScore(m)} | ${contrib} | ${m?.status || 'pending'} |`)
+  }
+  lines.push('')
+
+  if (ev.resourceSummary) {
+    const tok = ev.resourceSummary.tokens
+    const ph = ev.resourceSummary.proxyHours
+    lines.push(
+      '## 资源投入摘要（估算）',
+      '',
+      `- 新增 token：\`${tok.addedTokens}\`（缓存读取单列：\`${tok.cacheReadTokens}\`，含缓存处理量：\`${tok.totalWithCacheReadTokens}\`）`,
+      `- 估价 USD：${tok.estimatedCostUsd === null ? '未知' : `$${tok.estimatedCostUsd.toFixed(2)}`}（状态：\`${tok.costStatus}\`，命中 \`${tok.pricingCoverage.priced}/${tok.pricingCoverage.total}\`${tok.missingPriceModels.length ? `，缺价模型：${tok.missingPriceModels.join(', ')}` : ''}）`,
+      `- 代理工时（估算）：累计 \`${ph.totalMs}ms\` / 并集 \`${ph.unionMs}ms\` / 平均活跃并发 \`${ph.avgConcurrency.toFixed(2)}x\`（剔除 \`${ph.droppedCount}\` 段）`,
+      ''
+    )
+  }
+
+  if (ev.excluded?.length) {
+    lines.push('## 移出共同样本的交付', '')
+    for (const ex of ev.excluded) {
+      lines.push(`- \`${ex.key}\`：${ex.reasons.join(', ')}`)
+    }
+    lines.push('')
+  }
+
+  if (ev.exceptions?.coordAuthorized?.length || ev.exceptions?.pendingReceipt?.length || ev.exceptions?.mechanicalSync?.length) {
+    lines.push('## 审验与同步例外', '')
+    if (ev.exceptions.pendingReceipt.length) lines.push(`- M09 待补回执（区间例外）：${ev.exceptions.pendingReceipt.join(', ')}`)
+    if (ev.exceptions.coordAuthorized.length) lines.push(`- M09 获准协调复核（计未达标）：${ev.exceptions.coordAuthorized.join(', ')}`)
+    if (ev.exceptions.mechanicalSync.length) lines.push(`- 机械同步：${ev.exceptions.mechanicalSync.join(', ')}`)
+    lines.push('')
+  }
+
+  if (ev.guardSummary?.guardDeniedCount > 0) {
+    lines.push('## 护栏记录', '', `- guard_denied：\`${ev.guardSummary.guardDeniedCount}\`（${ev.guardSummary.note}）`, '')
+  }
+
+  lines.push('> 历史分布仅供趋势阅读，不参与当期评分。', '')
+  return lines.join('\n')
+}
+
+// === JSK-RETRO V2 PURE ENGINE END ===

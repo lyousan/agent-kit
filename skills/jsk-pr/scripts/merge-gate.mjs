@@ -327,6 +327,42 @@ function inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks }) {
   })
 }
 
+function buildMergeGateEvent({
+  repo,
+  prNumber,
+  mode,
+  result,
+  outcome,
+  eventResult,
+  hardFail,
+  pending,
+  drift,
+  blockCount,
+  timeoutSec
+}) {
+  return {
+    kind: 'merge_gate',
+    mode,
+    repo: repo || null,
+    pr: result?.pr ?? Number(prNumber),
+    prNumber: result?.pr ?? Number(prNumber),
+    outcome,
+    result: eventResult,
+    blockCount,
+    hardFail: Boolean(hardFail),
+    pending: Boolean(pending),
+    waiting: Boolean(pending),
+    drift: Boolean(drift),
+    baseRef: result?.baseRef || null,
+    baseSha: result?.baseSha || null,
+    remoteBaseSha: result?.remoteBaseSha || null,
+    headSha: result?.headSha || null,
+    mergeCommitSha: result?.mergeCommitSha || null,
+    treeSha: result?.treeSha || null,
+    ...(timeoutSec !== undefined ? { timeoutSec } : {})
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   if (!args.length || args.includes('--help') || args.includes('-h')) {
@@ -375,8 +411,11 @@ async function main() {
     const deadline = rawTimeout > 0 ? Date.now() + rawTimeout * 1000 : Infinity
     let initial
     let lastLine = null
+    let lastResult = null
+    let terminalRecorded = false
     while (Date.now() < deadline) {
       const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
+      lastResult = result
       initial ??= { initialHeadSha: result.headSha, initialBaseSha: result.baseSha }
       const state = classifyWatchState(result, initial)
       if (state.line !== lastLine) {
@@ -384,50 +423,60 @@ async function main() {
         lastLine = state.line
       }
       if (state.code !== null) {
-        appendJskEvent(cwd, {
-          kind: 'merge_gate',
-          pr: result.pr,
-          outcome: state.action === 'fail' ? 'blocked' : state.action,
-          blockCount: result.blocks.length,
-          hardFail: Boolean(result.hardFail || state.action === 'fail'),
-          pending: false,
-          drift: Boolean(result.drift || state.action === 'drift'),
-          headSha: result.headSha ? result.headSha.slice(0, 12) : null,
-          baseRef: result.baseRef || null
-        })
+        if (!terminalRecorded) {
+          terminalRecorded = true
+          appendJskEvent(cwd, buildMergeGateEvent({
+            repo,
+            prNumber,
+            mode: 'watch',
+            result,
+            outcome: state.action === 'fail' ? 'blocked' : state.action,
+            eventResult: state.action,
+            blockCount: result.blocks.length,
+            hardFail: result.hardFail || state.action === 'fail',
+            pending: false,
+            drift: result.drift || state.action === 'drift'
+          }))
+        }
         process.exitCode = state.code
         return
       }
       await delay(Math.min(rawInterval * 1000, deadline - Date.now()))
     }
-    appendJskEvent(cwd, {
-      kind: 'merge_gate',
-      pr: Number(prNumber),
-      outcome: 'timeout',
-      blockCount: 0,
-      hardFail: false,
-      pending: false,
-      drift: false,
-      headSha: null,
-      baseRef: null
-    })
+    if (!terminalRecorded) {
+      terminalRecorded = true
+      appendJskEvent(cwd, buildMergeGateEvent({
+        repo,
+        prNumber,
+        mode: 'watch',
+        result: lastResult,
+        outcome: 'timeout',
+        eventResult: 'timeout',
+        blockCount: lastResult?.blocks?.length || 0,
+        hardFail: false,
+        pending: false,
+        drift: false,
+        timeoutSec: rawTimeout
+      }))
+    }
     console.log(`[WATCH] PR #${prNumber} timeout after ${rawTimeout}s`)
     process.exitCode = 1
     return
   }
 
   const result = inspectOnce({ cwd, repo, prNumber, remoteOnly, requiredChecks })
-  appendJskEvent(cwd, {
-    kind: 'merge_gate',
-    pr: result.pr,
+  appendJskEvent(cwd, buildMergeGateEvent({
+    repo,
+    prNumber,
+    mode: 'single',
+    result,
     outcome: result.ok ? 'pass' : result.drift ? 'drift' : result.pending ? 'pending' : 'blocked',
+    eventResult: result.ok ? 'pass' : result.drift ? 'drift' : result.pending ? 'pending' : 'fail',
     blockCount: result.blocks.length,
-    hardFail: Boolean(result.hardFail),
-    pending: Boolean(result.pending),
-    drift: Boolean(result.drift),
-    headSha: result.headSha ? result.headSha.slice(0, 12) : null,
-    baseRef: result.baseRef || null
-  })
+    hardFail: result.hardFail,
+    pending: result.pending,
+    drift: result.drift
+  }))
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2))

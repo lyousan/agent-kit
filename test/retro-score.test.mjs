@@ -4,9 +4,20 @@ import {
   aggregateEvaluation,
   classifyUnit,
   computeConfidence,
+  computeProxyHours,
+  computeProxySensitivity,
+  computeWaitConcurrency,
+  DEFAULT_PROXY_GAP_MS,
   FORMULA_VERSION,
+  PHASE_PRIORITY,
+  PROXY_SENSITIVITY_GAPS_MS,
   renderMarkdownReport,
-  scoreUnit
+  renderV2MarkdownReport,
+  scoreDeliveries,
+  scoreUnit,
+  splitTimelinePhases,
+  V2_DIMENSIONS,
+  V2_METRICS
 } from '../skills/jsk-retro/scripts/score-engine.mjs'
 
 function makeHealthyRun(overrides = {}) {
@@ -708,4 +719,368 @@ test('v1.1 Gain 1: ping_pong_loop excludes internal_error_streak while keeping r
     coverageInput: { orcaSourceStatus: 'available', exactLinkRatio: 1, hasJskEvents: true, ghAvailable: true }
   })
   assert.equal(mixedKeyEval.alert.exitCode, 0)
+})
+
+// === Stage 1: jsk-retro v2.0.0 Scoring Engine Tests ===
+
+const T1 = '1111111111111111111111111111111111111111'
+const T2 = '2222222222222222222222222222222222222222'
+const T3 = '3333333333333333333333333333333333333333'
+const MC = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
+function makeV2Delivery(overrides = {}) {
+  return {
+    repo: 'org/alpha',
+    prNumber: 101,
+    mergedAt: '2027-01-02T05:00:00.000Z',
+    mergeCommitSha: MC,
+    mergeTreeSha: T1,
+    review: {
+      firstVerdict: 'REQUEST_CHANGES',
+      originalBlockers: [
+        { id: 'R1', counterexampleId: 'ce-1', status: 'closed' },
+        { id: 'R2', counterexampleId: 'ce-2', status: 'closed' }
+      ],
+      secondVerdict: 'APPROVE',
+      reviewTreeSha: T1,
+      reviewKind: 'exact_tree',
+      lastReviewReceipt: 'verified',
+      ...overrides.review
+    },
+    mergeGate: {
+      status: 'pass',
+      passTreeSha: T1,
+      ...overrides.mergeGate
+    },
+    effort: overrides.effort || {
+      initial: { inputTokens: 1000, outputTokens: 200, cacheWriteTokens: 300, cacheReadTokens: 9000, reasoningTokens: 50, proxyMs: 600_000 },
+      rework: { inputTokens: 500, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 4000, reasoningTokens: 25, proxyMs: 400_000 }
+    },
+    chain: {
+      reviewed: true,
+      status: 'continuous',
+      issues: [],
+      ...overrides.chain
+    },
+    owner: {
+      reviewed: true,
+      rounds: [],
+      ...overrides.owner
+    },
+    ...Object.fromEntries(Object.entries(overrides).filter(([k]) => !['review', 'mergeGate', 'effort', 'chain', 'owner'].includes(k)))
+  }
+}
+
+test('v2 constants match contract weights and phase priority', () => {
+  assert.equal(FORMULA_VERSION, '2.0.0')
+  assert.equal(DEFAULT_PROXY_GAP_MS, 120_000)
+  assert.deepEqual(PROXY_SENSITIVITY_GAPS_MS, [60_000, 120_000, 300_000])
+  assert.deepEqual(PHASE_PRIORITY, ['wait', 'plan', 'sync', 'hand', 'fix', 'review', 'init', 'test', 'other'])
+  assert.equal(V2_DIMENSIONS.reduce((s, d) => s + d.weight, 0), 100)
+  assert.equal(V2_METRICS.reduce((s, m) => s + m.weight, 0), 100)
+})
+
+test('P02: computeProxyHours checks full 120,000ms gap before window clipping, drops 120,001ms, dedupes, sorts out-of-order, and marks single-request sessions', () => {
+  const winStart = 1_000_000
+  const winEnd = 2_000_000
+  const requests = [
+    // Out-of-order + duplicate requestId + exact 120,000ms crossing winStart (60s before, 60s after -> clip to 60,000ms)
+    { requestId: 'r2', sessionId: 's1', timestampMs: winStart + 60_000, model: 'm1', inputTokens: 10, outputTokens: 5 },
+    { requestId: 'r1', sessionId: 's1', timestampMs: winStart - 60_000, model: 'm1', inputTokens: 10, outputTokens: 5 },
+    { requestId: 'r1', sessionId: 's1', timestampMs: winStart - 60_000, model: 'm1', inputTokens: 10, outputTokens: 5 },
+    // 120,001ms gap inside window -> ENTIRE segment dropped
+    { requestId: 'r3', sessionId: 's1', timestampMs: winStart + 60_000 + 120_001, model: 'm1', inputTokens: 10, outputTokens: 5 },
+    // Overlapping parallel session s2 (adds 60,000ms concurrent with s1 inside [winStart, winStart+60_000))
+    { sessionId: 's2', timestampMs: winStart, model: 'm1', inputTokens: 1, outputTokens: 1 },
+    { sessionId: 's2', timestampMs: winStart + 60_000, model: 'm1', inputTokens: 2, outputTokens: 2 },
+    // Fallback dedupe duplicate without requestId
+    { sessionId: 's2', timestampMs: winStart + 60_000, model: 'm1', inputTokens: 2, outputTokens: 2 },
+    // Single-request session -> unobservable
+    { requestId: 'r_solo', sessionId: 's_solo', timestampMs: winStart + 10_000, model: 'm1', inputTokens: 5, outputTokens: 5 }
+  ]
+
+  const ph = computeProxyHours(requests, { startMs: winStart, endMs: winEnd, gapMs: 120_000 })
+  assert.equal(ph.totalMs, 120_000)
+  assert.equal(ph.unionMs, 60_000)
+  assert.equal(ph.avgConcurrency, 2)
+  assert.equal(ph.includedCount, 2)
+  assert.equal(ph.droppedCount, 1)
+  assert.equal(ph.duplicateCount, 2)
+  assert.equal(ph.unobservableSessions, 1)
+  assert.equal(ph.isEstimate, true)
+
+  const sens = computeProxySensitivity(requests, { startMs: winStart, endMs: winEnd })
+  assert.equal(sens.byGapMs[60_000].totalMs, 60_000) // s1's 120s gap dropped at 60s cap; s2's 60s kept
+  assert.equal(sens.byGapMs[120_000].totalMs, 120_000)
+  assert.equal(sens.byGapMs[300_000].totalMs, 120_000 + 120_001) // 120,001ms included at 300s cap
+})
+
+test('P04 & P05: original counterexample dedupe, partial/new regression/same-tree reruns, all-first-pass M01=25, and multi-task single delivery', () => {
+  // All first-pass approved -> M02/M03 N/A, M01 takes full weight 25
+  const allPass = scoreDeliveries({
+    deliveries: [
+      makeV2Delivery({
+        prNumber: 1,
+        review: { firstTaskVerdicts: ['APPROVE', 'APPROVE_WITH_NOTES'], reviewTreeSha: T1, lastRoundKind: 'no_rework', lastReviewReceipt: 'verified' },
+        effort: { initial: { addedTokens: 1000, proxyMs: 5000 }, hasRework: false }
+      })
+    ]
+  })
+  assert.equal(allPass.allFirstPass, true)
+  assert.equal(allPass.metrics.M01.effectiveWeight, 25)
+  assert.equal(allPass.metrics.M02.status, 'not_applicable')
+  assert.equal(allPass.metrics.M03.status, 'not_applicable')
+  assert.equal(allPass.score, 100)
+
+  // Mixed sample: 1 partial blocker (stays in denom as not closed) + reused id with distinct counterexample + new regression excluded from M02 denom + same-tree rerun ignored
+  const mixed = scoreDeliveries({
+    deliveries: [
+      makeV2Delivery({
+        prNumber: 2,
+        review: {
+          firstVerdict: 'REQUEST_CHANGES',
+          originalBlockers: [
+            { id: 'R1', counterexampleId: 'ce-a', status: 'closed' },
+            { id: 'R1', counterexampleId: 'ce-b', status: 'partial' }, // same label R1, different counterexample!
+            { id: 'R1', counterexampleId: 'ce-a', status: 'closed' }, // duplicate counterexample deduped
+            { id: 'R9', counterexampleId: 'ce-new', status: 'new_regression' } // excluded from M02 denom
+          ],
+          sameTreeReruns: [{ id: 'rerun-1' }],
+          secondVerdict: 'REQUEST_CHANGES',
+          reviewTreeSha: T1,
+          lastReviewReceipt: 'verified'
+        }
+      })
+    ]
+  })
+  assert.equal(mixed.metrics.M02.numerator, 1)
+  assert.equal(mixed.metrics.M02.denominator, 2)
+  assert.equal(mixed.metrics.M03.numerator, 0)
+  assert.equal(mixed.metrics.M03.denominator, 1)
+  assert.equal(mixed.exceptions.newRegressions.length, 1)
+  assert.equal(mixed.exceptions.sameTreeReruns.length, 1)
+})
+
+test('A01/A04 & P06: no_merges, needs_evidence without fake 100 or guard endorsement, M09 pending_receipt range vs coord_authorized fail, and history isolation', () => {
+  // Zero merges
+  const empty = scoreDeliveries({ deliveries: [], guardDeniedCount: 5 })
+  assert.equal(empty.status, 'no_merges')
+  assert.equal(empty.displayLabel, '无合入')
+  assert.equal(empty.score, null)
+  assert.deepEqual(empty.positiveEndorsements, [])
+  assert.equal(empty.guardSummary.status, 'needs_review')
+  assert.equal(empty.alert.exitCode, 0)
+
+  // Merged PR lacking evidence -> 待补证, NOT 100, guardDeniedCount gives zero endorsement
+  const noEv = scoreDeliveries({
+    deliveries: [{ repo: 'org/alpha', prNumber: 9, mergedAt: '2027-01-01T00:00:00Z' }],
+    guardDeniedCount: 3
+  })
+  assert.equal(noEv.status, 'needs_evidence')
+  assert.equal(noEv.displayLabel, '待补证')
+  assert.equal(noEv.score, null)
+  assert.equal(noEv.commonCount, 0)
+  assert.equal(noEv.totalMerged, 1)
+  assert.equal(noEv.excluded.length, 1)
+  assert.deepEqual(noEv.positiveEndorsements, [])
+  assert.equal(noEv.alertPolicy.legacyThresholdsSuspended, true)
+  assert.equal(noEv.alert.exitCode, 0) // legacy 75/60/-8 suspended!
+
+  // M09 pending_receipt (range) vs coord_authorized (fail, NOT range) + unrounded rounding + priorSummary ignored
+  const d1 = makeV2Delivery({ prNumber: 11, review: { firstVerdict: 'REQUEST_CHANGES', originalBlockers: [{ id: 'R1', status: 'closed' }], secondVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'pending_receipt' } })
+  const d2 = makeV2Delivery({ prNumber: 12, review: { firstVerdict: 'REQUEST_CHANGES', originalBlockers: [{ id: 'R1', status: 'closed' }], secondVerdict: 'APPROVE', reviewTreeSha: T1, lastReviewReceipt: 'coord_authorized' } })
+  const d3 = makeV2Delivery({ prNumber: 13 }) // verified
+  const d4 = { repo: 'org/alpha', prNumber: 14, mergedAt: '2027-01-01T00:00:00Z' } // excluded
+
+  const ev1 = scoreDeliveries({ deliveries: [d1, d2, d3, d4], priorSummary: { avgScore: 10 } })
+  const ev2 = scoreDeliveries({ deliveries: [d1, d2, d3, d4], priorSummary: { avgScore: 99 } })
+  assert.equal(ev1.status, 'partial_sample')
+  assert.equal(ev1.displayLabel, '样本综合评分 3/4')
+  assert.equal(ev1.isRange, true)
+  assert.equal(ev1.score, null)
+  assert.equal(ev1.pendingReceiptCount, 1)
+  assert.deepEqual(ev1.exceptions.pendingReceipt, ['org/alpha#11'])
+  assert.deepEqual(ev1.exceptions.coordAuthorized, ['org/alpha#12'])
+  // M09 has 1 pass / 3 in low, 2 pass / 3 in high; diff = 7.5 * 1 / 3 = 2.5
+  assert.equal(ev1.metrics.M09.numerator, 1)
+  assert.equal(ev1.metrics.M09.numeratorHigh, 2)
+  assert.equal(ev1.metrics.M09.denominator, 3)
+  assert.equal(Math.round((ev1.scoreHigh - ev1.scoreLow) * 10) / 10, 2.5)
+  assert.equal(ev1.scoreLow, ev2.scoreLow)
+  assert.equal(ev1.scoreHigh, ev2.scoreHigh)
+
+  // Low score does NOT trigger legacy 75 threshold; wrong_env P0 risk DOES trigger exit 2
+  const p0 = scoreDeliveries({
+    deliveries: [makeV2Delivery({ prNumber: 20, chain: { reviewed: true, status: 'disrupted', issues: [{ kind: 'wrong_env', detail: 'migrated wrong stack' }] } })]
+  })
+  assert.equal(p0.alert.triggered, true)
+  assert.equal(p0.alert.exitCode, 2)
+  assert.ok(p0.riskEvents.some(r => r.kind === 'wrong_env'))
+  const md = renderV2MarkdownReport(ev1)
+  assert.match(md, /样本综合评分 3\/4/)
+  assert.match(md, /待补回执/)
+  assert.match(md, /获准协调复核/)
+  assert.match(md, /旧版 v1 的 75\/60\/-8 阈值已挂起/)
+})
+
+test('P07: M04, M05, M09 evaluate three Git trees independently and treat CI-only or unknown tree as pending', () => {
+  const onlyCi = scoreDeliveries({
+    deliveries: [makeV2Delivery({ prNumber: 31, mergeGate: { status: 'pass', onlyCiGreen: true, passTreeSha: T1 } })]
+  })
+  assert.equal(onlyCi.commonCount, 0)
+  assert.ok(onlyCi.excluded[0].reasons.includes('missing_m05_gate_tree'))
+
+  const unknownTree = scoreDeliveries({
+    deliveries: [makeV2Delivery({ prNumber: 32, mergeGate: { status: 'pass', passTreeSha: null } })]
+  })
+  assert.equal(unknownTree.commonCount, 0)
+  assert.ok(unknownTree.excluded[0].reasons.includes('missing_m05_gate_tree'))
+
+  const mismatch = scoreDeliveries({
+    deliveries: [
+      makeV2Delivery({
+        prNumber: 33,
+        mergeTreeSha: T1,
+        review: { firstVerdict: 'REQUEST_CHANGES', originalBlockers: [{ id: 'R1', status: 'closed' }], secondVerdict: 'APPROVE', reviewTreeSha: T2, reviewKind: 'mechanical_sync', lastRoundKind: 'mechanical_sync' },
+        mergeGate: { status: 'pass', passTreeSha: T3 }
+      })
+    ]
+  })
+  assert.equal(mismatch.metrics.M04.numerator, 0) // T2 !== T1
+  assert.equal(mismatch.metrics.M05.numerator, 0) // T3 !== T1
+  assert.equal(mismatch.metrics.M09.numerator, 1) // mechanical sync doesn't fail M09
+  assert.deepEqual(mismatch.exceptions.mechanicalSync, ['org/alpha#33'])
+})
+
+test('P08: splitTimelinePhases enforces priority order, sum === rowDurationMs, crossWindow flag, and wait concurrency processes -1 before +1', () => {
+  const tl1 = splitTimelinePhases(
+    {
+      repo: 'org/alpha',
+      prNumber: 1,
+      startMs: 50,
+      endMs: 500,
+      phases: [
+        { phase: 'init', startMs: 50, endMs: 200 },
+        { phase: 'fix', startMs: 120, endMs: 300 },
+        { phase: 'wait', startMs: 150, endMs: 250, label: 'wait-1' },
+        { phase: 'sync', startMs: 240, endMs: 320 }
+      ]
+    },
+    { windowStartMs: 100, windowEndMs: 400, mode: 'window' }
+  )
+  assert.equal(tl1.crossWindow, true)
+  assert.equal(tl1.rowDurationMs, 300)
+  const segSum = tl1.segments.reduce((s, seg) => s + seg.durationMs, 0)
+  assert.equal(segSum, tl1.rowDurationMs)
+  // [100,120)=init, [120,150)=fix, [150,250)=wait (beats sync & fix), [250,320)=sync (beats fix), [320,400)=other
+  assert.equal(tl1.byPhaseMs.init, 20)
+  assert.equal(tl1.byPhaseMs.fix, 30)
+  assert.equal(tl1.byPhaseMs.wait, 100)
+  assert.equal(tl1.byPhaseMs.sync, 70)
+  assert.equal(tl1.byPhaseMs.other, 80)
+
+  const tlFull = splitTimelinePhases(
+    { repo: 'org/alpha', prNumber: 1, startMs: 50, endMs: 500, phases: [{ phase: 'init', startMs: 50, endMs: 200 }] },
+    { windowStartMs: 100, windowEndMs: 400, mode: 'full' }
+  )
+  assert.equal(tlFull.rowDurationMs, 450)
+  assert.equal(tlFull.segments.reduce((s, seg) => s + seg.durationMs, 0), 450)
+
+  // Half-open [s, e) concurrency: PR1 wait ends at 250, PR2 wait starts at 250 -> peak MUST be 1, NOT 2!
+  const tl2 = splitTimelinePhases({ repo: 'org/alpha', prNumber: 2, startMs: 200, endMs: 400, phases: [{ phase: 'wait', startMs: 250, endMs: 350 }] })
+  const tl3 = splitTimelinePhases({ repo: 'org/beta', prNumber: 1, startMs: 200, endMs: 400, phases: [{ phase: 'wait', startMs: 300, endMs: 350 }] })
+  const conc = computeWaitConcurrency([tl1, tl2, tl3])
+  assert.equal(conc.unionMs, 200)
+  assert.equal(conc.peakCount, 2) // only [300, 350) with org/alpha#2 and org/beta#1
+  assert.equal(conc.peaks.length, 1)
+  assert.equal(conc.peaks[0].startMs, 300)
+  assert.equal(conc.peaks[0].endMs, 350)
+  assert.deepEqual(conc.peaks[0].deliveryKeys, ['org/alpha#2', 'org/beta#1'])
+})
+
+test('P09: M10 dedupes cross-PR Owner messageId and excludes routine merge approvals, initial briefs, and machine receipts', () => {
+  const sharedRound = { messageId: 'owner-msg-1', kind: 'additional_auth', inWindow: true }
+  const ev = scoreDeliveries({
+    deliveries: [
+      makeV2Delivery({
+        repo: 'org/alpha',
+        prNumber: 1,
+        owner: {
+          reviewed: true,
+          rounds: [
+            sharedRound,
+            { messageId: 'm-init', kind: 'initial_brief' },
+            { messageId: 'm-merge', kind: 'routine_merge' },
+            { messageId: 'm-bot', kind: 'machine_receipt' }
+          ]
+        }
+      }),
+      makeV2Delivery({
+        repo: 'org/beta',
+        prNumber: 1,
+        owner: {
+          reviewed: true,
+          rounds: [
+            sharedRound, // same messageId across different PR/repo -> deduped to 1 round total!
+            { messageId: 'owner-msg-2', kind: 'correction', inWindow: false }
+          ]
+        }
+      })
+    ]
+  })
+  assert.equal(ev.totalMerged, 2)
+  assert.equal(ev.metrics.M10.numerator, 2)
+  assert.equal(ev.metrics.M10.denominator, 4) // 2 deliveries + 2 unique additional rounds
+  assert.equal(ev.metrics.M10.dedupedRoundCount, 2)
+  assert.equal(ev.metrics.M10.dedupedInWindowRoundCount, 1)
+  assert.equal(ev.metrics.M10.score, 50)
+})
+
+test('P10: 60/120/300s sensitivity changes ONLY M07; added tokens exclude cacheRead and duplicate reasoning; unpriced models report unknown', () => {
+  const baseTs = 1_000_000
+  const initReqs = [
+    { requestId: 'i1', sessionId: 'si', timestampMs: baseTs, model: 'priced-m', inputTokens: 1000, outputTokens: 200, cacheWriteTokens: 100, cacheReadTokens: 8000, reasoningTokens: 50, estimatedCostUsd: 0.5 },
+    { requestId: 'i2', sessionId: 'si', timestampMs: baseTs + 50_000, model: 'unpriced-m', inputTokens: 500, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 2000, reasoningTokens: 20, estimatedCostUsd: null }
+  ]
+  const reworkReqs = [
+    { requestId: 'r1', sessionId: 'sr', timestampMs: baseTs + 200_000, model: 'priced-m', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 0, estimatedCostUsd: 0.25 },
+    { requestId: 'r2', sessionId: 'sr', timestampMs: baseTs + 200_000 + 180_000, model: 'priced-m', inputTokens: 1000, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 5000, reasoningTokens: 0, estimatedCostUsd: 0.25 }
+  ]
+  const ev = scoreDeliveries(
+    {
+      requests: [...initReqs, ...reworkReqs, { requestId: 'unpriced-only', sessionId: 'su', timestampMs: baseTs + 10_000, model: 'ghost', inputTokens: 10, outputTokens: 10, estimatedCostUsd: null }],
+      deliveries: [
+        makeV2Delivery({
+          effort: {
+            initial: { requests: initReqs },
+            rework: { requests: reworkReqs }
+          }
+        })
+      ]
+    },
+    { gapMs: 120_000, windowStartMs: baseTs, windowEndMs: baseTs + 500_000 }
+  )
+  // Added tokens = (1000+200+100) + (500+100) = 1900 initial; 2000 rework; cacheRead excluded; reasoning NOT doubled
+  assert.equal(ev.metrics.M06.numerator, 1900)
+  assert.equal(ev.metrics.M06.denominator, 3900)
+  // M07 sensitivity across 60/120/300s
+  assert.equal(ev.sensitivityByGapMs[60_000].m07.numerator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[60_000].m07.denominator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.numerator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[120_000].m07.denominator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[300_000].m07.numerator, 50_000)
+  assert.equal(ev.sensitivityByGapMs[300_000].m07.denominator, 230_000)
+  assert.ok(ev.sensitivityByGapMs[300_000].score < ev.sensitivityByGapMs[120_000].score)
+  // Window resources track cacheRead separately and partial/unknown pricing
+  assert.equal(ev.resourceSummary.tokens.cacheReadTokens, 20_000)
+  assert.equal(ev.resourceSummary.tokens.costStatus, 'partial')
+  assert.deepEqual(ev.resourceSummary.tokens.missingPriceModels, ['ghost', 'unpriced-m'])
+
+  // Completely unpriced requests report estimatedCostUsd === null and costStatus === 'unknown'
+  const unpricedEv = scoreDeliveries({
+    requests: [{ requestId: 'u1', sessionId: 'su', timestampMs: baseTs, model: 'ghost', inputTokens: 100, outputTokens: 10, estimatedCostUsd: null }],
+    deliveries: []
+  })
+  assert.equal(unpricedEv.resourceSummary.tokens.estimatedCostUsd, null)
+  assert.equal(unpricedEv.resourceSummary.tokens.costStatus, 'unknown')
 })

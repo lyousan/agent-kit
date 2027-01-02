@@ -108,3 +108,40 @@ test('events.jsonl records guard_denied with sha256 sessionKey, rotates at 2MB, 
   )
   assert.equal(readFileSync(evFile, 'utf8'), before)
 })
+
+test('P13 (B07): Codex and Agy paired regression allows quoted handoff notes and read-only searches while denying real dispatch/heavy commands', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jsk-p13-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const transcript = join(dir, 'over.jsonl')
+  writeFileSync(transcript, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 200_000 }, model_context_window: 900_000 } } }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 250_000 })
+  ].join('\n') + '\n')
+
+  const cases = [
+    // Allowed: handoff notes & read-only search containing command names inside quotes
+    { cmd: 'node checkpoint.mjs patch 42 rev "下一步=orca orchestration worker-start --task t2" --apply', deny: null },
+    { cmd: 'echo \'handoff note: run orca orchestration worker-start after review\'', deny: null },
+    { cmd: 'rg -n "node --test|cargo test|orca orchestration worker-start" docs/', deny: null },
+    { cmd: 'grep -rn "just verify" skills/', deny: null },
+    // Denied: real restricted dispatch & heavy build commands
+    { cmd: 'orca orchestration worker-start --task t2', deny: /硬交接阈值/ },
+    { cmd: 'node --test test/retro-score.test.mjs', deny: /重型/ },
+    { cmd: 'cargo test --workspace', deny: /重型/ }
+  ]
+
+  for (const agy of [false, true]) {
+    for (const { cmd, deny } of cases) {
+      const event = agy
+        ? { hookEventName: 'PreToolUse', cwd: dir, transcriptPath: transcript, toolCall: { name: 'run_command', args: { CommandLine: cmd } } }
+        : { hook_event_name: 'PreToolUse', cwd: dir, transcript_path: transcript, tool_name: 'Bash', tool_input: { command: cmd } }
+      const res = evaluateCoordinatorPreToolUse(event, { cwd: dir, sessionId: 'p13-coord', meta: { role: 'coordinator' }, dryRun: true })
+      if (!deny) {
+        assert.equal(agy ? res.decision : res.hookSpecificOutput?.permissionDecision, undefined, `${agy ? 'Agy' : 'Codex'} allow: ${cmd}`)
+      } else {
+        assert.equal(agy ? res.decision : res.hookSpecificOutput?.permissionDecision, 'deny', `${agy ? 'Agy' : 'Codex'} deny: ${cmd}`)
+        assert.match(agy ? res.reason : res.hookSpecificOutput.permissionDecisionReason, deny, `${agy ? 'Agy' : 'Codex'} reason: ${cmd}`)
+      }
+    }
+  }
+})

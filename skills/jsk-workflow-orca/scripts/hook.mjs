@@ -44,12 +44,20 @@ export function eventsPath(cwd) {
 function appendJskEvent(cwd, entry) {
   if (process.env.JSK_HOOK_NO_RECORD === '1') return
   try {
-    const file = eventsPath(cwd || process.cwd())
+    const targetCwd = cwd || process.cwd()
+    const file = eventsPath(targetCwd)
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     try {
       if (statSync(file).size >= 2 * 1024 * 1024) renameSync(file, `${file}.1`)
     } catch {}
-    appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 })
+    const ver = resolveSkillVersion(targetCwd, entry)
+    appendFileSync(file, JSON.stringify({
+      ts: new Date().toISOString(),
+      ...entry,
+      skillHash: ver.skillHash,
+      skillsLockPath: ver.skillsLockPath,
+      skillVersionSource: ver.skillVersionSource
+    }) + '\n', { mode: 0o600 })
   } catch {}
 }
 
@@ -70,19 +78,31 @@ function envSessionId(env = process.env, { doctor = false } = {}) {
     env.PI_SESSION_ID || env.ORCA_AGENT_SESSION_ID || env.JSK_SESSION_ID || null
 }
 
-export function bindTarget(cwd, target, sessionId = envSessionId(), { role } = {}) {
+export function bindTarget(cwd, target, sessionId = envSessionId(), { role, skillHash: explicitSkillHash } = {}) {
   if (!sessionId) return { bound: false, reason: '缺少会话环境变量，压缩后可手动恢复' }
   const clean = String(target || '').trim()
   if (!clean || /[\r\n]/.test(clean)) throw new Error('绑定目标必须为非空单行标识（如 #1238）')
   const file = pointerPath(cwd, sessionId)
   writeAtomic(file, clean + '\n')
   const cleanRole = role ? String(role).trim().toLowerCase() : null
-  if (cleanRole) {
-    if (!/^[a-z][a-z0-9_-]*$/.test(cleanRole)) throw new Error(`无效角色标识：${role}`)
-    const meta = readMeta(cwd, sessionId)
-    writeMeta(cwd, sessionId, { ...meta, role: cleanRole })
-  }
-  return { bound: true, target: clean, ...(cleanRole ? { role: cleanRole } : {}), file }
+  if (cleanRole && !/^[a-z][a-z0-9_-]*$/.test(cleanRole)) throw new Error(`无效角色标识：${role}`)
+  const ver = resolveSkillVersion(cwd, { skillHash: explicitSkillHash })
+  const meta = readMeta(cwd, sessionId)
+  writeMeta(cwd, sessionId, {
+    ...meta,
+    ...(cleanRole ? { role: cleanRole } : {}),
+    skillHash: ver.skillHash,
+    skillsLockPath: ver.skillsLockPath,
+    skillVersionSource: ver.skillVersionSource
+  })
+  appendJskEvent(cwd, {
+    kind: 'bind',
+    sessionKey: sessionKey(sessionId),
+    bound: clean,
+    ...(cleanRole ? { role: cleanRole } : {}),
+    ...ver
+  })
+  return { bound: true, target: clean, ...(cleanRole ? { role: cleanRole } : {}), ...ver, file }
 }
 
 export function unbindTarget(cwd, sessionId = envSessionId()) {
@@ -179,6 +199,45 @@ function readSkillLockEntry(root) {
     const lock = JSON.parse(readFileSync(join(root, 'skills-lock.json'), 'utf8'))
     if (lock?.version === 2) return lock.skills?.['jsk-workflow-orca']?.computedHash
   } catch {}
+}
+
+export function resolveSkillVersion(cwd, entry = {}) {
+  if (
+    entry.skillHash !== undefined &&
+    entry.skillsLockPath !== undefined &&
+    entry.skillVersionSource !== undefined
+  ) {
+    return {
+      skillHash: entry.skillHash ?? null,
+      skillsLockPath: entry.skillsLockPath ?? null,
+      skillVersionSource: entry.skillVersionSource || 'unknown'
+    }
+  }
+  const baseDir = resolve(cwd || process.cwd())
+  const root = git(baseDir, 'rev-parse', '--show-toplevel') || baseDir
+  const lockFile = join(root, 'skills-lock.json')
+  const lockHash = readSkillLockEntry(root)
+  if (entry.skillHash !== undefined) {
+    return {
+      skillHash: entry.skillHash ?? null,
+      skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : (lockHash ? lockFile : null),
+      skillVersionSource: entry.skillVersionSource !== undefined
+        ? entry.skillVersionSource
+        : (entry.skillHash ? 'runtime_hash' : 'unknown')
+    }
+  }
+  if (lockHash) {
+    return {
+      skillHash: lockHash,
+      skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : lockFile,
+      skillVersionSource: entry.skillVersionSource !== undefined ? entry.skillVersionSource : 'repo_lock'
+    }
+  }
+  return {
+    skillHash: null,
+    skillsLockPath: entry.skillsLockPath !== undefined ? entry.skillsLockPath : null,
+    skillVersionSource: entry.skillVersionSource !== undefined ? entry.skillVersionSource : 'unknown'
+  }
 }
 
 // skills-lock.json v2 (skills@1.12.2) covers the whole skill, not hook.mjs alone.
@@ -837,10 +896,18 @@ export function reminder(event, { dryRun = false } = {}) {
         mode: 'post',
         role: resolveRole(meta, agy ? event.transcriptPath : event.transcript_path) || null,
         sessionKey: sKey,
-        bound: bound || null
+        bound: bound || null,
+        ...(actual !== undefined ? { skillHash: actual } : {})
       })
     } else if (mode === 'pre') {
-      appendJskEvent(targetCwd, { kind: 'compaction', client, mode: 'pre', sessionKey: sKey, bound: bound || null })
+      appendJskEvent(targetCwd, {
+        kind: 'compaction',
+        client,
+        mode: 'pre',
+        sessionKey: sKey,
+        bound: bound || null,
+        ...(actual !== undefined ? { skillHash: actual } : {})
+      })
     }
     if (mode === 'softwarn' || mode === 'worker-soft' || mode === 'worker-wrap' || mode === 'readonly-soft') {
       appendJskEvent(targetCwd, {
@@ -849,11 +916,18 @@ export function reminder(event, { dryRun = false } = {}) {
         mode: mode === 'softwarn' ? 'coord_soft' : mode,
         trigger: watermarkTrigger,
         sessionKey: sKey,
-        bound: bound || null
+        bound: bound || null,
+        ...(actual !== undefined ? { skillHash: actual } : {})
       })
     }
     if (drift) {
-      appendJskEvent(targetCwd, { kind: 'skill_drift', client, sessionKey: sKey, bound: bound || null })
+      appendJskEvent(targetCwd, {
+        kind: 'skill_drift',
+        client,
+        sessionKey: sKey,
+        bound: bound || null,
+        ...(actual !== undefined ? { skillHash: actual } : {})
+      })
     }
   }
   if (!injected) return {}
